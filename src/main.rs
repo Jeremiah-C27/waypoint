@@ -164,68 +164,71 @@ impl App {
                 },
             )
             .inner?;
-            egui::Frame::new()
-                .inner_margin(22)
-                .fill(PANEL)
-                .corner_radius(14)
-                .show(ui, |ui| -> Result<()> {
-                    ui.set_min_size(Vec2::new(ui.available_width(), 292.));
-                    let Some((id, label)) = self.sites.get(self.selected) else {
-                        ui.add_space(60.);
-                        ui.heading("No saved sites");
-                        ui.label("Add a sample site to create four encrypted records.");
-                        ui.label("Lock and reopen the vault to check persistence.");
-                        return Ok(());
-                    };
-                    ui.label(RichText::new(label).size(26.).strong());
-                    ui.label(RichText::new("AES-256-GCM    /    Device keychain").color(MINT));
-                    ui.separator();
-                    for field in [
-                        "Account settings",
-                        "UniFi session",
-                        "Teleport pairing",
-                        "WireGuard private key",
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.label(field);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(RichText::new("••••  ••••  ••••").color(MUTED));
-                                },
-                            );
-                        });
-                    }
-                    ui.add_space(10.);
-                    ui.horizontal_wrapped(|ui| -> Result<()> {
-                        if self.confirm {
-                            if ui.button("Delete this site").clicked() {
-                                v.remove(id)?;
-                                refresh = true;
-                                self.notice = "Site deleted";
-                            }
-                            if ui.button("Cancel").clicked() {
-                                self.confirm = false;
-                            }
-                        } else {
-                            if primary(ui, "Verify") {
-                                v.verify(id)?;
-                                self.notice = "All four fields decrypted and authenticated";
-                            }
-                            if ui.button("Regenerate").clicked() {
-                                v.verify(id)?;
-                                v.replace(id, Profile::sample(label)?)?;
-                                self.notice = "Sample credentials replaced";
-                            }
-                            if ui.button("Delete…").clicked() {
-                                self.confirm = true;
-                            }
+            ui.vertical(|ui| -> Result<()> {
+                egui::Frame::new()
+                    .inner_margin(22)
+                    .fill(PANEL)
+                    .corner_radius(14)
+                    .show(ui, |ui| -> Result<()> {
+                        ui.set_min_size(Vec2::new(ui.available_width(), 292.));
+                        let Some((id, label)) = self.sites.get(self.selected) else {
+                            ui.add_space(60.);
+                            ui.heading("No saved sites");
+                            ui.label("Add a sample site to create four encrypted records.");
+                            ui.label("Lock and reopen the vault to check persistence.");
+                            return Ok(());
+                        };
+                        ui.label(RichText::new(label).size(26.).strong());
+                        ui.label(RichText::new("AES-256-GCM    /    Device keychain").color(MINT));
+                        ui.separator();
+                        for field in [
+                            "Account settings",
+                            "UniFi session",
+                            "Teleport pairing",
+                            "WireGuard private key",
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(field);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(RichText::new("••••  ••••  ••••").color(MUTED));
+                                    },
+                                );
+                            });
                         }
-                        Ok(())
+                        ui.add_space(10.);
+                        ui.horizontal_wrapped(|ui| -> Result<()> {
+                            if self.confirm {
+                                if ui.button("Delete this site").clicked() {
+                                    v.remove(id)?;
+                                    refresh = true;
+                                    self.notice = "Site deleted";
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm = false;
+                                }
+                            } else {
+                                if primary(ui, "Verify") {
+                                    v.verify(id)?;
+                                    self.notice = "All four fields decrypted and authenticated";
+                                }
+                                if ui.button("Regenerate").clicked() {
+                                    v.verify(id)?;
+                                    v.replace(id, Profile::sample(label)?)?;
+                                    self.notice = "Sample credentials replaced";
+                                }
+                                if ui.button("Delete…").clicked() {
+                                    self.confirm = true;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .inner
                     })
                     .inner
-                })
-                .inner
+            })
+            .inner
         })
         .inner?;
         if refresh {

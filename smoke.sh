@@ -9,10 +9,11 @@ window=$(timeout 25 xdotool search --sync --onlyvisible --name '^Waypoint$' | he
 sleep 2
 click_primary() {
     import -window "$window" /tmp/waypoint-ui.png
-    read -r x y < <(python3 - <<'PY'
+    read -r x y < <(python3 - "${1:-0}" <<'PY'
 from PIL import Image
+import sys
 im = Image.open("/tmp/waypoint-ui.png").convert("RGB")
-pts = [(x,y) for y in range(0,im.height,2) for x in range(im.width-30)
+pts = [(x,y) for y in range(0,im.height,2) for x in range(int(sys.argv[1]),im.width-30)
        if all(all(abs(a-b)<8 for a,b in zip(im.getpixel((x+dx,y)),(104,232,194))) for dx in (0,10,20,30))]
 assert pts, 'No primary button found'
 x,y = min(pts,key=lambda p:(p[1],p[0]))
@@ -24,6 +25,9 @@ PY
 }
 click_primary
 click_primary
+click_primary 240
+xdotool mousemove --window "$window" 10 10
+sleep 1
 import -window "$window" /tmp/waypoint-ui.png
 python3 - <<'PY'
 from pathlib import Path
