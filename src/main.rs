@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod desktop;
+mod network;
 
 use eframe::egui::{self, *};
 use std::time::{Duration, Instant};
@@ -23,13 +25,13 @@ fn main() -> eframe::Result<()> {
         "Waypoint",
         eframe::NativeOptions {
             viewport: ViewportBuilder::default()
-                .with_inner_size([1060., 680.])
-                .with_min_inner_size([845., 580.]),
+                .with_inner_size([1140., 740.])
+                .with_min_inner_size([880., 620.]),
             ..Default::default()
         },
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(Visuals::dark());
-            Ok(Box::new(App::default()))
+            Ok(Box::new(desktop::Desktop::default()))
         }),
     )
 }
@@ -198,6 +200,9 @@ impl App {
     }
 
     fn show(&mut self, ui: &mut Ui) -> Result<()> {
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
+            *self = Self::default();
+        }
         let w = ui.available_width();
         let h = ui.available_height();
         let key = |k| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));

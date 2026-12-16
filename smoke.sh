@@ -2,6 +2,7 @@ set -euo pipefail
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 eval "$(head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets)"
 cargo test --locked native_roundtrip -- --ignored
+source network-smoke.sh
 target/debug/waypoint &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
@@ -23,6 +24,30 @@ PY
     xdotool mousemove --window "$window" "$x" "$y" click 1
     sleep 1
 }
+click_at() {
+    xdotool mousemove --window "$window" "$1" "$2" click 1
+    sleep 1
+}
+click_primary
+sleep 6
+import -window "$window" /tmp/network.png
+click_at 80 254
+click_primary 240
+click_primary 240
+sleep 2
+test -f "$XDG_RUNTIME_DIR/active"
+import -window "$window" /tmp/vpn.png
+click_primary 240
+click_primary 240
+sleep 2
+test ! -f "$XDG_RUNTIME_DIR/active"
+click_at 88 126
+xdotool windowsize "$window" 880 620
+sleep 1
+import -window "$window" /tmp/compact.png
+xdotool windowsize "$window" 1140 740
+sleep 1
+click_at 100 704
 click_primary
 click_primary
 xdotool windowfocus "$window" key ctrl+n
