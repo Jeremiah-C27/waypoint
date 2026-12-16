@@ -199,7 +199,7 @@ pub fn link() -> Link {
 #[derive(Default)]
 pub struct Traffic {
     prev: Option<(Instant, [u64; 2])>,
-    pub samples: VecDeque<[f32; 2]>,
+    pub samples: VecDeque<(Instant, [f32; 2])>,
 }
 impl Traffic {
     pub fn sample(&mut self, device: &str) {
@@ -229,10 +229,17 @@ impl Traffic {
                 self.samples.clear();
                 return;
             }
-            self.samples.push_back(std::array::from_fn(|i| {
-                pair[i].saturating_sub(prior[i]) as f32 * 8. / elapsed / 1e6
-            }));
-            if self.samples.len() > 60 {
+            self.samples.push_back((
+                now,
+                std::array::from_fn(|i| {
+                    pair[i].saturating_sub(prior[i]) as f32 * 8. / elapsed / 1e6
+                }),
+            ));
+            while self
+                .samples
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at).as_secs_f32() > 60.)
+            {
                 self.samples.pop_front();
             }
         }

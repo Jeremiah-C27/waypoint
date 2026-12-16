@@ -95,10 +95,11 @@ fn speed(rate: f32) -> String {
 
 fn plot(ui: &Ui, r: Rect, traffic: &Traffic) {
     let p = ui.painter();
+    let now = Instant::now();
     let peak = traffic
         .samples
         .iter()
-        .flatten()
+        .flat_map(|(_, values)| values)
         .copied()
         .fold(0.001_f32, f32::max);
     for i in 0..=3 {
@@ -110,10 +111,9 @@ fn plot(ui: &Ui, r: Rect, traffic: &Traffic) {
             .samples
             .iter()
             .rev()
-            .enumerate()
-            .map(|(n, s)| {
+            .map(|(t, s)| {
                 pos2(
-                    r.right() - n as f32 * r.width() / 59.,
+                    r.right() - now.duration_since(*t).as_secs_f32().min(60.) * r.width() / 60.,
                     r.bottom() - s[index] * r.height() / peak,
                 )
             })
@@ -131,6 +131,26 @@ fn plot(ui: &Ui, r: Rect, traffic: &Traffic) {
         }
         p.add(Shape::line(pts, Stroke::new(1.8_f32, color)));
     }
+    if let Some(pos) = ui.ctx().pointer_hover_pos().filter(|pt| r.contains(*pt)) {
+        let age = 60. * (r.right() - pos.x) / r.width();
+        if let Some((_, v)) = traffic
+            .samples
+            .iter()
+            .find(|(at, _)| (now.duration_since(*at).as_secs_f32() - age).abs() < 0.75)
+        {
+            p.vline(pos.x, r.y_range(), Stroke::new(1_f32, DIM));
+            let x = (pos.x + 10.).min(r.right() - 252.);
+            p.rect_filled(area(x, r.top() + 4., 252., 26.), 5, HOVER);
+            label(
+                ui,
+                x + 9.,
+                r.top() + 17.,
+                &format!("Down {}   /   Up {}", speed(v[0]), speed(v[1])),
+                13.,
+                WHITE,
+            );
+        }
+    }
     label(ui, r.left(), r.bottom() + 17., "60s ago", 11., DIM);
     label(ui, r.center().x - 12., r.bottom() + 17., "30s", 11., DIM);
     label(ui, r.right() - 25., r.bottom() + 17., "Now", 11., DIM);
@@ -147,6 +167,12 @@ impl Desktop {
             self.link = next;
         }
         if let Some(sites) = self.inventory.poll() {
+            if let Some(expected) = self.pending.as_ref()
+                && !sites.as_ref().is_some_and(|rows| rows.contains(expected))
+            {
+                self.pending = None;
+                self.status = "Profile changed. Review the current state.";
+            }
             self.sites = sites;
         }
         if let Some(result) = self.operation.poll() {
@@ -189,6 +215,7 @@ impl Desktop {
                 .text_color(WHITE),
         );
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+            self.active_only = false;
             field.request_focus();
         }
         if self.filter.is_empty() {
@@ -332,7 +359,12 @@ impl Desktop {
         }
         line(ui, 15., h - 132., 208.);
         label(ui, 20., h - 110., "TOOLS", 11., DIM);
-        if action(ui, area(14., h - 92., 194., 32.), "Open WiFiman  ↗", false) {
+        if action(
+            ui,
+            area(14., h - 92., 194., 32.),
+            "Teleport in WiFiman  ↗",
+            false,
+        ) {
             self.operation.start(wifiman);
         }
         if action(ui, area(14., h - 51., 194., 32.), "Vault sandbox", false) {
@@ -404,6 +436,7 @@ impl Desktop {
                 && action(ui, area(right - 115., 79., 115., 33.), title, true)
             {
                 self.pending = Some(site.clone());
+                return;
             }
             if self.pending.as_ref() == Some(&site) {
                 panel(ui, area(left, 156., width, 82.));
@@ -421,8 +454,9 @@ impl Desktop {
                 );
                 if action(ui, area(right - 220., 196., 84., 30.), "Cancel", false) {
                     self.pending = None;
+                    return;
                 }
-                if action(ui, area(right - 126., 196., 110., 30.), title, true) {
+                if action(ui, area(right - 126., 196., 110., 30.), "Confirm", true) {
                     self.pending = None;
                     self.status = "Requesting NetworkManager change…";
                     self.operation.start(move || network::toggle(site));
@@ -533,8 +567,21 @@ impl Desktop {
         let y = 270.;
         let height = (h - 482.).clamp(133., 315.);
         panel(ui, area(left, y, width, height));
-        label(ui, left + 18., y + 25., "Interface traffic", 16., WHITE);
-        let rates = self.traffic.samples.back();
+        fit(
+            ui,
+            area(left + 18., y + 7., width - 335., 36.),
+            &format!(
+                "Default interface  ·  {}",
+                if self.link.device.is_empty() {
+                    "Unavailable"
+                } else {
+                    &self.link.device
+                }
+            ),
+            15.,
+            WHITE,
+        );
+        let rates = self.traffic.samples.back().map(|(_, rates)| rates);
         for (i, (key, color)) in [("Down", LILAC), ("Up", CYAN)].into_iter().enumerate() {
             let x = right - 310. + i as f32 * 154.;
             ui.painter().circle_filled(pos2(x, y + 25.), 4., color);

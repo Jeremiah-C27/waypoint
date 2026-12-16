@@ -1,4 +1,5 @@
 set -euo pipefail
+trap 'echo "Desktop smoke failed on line $LINENO"' ERR
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 eval "$(head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets)"
 cargo test --locked native_roundtrip -- --ignored
@@ -9,6 +10,8 @@ trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
 window=$(timeout 25 xdotool search --sync --onlyvisible --name '^Waypoint$' | head -1)
 sleep 2
 click_primary() {
+    xdotool mousemove --window "$window" 10 10
+    sleep 0.3
     import -window "$window" /tmp/waypoint-ui.png
     read -r x y < <(python3 - "${1:-0}" <<'PY'
 from PIL import Image
@@ -33,11 +36,13 @@ sleep 6
 import -window "$window" /tmp/network.png
 click_at 80 254
 click_primary 240
+test ! -f "$XDG_RUNTIME_DIR/active"
 click_primary 240
 sleep 2
 test -f "$XDG_RUNTIME_DIR/active"
 import -window "$window" /tmp/vpn.png
 click_primary 240
+test -f "$XDG_RUNTIME_DIR/active"
 click_primary 240
 sleep 2
 test ! -f "$XDG_RUNTIME_DIR/active"
