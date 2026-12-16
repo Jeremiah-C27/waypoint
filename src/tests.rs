@@ -29,7 +29,7 @@ fn lifecycle() -> Result<()> {
         assert!(!disk.windows(needle.len()).any(|w| w == needle));
     }
     let v = Vault::open(&db, &store)?;
-    assert_eq!(v.ids()?, [id.clone()]);
+    assert_eq!(v.ids()?.as_slice(), std::slice::from_ref(&id));
     v.verify(&id)?;
     assert_eq!(v.read(&id, Kind::Session)?.expose(), session);
     v.replace(&id, Profile::sample("updated")?)?;
