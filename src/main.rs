@@ -47,7 +47,7 @@ fn label(ui: &Ui, x: f32, y: f32, s: &str, size: f32, color: Color32) {
     );
 }
 fn line(ui: &Ui, x: f32, y: f32, end: f32) {
-    ui.painter().hline(x..=end, y, Stroke::new(1., LINE));
+    ui.painter().hline(x..=end, y, Stroke::new(1_f32, LINE));
 }
 fn logo(ui: &Ui, x: f32, y: f32) {
     let p = ui.painter();
@@ -56,13 +56,13 @@ fn logo(ui: &Ui, x: f32, y: f32) {
         let dx = x + 5. + i as f32 * 5.;
         p.line_segment(
             [pos2(dx, y + 17.), pos2(dx + 5., y + 8.)],
-            Stroke::new(2.6, WHITE),
+            Stroke::new(2.6_f32, WHITE),
         );
     }
 }
 fn icon(ui: &Ui, x: f32, y: f32, name: &str, c: Color32) {
     let p = ui.painter();
-    let st = Stroke::new(1.35, c);
+    let st = Stroke::new(1.35_f32, c);
     let seg = |a, b, d, e| {
         p.line_segment([pos2(x + a, y + b), pos2(x + d, y + e)], st);
     };
@@ -132,8 +132,12 @@ fn action(ui: &Ui, r: Rect, name: &str, primary: bool) -> bool {
     };
     ui.painter().rect_filled(r, 6, bg);
     if !primary {
-        ui.painter()
-            .rect_stroke(r, 6, Stroke::new(1., rgb(60, 61, 69)), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            r,
+            6,
+            Stroke::new(1_f32, rgb(60, 61, 69)),
+            StrokeKind::Inside,
+        );
     }
     ui.painter().text(
         r.center(),
@@ -226,13 +230,13 @@ impl App {
         };
         let side = 230.;
         ui.painter().rect_filled(area(0., 0., side, h), 0, SIDE);
-        ui.painter().vline(side, 0. ..=h, Stroke::new(1., LINE));
+        ui.painter().vline(side, 0. ..=h, Stroke::new(1_f32, LINE));
         logo(ui, 16., 15.);
         label(ui, 52., 28., "Waypoint", 16., WHITE);
         let search = area(12., 61., 206., 32.);
         ui.painter().rect_filled(search, 6, BG);
         ui.painter()
-            .rect_stroke(search, 6, Stroke::new(1., LINE), StrokeKind::Inside);
+            .rect_stroke(search, 6, Stroke::new(1_f32, LINE), StrokeKind::Inside);
         icon(ui, 22., 69., "search", DIM);
         let response = ui.put(
             area(43., 66., 143., 22.),
@@ -380,7 +384,7 @@ impl App {
         let table = area(left, y, right - left, 200.);
         ui.painter().rect_filled(table, 8, SIDE);
         ui.painter()
-            .rect_stroke(table, 8, Stroke::new(1., LINE), StrokeKind::Inside);
+            .rect_stroke(table, 8, Stroke::new(1_f32, LINE), StrokeKind::Inside);
         for (i, (symbol, field)) in [
             ("account", "Account settings"),
             ("session", "UniFi session"),

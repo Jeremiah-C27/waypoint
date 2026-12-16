@@ -25,6 +25,15 @@ PY
 }
 click_primary
 click_primary
+xdotool windowfocus "$window" key ctrl+n
+sleep 1
+xdotool key Escape
+sleep 1
+click_primary
+xdotool key ctrl+k
+sleep 1
+xdotool type "Studio"
+sleep 1
 click_primary 240
 xdotool mousemove --window "$window" 10 10
 sleep 1
@@ -34,6 +43,6 @@ from pathlib import Path
 import os,sqlite3
 db, = Path(os.environ['XDG_DATA_HOME']).rglob('profiles.sqlite3')
 with sqlite3.connect(db) as conn:
-    assert conn.execute("SELECT count(*) FROM sites").fetchone()==(1,)
+    assert conn.execute("SELECT count(*) FROM sites").fetchone()==(2,)
 PY
 kill -0 "$pid"

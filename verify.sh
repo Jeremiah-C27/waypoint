@@ -1,6 +1,6 @@
 set -euo pipefail
 apt-get update -qq
-apt-get install -qy libdbus-1-dev pkg-config libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libgl1 xvfb xauth xdotool dbus-x11 gnome-keyring imagemagick python3-pil
+apt-get install -qy --no-install-recommends libglx-mesa0 libxrandr2 libxi6 libxcursor1 libdbus-1-dev pkg-config libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libgl1 xvfb xauth xdotool dbus-x11 gnome-keyring imagemagick python3-pil
 cargo fmt --check -p waypoint
 cargo build --locked
 cp target/debug/waypoint /tmp/waypoint-linux
