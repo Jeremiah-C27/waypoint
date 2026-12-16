@@ -14,7 +14,7 @@ from PIL import Image
 import sys
 im = Image.open("/tmp/waypoint-ui.png").convert("RGB")
 pts = [(x,y) for y in range(0,im.height,2) for x in range(int(sys.argv[1]),im.width-30)
-       if all(all(abs(a-b)<8 for a,b in zip(im.getpixel((x+dx,y)),(104,232,194))) for dx in (0,10,20,30))]
+       if all(all(abs(a-b)<8 for a,b in zip(im.getpixel((x+dx,y)),(109,104,220))) for dx in (0,10,20,30))]
 assert pts, 'No primary button found'
 x,y = min(pts,key=lambda p:(p[1],p[0]))
 print(x+15,y+12)

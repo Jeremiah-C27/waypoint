@@ -4,7 +4,7 @@ Private Rust desktop prototype for encrypted UniFi and Teleport profiles. All da
 
 ## Try it
 
-Launch the Linux build from a graphical login with an unlocked Secret Service collection (for example GNOME Keyring). Open with OS keychain, add a sample site, then choose Verify. Regenerate replaces its credentials. Press Escape or Lock vault, reopen and verify again. Deletion asks for confirmation. The app drops its vault handle after five minutes of inactivity. Opening again relies on the OS session and might not ask for a password.
+Launch the Linux build from a graphical login with an unlocked Secret Service collection (for example GNOME Keyring). Open with OS keychain, add a sample site, then choose Verify. Regenerate replaces its credentials. Use Ctrl+K to search and Ctrl+N to add a site (Command on macOS). Press Escape or Lock vault, reopen and verify again. Deletion asks for confirmation. The app drops its vault handle after five minutes of inactivity. Opening again relies on the OS session and might not ask for a password.
 
 The SQLite file lives in the per-user local data directory for Waypoint. On Linux this defaults to ~/.local/share/waypoint/profiles.sqlite3. The keyring entry uses service waypoint.local.v1 and account desktop. Losing that entry makes existing ciphertext unrecoverable. An inaccessible vault fails closed. Deletion removes the database row and cannot revoke a remote session or erase backups.
 
