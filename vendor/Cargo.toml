@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/astra-kms-core", "crates/astra-kms-streaming"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/AstraRMM/kms"
+rust-version = "1.99.1"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"

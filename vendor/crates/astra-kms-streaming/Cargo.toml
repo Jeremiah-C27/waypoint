@@ -1,0 +1,19 @@
+[package]
+name = "astra-kms-streaming"
+version = "0.1.0-dev.0"
+description = "ASTSTR02 AEAD-header chunked streaming encryption and range translation for Astra KMS"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs = { version = "=1.18.2", default-features = false, features = ["alloc", "aws-lc-sys"] }
+zeroize = { version = "=1.8.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+serde_json = "=1.0.149"
+
+[lints]
+workspace = true
