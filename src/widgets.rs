@@ -1,0 +1,878 @@
+use crate::theme::*;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Response,
+    RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Icon {
+    Home,
+    Shield,
+    Pulse,
+    Gear,
+    Search,
+    Plus,
+    Lock,
+    Key,
+    Account,
+    Session,
+    Pair,
+    Check,
+    Alert,
+    Close,
+    Refresh,
+    External,
+    Wifi,
+    Ethernet,
+    Globe,
+    Gauge,
+    Bolt,
+    Power,
+    Undo,
+    Copy,
+    Chevron,
+    Keyboard,
+    Import,
+    Vault,
+    Dot,
+}
+
+pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
+    let p = ui.painter_at(rect.expand(2.));
+    let s = rect.width() / 16.;
+    let o = rect.min;
+    let at = |x: f32, y: f32| pos2(o.x + x * s, o.y + y * s);
+    let st = Stroke::new(1.5 * s.max(0.9), color);
+    let poly = |pts: &[(f32, f32)]| {
+        p.add(Shape::line(
+            pts.iter().map(|&(x, y)| at(x, y)).collect(),
+            st,
+        ));
+        for &(x, y) in [pts[0], pts[pts.len() - 1]].iter() {
+            p.circle_filled(at(x, y), st.width / 2., color);
+        }
+    };
+    let closed = |pts: &[(f32, f32)]| {
+        p.add(Shape::closed_line(
+            pts.iter().map(|&(x, y)| at(x, y)).collect(),
+            st,
+        ));
+    };
+    let ring = |x: f32, y: f32, r: f32| {
+        p.circle_stroke(at(x, y), r * s, st);
+    };
+    let rrect = |x: f32, y: f32, w: f32, h: f32, r: u8| {
+        p.rect_stroke(
+            Rect::from_min_max(at(x, y), at(x + w, y + h)),
+            r,
+            st,
+            StrokeKind::Middle,
+        );
+    };
+    let arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32| {
+        let n = 18;
+        let pts: Vec<Pos2> = (0..=n)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                at(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        let ends = [pts[0], pts[n]];
+        p.add(Shape::line(pts, st));
+        for e in ends {
+            p.circle_filled(e, st.width / 2., color);
+        }
+    };
+    use std::f32::consts::PI;
+    match which {
+        Icon::Home => {
+            closed(&[(2.5, 7.), (8., 2.5), (13.5, 7.), (13.5, 13.5), (2.5, 13.5)]);
+            poly(&[(6.5, 13.5), (6.5, 9.5), (9.5, 9.5), (9.5, 13.5)]);
+        }
+        Icon::Shield => {
+            closed(&[
+                (8., 1.8),
+                (13.2, 3.8),
+                (13.2, 8.),
+                (8., 14.2),
+                (2.8, 8.),
+                (2.8, 3.8),
+            ]);
+        }
+        Icon::Pulse => poly(&[
+            (1.5, 8.5),
+            (4.5, 8.5),
+            (6.5, 3.5),
+            (9.5, 12.5),
+            (11.5, 8.5),
+            (14.5, 8.5),
+        ]),
+        Icon::Gear => {
+            ring(8., 8., 2.2);
+            for i in 0..8 {
+                let a = i as f32 * PI / 4.;
+                let (c, sn) = (a.cos(), a.sin());
+                poly(&[(8. + 4.4 * c, 8. + 4.4 * sn), (8. + 6. * c, 8. + 6. * sn)]);
+            }
+            ring(8., 8., 4.6);
+        }
+        Icon::Search => {
+            ring(7., 7., 4.5);
+            poly(&[(10.4, 10.4), (14., 14.)]);
+        }
+        Icon::Plus => {
+            poly(&[(8., 3.), (8., 13.)]);
+            poly(&[(3., 8.), (13., 8.)]);
+        }
+        Icon::Lock => {
+            rrect(3., 7., 10., 7., 2);
+            arc(8., 7., 3., PI, 2. * PI);
+            poly(&[(5., 7.), (5., 5.5)]);
+            poly(&[(11., 7.), (11., 5.5)]);
+        }
+        Icon::Key => {
+            ring(5., 11., 3.);
+            poly(&[(7.2, 8.8), (13.5, 2.5)]);
+            poly(&[(11., 5.), (13., 7.)]);
+        }
+        Icon::Account => {
+            ring(8., 5.5, 3.);
+            arc(8., 15., 5.5, PI * 1.08, PI * 1.92);
+        }
+        Icon::Session => {
+            rrect(1.5, 2.5, 13., 9., 2);
+            poly(&[(5., 14.), (11., 14.)]);
+        }
+        Icon::Pair => {
+            ring(4.5, 8., 2.5);
+            ring(11.5, 8., 2.5);
+            poly(&[(7., 8.), (9., 8.)]);
+        }
+        Icon::Check => poly(&[(3., 8.5), (6.5, 12.), (13., 4.5)]),
+        Icon::Alert => {
+            closed(&[(8., 2.), (14.5, 13.5), (1.5, 13.5)]);
+            poly(&[(8., 6.5), (8., 9.5)]);
+            p.circle_filled(at(8., 11.7), st.width * 0.6, color);
+        }
+        Icon::Close => {
+            poly(&[(4., 4.), (12., 12.)]);
+            poly(&[(12., 4.), (4., 12.)]);
+        }
+        Icon::Refresh => {
+            arc(8., 8., 5.5, -PI * 0.35, PI * 1.45);
+            poly(&[(10.2, 1.8), (12.6, 3.2), (11.2, 5.6)]);
+        }
+        Icon::External => {
+            poly(&[(9., 2.5), (13.5, 2.5), (13.5, 7.)]);
+            poly(&[(13.5, 2.5), (7.5, 8.5)]);
+            poly(&[
+                (11.5, 9.5),
+                (11.5, 13.5),
+                (2.5, 13.5),
+                (2.5, 4.5),
+                (6.5, 4.5),
+            ]);
+        }
+        Icon::Wifi => {
+            arc(8., 13., 10., -PI * 0.75, -PI * 0.25);
+            arc(8., 13., 6.5, -PI * 0.75, -PI * 0.25);
+            arc(8., 13., 3., -PI * 0.75, -PI * 0.25);
+            p.circle_filled(at(8., 13.), st.width * 0.7, color);
+        }
+        Icon::Ethernet => {
+            rrect(2., 3., 12., 9., 2);
+            poly(&[(5., 12.), (5., 14.5)]);
+            poly(&[(11., 12.), (11., 14.5)]);
+            poly(&[(5.5, 6.5), (5.5, 8.5)]);
+            poly(&[(8., 6.5), (8., 8.5)]);
+            poly(&[(10.5, 6.5), (10.5, 8.5)]);
+        }
+        Icon::Globe => {
+            ring(8., 8., 6.);
+            poly(&[(2., 8.), (14., 8.)]);
+            arc(8., 8., 6., -PI / 2., PI / 2.);
+            let pts: Vec<(f32, f32)> = (0..=12)
+                .map(|i| {
+                    let a = -PI / 2. + PI * i as f32 / 12.;
+                    (8. + 2.6 * a.cos(), 8. + 6. * a.sin())
+                })
+                .collect();
+            poly(&pts);
+            let pts: Vec<(f32, f32)> = (0..=12)
+                .map(|i| {
+                    let a = -PI / 2. + PI * i as f32 / 12.;
+                    (8. - 2.6 * a.cos(), 8. + 6. * a.sin())
+                })
+                .collect();
+            poly(&pts);
+        }
+        Icon::Gauge => {
+            arc(8., 10., 6., PI, 2. * PI);
+            poly(&[(8., 10.), (11., 6.)]);
+            p.circle_filled(at(8., 10.), st.width * 0.8, color);
+        }
+        Icon::Bolt => closed(&[
+            (9., 1.5),
+            (3.5, 9.),
+            (7.5, 9.),
+            (7., 14.5),
+            (12.5, 7.),
+            (8.5, 7.),
+        ]),
+        Icon::Power => {
+            arc(8., 8.5, 5.5, -PI * 0.3, PI * 1.3);
+            poly(&[(8., 1.8), (8., 7.)]);
+        }
+        Icon::Undo => {
+            poly(&[(5., 3.5), (2.5, 6.), (5., 8.5)]);
+            poly(&[(2.5, 6.), (10., 6.)]);
+            arc(10., 9.5, 3.5, -PI / 2., PI / 2.);
+            poly(&[(10., 13.), (6., 13.)]);
+        }
+        Icon::Copy => {
+            rrect(5., 5., 9., 9., 2);
+            poly(&[(11., 2.), (2., 2.), (2., 11.)]);
+        }
+        Icon::Chevron => poly(&[(6., 3.5), (10.5, 8.), (6., 12.5)]),
+        Icon::Keyboard => {
+            rrect(1.5, 3.5, 13., 9., 2);
+            for x in [4.5, 7., 9.5, 12.] {
+                p.circle_filled(at(x - 0.5, 6.5), st.width * 0.55, color);
+            }
+            poly(&[(5., 9.5), (11., 9.5)]);
+        }
+        Icon::Import => {
+            poly(&[(8., 2.), (8., 10.)]);
+            poly(&[(4.5, 6.5), (8., 10.), (11.5, 6.5)]);
+            poly(&[(2.5, 11.), (2.5, 14.), (13.5, 14.), (13.5, 11.)]);
+        }
+        Icon::Vault => {
+            rrect(2., 2.5, 12., 11., 2);
+            ring(8., 8., 2.6);
+            poly(&[(8., 5.4), (8., 4.4)]);
+        }
+        Icon::Dot => {
+            p.circle_filled(at(8., 8.), 3.5 * s, color);
+        }
+    }
+}
+
+pub fn icon_at(ui: &Ui, center: Pos2, which: Icon, size: f32, color: Color32) {
+    icon(
+        ui,
+        Rect::from_center_size(center, Vec2::splat(size)),
+        which,
+        color,
+    );
+}
+
+pub fn focus_ring(ui: &Ui, rect: Rect, radius: u8) {
+    ui.painter().rect_stroke(
+        rect.expand(2.),
+        radius + 2,
+        Stroke::new(2., FOCUS),
+        StrokeKind::Outside,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Size {
+    Small,
+    Medium,
+    Large,
+}
+
+pub struct Button<'a> {
+    label: &'a str,
+    kind: Kind,
+    size: Size,
+    icon: Option<Icon>,
+    enabled: bool,
+    busy: bool,
+    shortcut: Option<&'a str>,
+    min_width: f32,
+    tooltip: Option<&'a str>,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            kind: Kind::Secondary,
+            size: Size::Medium,
+            icon: None,
+            enabled: true,
+            busy: false,
+            shortcut: None,
+            min_width: 0.,
+            tooltip: None,
+        }
+    }
+    pub fn primary(label: &'a str) -> Self {
+        Self::new(label).kind(Kind::Primary)
+    }
+    pub fn ghost(label: &'a str) -> Self {
+        Self::new(label).kind(Kind::Ghost)
+    }
+    pub fn danger(label: &'a str) -> Self {
+        Self::new(label).kind(Kind::Danger)
+    }
+    pub fn kind(mut self, kind: Kind) -> Self {
+        self.kind = kind;
+        self
+    }
+    pub fn size(mut self, size: Size) -> Self {
+        self.size = size;
+        self
+    }
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+    pub fn busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
+        self
+    }
+    pub fn shortcut(mut self, s: &'a str) -> Self {
+        self.shortcut = Some(s);
+        self
+    }
+    pub fn min_width(mut self, w: f32) -> Self {
+        self.min_width = w;
+        self
+    }
+    pub fn tooltip(mut self, t: &'a str) -> Self {
+        self.tooltip = Some(t);
+        self
+    }
+
+    pub fn show(self, ui: &mut Ui) -> Response {
+        let (h, pad, fs) = match self.size {
+            Size::Small => (24., 8., 12.),
+            Size::Medium => (28., 12., 13.),
+            Size::Large => (32., 14., 13.),
+        };
+        let label_font = font(fs, Weight::Medium);
+        let galley = ui.painter().layout_no_wrap(
+            self.label.to_owned(),
+            label_font.clone(),
+            Color32::PLACEHOLDER,
+        );
+        let kbd = self.shortcut.map(|s| {
+            ui.painter().layout_no_wrap(
+                s.to_owned(),
+                font(11., Weight::Regular),
+                Color32::PLACEHOLDER,
+            )
+        });
+        let icon_w = if self.icon.is_some() || self.busy {
+            14. + if self.label.is_empty() { 0. } else { 6. }
+        } else {
+            0.
+        };
+        let kbd_w = kbd.as_ref().map_or(0., |g| g.size().x + 14.);
+        let width = if self.label.is_empty() {
+            h
+        } else {
+            (pad * 2. + icon_w + galley.size().x + kbd_w).max(self.min_width)
+        };
+        let enabled = self.enabled && !self.busy;
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, mut resp) = ui.allocate_exact_size(vec2(width, h), sense);
+        let label = self.label.to_owned();
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &label));
+        if ui.is_rect_visible(rect) {
+            let hot = enabled && resp.hovered();
+            let down = enabled && resp.is_pointer_button_down_on();
+            let (bg, border, fg) = match self.kind {
+                Kind::Primary => (
+                    if down {
+                        ACCENT_PRESSED
+                    } else if hot {
+                        ACCENT_HOVER
+                    } else {
+                        ACCENT
+                    },
+                    Color32::TRANSPARENT,
+                    Color32::WHITE,
+                ),
+                Kind::Secondary => (
+                    if down {
+                        PRESSED
+                    } else if hot {
+                        HOVER
+                    } else {
+                        white(5)
+                    },
+                    if hot { BORDER_STRONG } else { BORDER },
+                    TEXT,
+                ),
+                Kind::Ghost => (
+                    if down {
+                        PRESSED
+                    } else if hot {
+                        HOVER
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                    Color32::TRANSPARENT,
+                    if hot { TEXT } else { TEXT_2 },
+                ),
+                Kind::Danger => (
+                    if down {
+                        tint(DANGER, 70)
+                    } else if hot {
+                        tint(DANGER, 46)
+                    } else {
+                        tint(DANGER, 28)
+                    },
+                    tint(DANGER, 90),
+                    DANGER_HOVER,
+                ),
+            };
+            let alpha = if enabled || self.busy { 1. } else { 0.4 };
+            let p = ui.painter();
+            p.rect_filled(rect, R_MD, bg.gamma_multiply(alpha));
+            if border != Color32::TRANSPARENT {
+                p.rect_stroke(
+                    rect,
+                    R_MD,
+                    Stroke::new(1., border.gamma_multiply(alpha)),
+                    StrokeKind::Inside,
+                );
+            }
+            let fg = fg.gamma_multiply(alpha);
+            let mut x = if self.label.is_empty() {
+                rect.center().x - 7.
+            } else {
+                let content = icon_w + galley.size().x + kbd_w;
+                rect.center().x - content / 2.
+            };
+            if self.busy {
+                spinner(ui, pos2(x + 7., rect.center().y), 6., fg);
+                x += icon_w;
+            } else if let Some(i) = self.icon {
+                icon(
+                    ui,
+                    Rect::from_min_size(pos2(x, rect.center().y - 7.), Vec2::splat(14.)),
+                    i,
+                    fg,
+                );
+                x += icon_w;
+            }
+            if !self.label.is_empty() {
+                let gs = galley.size();
+                p.galley(pos2(x, rect.center().y - gs.y / 2.), galley, fg);
+                x += gs.x;
+            }
+            if let Some(k) = kbd {
+                let kc = if self.kind == Kind::Primary {
+                    Color32::from_white_alpha(170)
+                } else {
+                    TEXT_3
+                };
+                let ks = k.size();
+                p.galley(pos2(x + 10., rect.center().y - ks.y / 2.), k, kc);
+            }
+            if resp.has_focus() {
+                focus_ring(ui, rect, R_MD);
+            }
+        }
+        if let Some(t) = self.tooltip {
+            resp = resp.on_hover_text(t);
+        }
+        if enabled {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        resp
+    }
+}
+
+pub fn spinner(ui: &Ui, center: Pos2, r: f32, color: Color32) {
+    let t = ui.input(|i| i.time) as f32;
+    let start = t * 5.;
+    let pts: Vec<Pos2> = (0..=20)
+        .map(|i| {
+            let a = start + i as f32 / 20. * 4.4;
+            center + vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    ui.painter().add(Shape::line(pts, Stroke::new(1.5, color)));
+    ui.ctx().request_repaint();
+}
+
+pub fn kbd(ui: &mut Ui, keys: &str) -> Response {
+    let g = ui.painter().layout_no_wrap(
+        keys.to_owned(),
+        font(11., Weight::Medium),
+        Color32::PLACEHOLDER,
+    );
+    let size = vec2((g.size().x + 10.).max(18.), 18.);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, R_SM, white(8));
+    p.rect_stroke(rect, R_SM, Stroke::new(1., BORDER), StrokeKind::Inside);
+    p.galley(rect.center() - g.size() / 2., g, TEXT_2);
+    resp
+}
+
+pub fn pill(ui: &mut Ui, text: &str, color: Color32, dot: bool) -> Response {
+    let g = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        font(12., Weight::Medium),
+        Color32::PLACEHOLDER,
+    );
+    let dot_w = if dot { 12. } else { 0. };
+    let size = vec2(g.size().x + 16. + dot_w, 22.);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(11), tint(color, 30));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(11),
+        Stroke::new(1., tint(color, 60)),
+        StrokeKind::Inside,
+    );
+    if dot {
+        p.circle_filled(pos2(rect.left() + 12., rect.center().y), 3., color);
+    }
+    p.galley(
+        pos2(rect.left() + 8. + dot_w, rect.center().y - g.size().y / 2.),
+        g,
+        color,
+    );
+    resp
+}
+
+pub fn text(s: impl Into<String>, size: f32, weight: Weight, color: Color32) -> RichText {
+    let rt = RichText::new(s).font(font(size, weight)).color(color);
+    if size >= 20. {
+        rt.extra_letter_spacing(-0.3)
+    } else {
+        rt
+    }
+}
+pub fn mono_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s).font(mono(size)).color(color)
+}
+
+pub fn label(ui: &mut Ui, rt: RichText) -> Response {
+    ui.add(egui::Label::new(rt).truncate().selectable(false))
+}
+
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new()
+        .fill(RAISED)
+        .stroke(Stroke::new(1., BORDER_SUBTLE))
+        .corner_radius(R_LG)
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+pub fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(4.);
+    label(ui, text(title, 14., Weight::Semibold, TEXT));
+    ui.add_space(2.);
+}
+
+pub fn divider(ui: &mut Ui) {
+    let rect = ui.available_rect_before_wrap();
+    let y = rect.top();
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        y,
+        Stroke::new(1., BORDER_SUBTLE),
+    );
+    ui.add_space(1.);
+}
+
+pub struct RowOut {
+    pub response: Response,
+    pub rect: Rect,
+}
+
+pub fn nav_row(
+    ui: &mut Ui,
+    ic: Option<Icon>,
+    title: &str,
+    selected: bool,
+    trailing: Option<(&str, Color32)>,
+    dot: Option<Color32>,
+) -> RowOut {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if selected {
+            p.rect_filled(rect, R_MD, SELECTED);
+        } else if resp.hovered() {
+            p.rect_filled(rect, R_MD, HOVER);
+        }
+        let fg = if selected || resp.hovered() {
+            TEXT
+        } else {
+            TEXT_2
+        };
+        let mut x = rect.left() + 8.;
+        if let Some(i) = ic {
+            icon(
+                ui,
+                Rect::from_min_size(pos2(x, rect.center().y - 7.), Vec2::splat(14.)),
+                i,
+                if selected { TEXT } else { TEXT_3 },
+            );
+            x += 22.;
+        }
+        let mut right = rect.right() - 8.;
+        if let Some((t, c)) = trailing {
+            let g = ui
+                .painter()
+                .layout_no_wrap(t.to_owned(), font(12., Weight::Regular), c);
+            right -= g.size().x;
+            ui.painter()
+                .galley(pos2(right, rect.center().y - g.size().y / 2.), g, c);
+            right -= 8.;
+        }
+        if let Some(c) = dot {
+            ui.painter()
+                .circle_filled(pos2(right - 3., rect.center().y), 3.5, c);
+            right -= 14.;
+        }
+        let job = egui::text::LayoutJob {
+            wrap: egui::text::TextWrapping::truncate_at_width((right - x).max(10.)),
+            ..egui::text::LayoutJob::single_section(
+                title.to_owned(),
+                egui::TextFormat::simple(font(13., Weight::Medium), fg),
+            )
+        };
+        let g = ui.fonts(|f| f.layout_job(job));
+        ui.painter()
+            .galley(pos2(x, rect.center().y - g.size().y / 2.), g, fg);
+        if resp.has_focus() {
+            focus_ring(ui, rect, R_MD);
+        }
+    }
+    RowOut {
+        response: resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+        rect,
+    }
+}
+
+pub fn sidebar_heading(ui: &mut Ui, title: &str, trailing: Option<&str>) {
+    ui.add_space(12.);
+    ui.horizontal(|ui| {
+        ui.add_space(8.);
+        label(ui, text(title, 12., Weight::Medium, TEXT_3));
+        if let Some(t) = trailing {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.);
+                label(ui, text(t, 12., Weight::Regular, TEXT_3));
+            });
+        }
+    });
+    ui.add_space(2.);
+}
+
+pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(32., 18.), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let value = *on;
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, value, name));
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let p = ui.painter();
+    let dim = if ui.is_enabled() { 1. } else { 0.4 };
+    let bg = if *on { ACCENT } else { white(28) }.gamma_multiply(dim);
+    p.rect_filled(rect, CornerRadius::same(9), bg);
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9., t);
+    p.circle_filled(
+        pos2(x, rect.center().y),
+        7.,
+        Color32::WHITE.gamma_multiply(dim),
+    );
+    if resp.has_focus() {
+        focus_ring(ui, rect, 9);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    Frame::new()
+        .fill(INPUT)
+        .stroke(Stroke::new(1., BORDER_SUBTLE))
+        .corner_radius(R_MD)
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            ui.horizontal(|ui| {
+                for (v, name) in options {
+                    let sel = *value == *v;
+                    let g = ui.painter().layout_no_wrap(
+                        (*name).to_owned(),
+                        font(12., Weight::Medium),
+                        Color32::PLACEHOLDER,
+                    );
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(g.size().x + 20., 22.), Sense::click());
+                    let n = (*name).to_owned();
+                    resp.widget_info(|| {
+                        WidgetInfo::selected(WidgetType::RadioButton, true, sel, &n)
+                    });
+                    if sel {
+                        ui.painter().rect_filled(rect, R_SM, ELEVATED);
+                        ui.painter().rect_stroke(
+                            rect,
+                            R_SM,
+                            Stroke::new(1., BORDER),
+                            StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, R_SM, HOVER);
+                    }
+                    ui.painter().galley(
+                        rect.center() - g.size() / 2.,
+                        g,
+                        if sel { TEXT } else { TEXT_2 },
+                    );
+                    if resp.has_focus() {
+                        focus_ring(ui, rect, R_SM);
+                    }
+                    if resp.clicked() && !sel {
+                        *value = *v;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+pub fn search_field(
+    ui: &mut Ui,
+    query: &mut String,
+    hint: &str,
+    shortcut: Option<&str>,
+    id: egui::Id,
+) -> Response {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
+    let has_focus = ui.memory(|m| m.has_focus(id));
+    let p = ui.painter();
+    p.rect_filled(rect, R_MD, INPUT);
+    p.rect_stroke(
+        rect,
+        R_MD,
+        Stroke::new(1., if has_focus { tint(ACCENT, 200) } else { BORDER }),
+        StrokeKind::Inside,
+    );
+    icon(
+        ui,
+        Rect::from_min_size(
+            pos2(rect.left() + 9., rect.center().y - 7.),
+            Vec2::splat(14.),
+        ),
+        Icon::Search,
+        TEXT_3,
+    );
+    let mut right = rect.right() - 6.;
+    if let (Some(s), true) = (shortcut, query.is_empty() && !has_focus) {
+        let g = ui
+            .painter()
+            .layout_no_wrap(s.to_owned(), font(11., Weight::Medium), TEXT_2);
+        let kr = Rect::from_min_size(
+            pos2(right - g.size().x - 10., rect.center().y - 9.),
+            vec2(g.size().x + 10., 18.),
+        );
+        ui.painter().rect_filled(kr, R_SM, white(8));
+        ui.painter()
+            .rect_stroke(kr, R_SM, Stroke::new(1., BORDER), StrokeKind::Inside);
+        ui.painter().galley(kr.center() - g.size() / 2., g, TEXT_2);
+        right = kr.left() - 4.;
+    }
+    let edit = Rect::from_min_max(
+        pos2(rect.left() + 30., rect.top() + 1.),
+        pos2(right, rect.bottom() - 1.),
+    );
+    ui.put(
+        edit,
+        egui::TextEdit::singleline(query)
+            .id(id)
+            .hint_text(RichText::new(hint).color(TEXT_3))
+            .font(font(13., Weight::Regular))
+            .frame(false)
+            .text_color(TEXT)
+            .vertical_align(Align::Center)
+            .margin(Margin::symmetric(0, 6)),
+    )
+}
+
+pub fn stat(ui: &mut Ui, caption: &str, value: &str, mono_value: bool, color: Color32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        label(ui, text(caption, 12., Weight::Regular, TEXT_3));
+        if mono_value {
+            label(ui, mono_text(value, 13., color));
+        } else {
+            label(ui, text(value, 13., Weight::Medium, color));
+        }
+    });
+}
+
+pub fn kv_row(ui: &mut Ui, key: &str, value: &str, mono_value: bool) -> Response {
+    ui.horizontal(|ui| {
+        ui.set_min_height(22.);
+        ui.allocate_ui_with_layout(
+            vec2(150., 22.),
+            Layout::left_to_right(Align::Center),
+            |ui| label(ui, text(key, 13., Weight::Regular, TEXT_3)),
+        );
+        if mono_value {
+            label(ui, mono_text(value, 12.5, TEXT))
+        } else {
+            label(ui, text(value, 13., Weight::Regular, TEXT))
+        }
+    })
+    .inner
+}
+
+pub fn sense_focusable(ui: &mut Ui, rect: Rect, id: egui::Id) -> Response {
+    ui.interact(rect, id, Sense::click())
+}
+
+pub fn align_center<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.with_layout(Layout::top_down(Align::Center), add).inner
+}
+
+pub fn galley_size(ui: &Ui, s: &str, f: egui::FontId) -> Vec2 {
+    ui.painter()
+        .layout_no_wrap(s.to_owned(), f, Color32::PLACEHOLDER)
+        .size()
+}
+
+pub fn painter_text(ui: &Ui, pos: Pos2, anchor: Align2, s: &str, f: egui::FontId, c: Color32) {
+    ui.painter().text(pos, anchor, s, f, c);
+}

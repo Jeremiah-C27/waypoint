@@ -1,37 +1,86 @@
 # Waypoint
 
-Waypoint is a standalone Linux desktop network monitor and VPN profile switcher. The network tools run without opening a credential vault.
+Waypoint is a Linux desktop network monitor and NetworkManager VPN switcher. It runs in the system tray, tells you at a glance whether your connection is healthy, and switches VPN profiles from the keyboard.
 
-## Overview
+## Home
 
-Traffic comes from the default IPv4 interface's kernel byte counters. The graph shows up to 60 recent samples in megabits per second. It measures traffic the computer is already handling. It does not benchmark available bandwidth. The selected interface comes from the lowest-metric active default route in the main IPv4 table. VPN policy routing and split tunnels may route particular applications differently. A route alone cannot prove internet access.
+Home leads with a verdict: Online, Degraded or Offline. Checks run at launch, whenever the default route changes and on the interval chosen in Settings (default one minute).
 
-Run checks sends four ICMP echo requests to that route's gateway and resolves example.com through the system resolver. DNS timing includes local cache and process startup. A gateway can decline ICMP while forwarding traffic normally. The app clears the results when the interface or gateway changes. These checks are local network diagnostics even when a VPN profile is selected.
+- **Internet** opens a TCP connection to 1.1.1.1:443, falling back to 8.8.8.8:443. A failure here means Offline.
+- **Gateway** sends four ICMP echo requests to the default gateway. Some routers drop ICMP, so a gateway failure alone does not degrade the verdict. A ping that cannot run reports its error instead of "No reply".
+- **Resolver** times a system resolver lookup of example.com. It includes local caches and process start-up, so it measures the resolver path rather than a DNS server.
+- **Public IP** asks api.ipify.org through curl. Turn it off in Settings to keep checks local.
 
-## VPN sites
+The default route comes from `ip route get`, which follows policy routing, so a full-tunnel WireGuard profile shows the tunnel interface. Wi-Fi details (network name, band, channel, signal and link rate) come from NetworkManager. Ethernet link speed comes from sysfs.
 
-NetworkManager owns the saved connections and authentication. Waypoint lists WireGuard and VPN profiles, requests activation or deactivation by UUID after confirmation and rechecks OS state. Active means NetworkManager activated the profile. A remote peer may still be unreachable. No password or private key is requested by Waypoint. Activation may prompt through the desktop's own secret agent. Use the plus button to open the connection editor. Configured routes, DNS and automatic reconnection remain under NetworkManager control.
+The throughput graph shows the default interface's kernel byte counters for the last 60 seconds, scaled to a rounded ceiling with labelled gridlines. It shows traffic the computer is already handling. Use the speed test in Diagnostics to measure capacity.
 
-Use Ctrl+K to find a site, the arrow keys to change selection and Enter to select a result. Active VPNs filters the sidebar. Overview resets the filter. Use Open WiFiman to launch an installed WiFiman Desktop for Teleport. WiFiman handles sign-in, invitations and tunnels separately.
+## VPNs
 
-Linux runtime dependencies include a graphical login with OpenGL and X11 or Wayland, coreutils, iproute2, iputils-ping, getent, D-Bus and NetworkManager with nmcli. Optional launchers use nm-connection-editor and gtk-launch. On a system without NetworkManager the interface graph and connection checks still work.
+NetworkManager owns saved connections, credentials and routing. Waypoint lists WireGuard and VPN profiles, connects and disconnects them by UUID, and never receives passwords or keys. Activation may prompt through the desktop's own secret agent.
 
-## Vault sandbox
+- **Connect** is one click. **Disconnect** is one click with an Undo toast; Ctrl+Z also undoes the last VPN change.
+- **Switch to this VPN** disconnects the other active VPNs first. Undo restores the previous set.
+- The detail page shows the tunnel interface, addresses, gateway, DNS servers, endpoint, full or split routing and bytes transferred.
+- **Connect automatically** toggles NetworkManager's autoconnect flag.
+- **Add VPN** opens nm-connection-editor. **Import** loads a WireGuard `.conf` through `nmcli connection import`.
 
-Only the vault sandbox uses the embedded Astra libraries. This independent test area generates synthetic profiles. It never receives NetworkManager credentials. Open it with an unlocked OS Secret Service collection, add a sample site and choose Verify. Regenerate replaces its credentials. Ctrl+K searches the sample list and Ctrl+N adds a sample. Escape locks the vault. Returning to the network overview drops the vault handle, as does five minutes of inactivity. Opening it again relies on the OS session and may not require a password.
+If NetworkManager stops answering, Waypoint keeps the last known list, marks it out of date and keeps polling. A VPN that drops without a request from Waypoint raises a notification.
 
-The SQLite file lives in the per-user local data directory for Waypoint. On Linux this defaults to ~/.local/share/waypoint/profiles.sqlite3. The keyring entry uses service waypoint.local.v1 and account desktop. Losing that entry makes existing ciphertext unrecoverable. An inaccessible vault fails closed. Deletion removes the database row and cannot revoke a remote session or erase backups.
+## Diagnostics
+
+Diagnostics shows each check with what it measured, a speed test and a history of recent checks. The speed test uses curl against Cloudflare's speed endpoints, downloading about 50 MB and uploading 20 MB.
+
+## Tray and notifications
+
+Waypoint registers a StatusNotifierItem. The tray menu shows the current status, toggles each VPN, runs checks and opens or quits the app. With **Close to tray** on, closing the window keeps Waypoint running. Desktop notifications report lost and restored internet and unexpected VPN drops. **Start at login** writes `~/.config/autostart/waypoint.desktop`, which launches Waypoint with `--hidden`. Without a tray host, closing the window quits.
+
+## Keyboard
+
+| Keys | Action |
+| --- | --- |
+| Ctrl K | Search VPNs and run any command |
+| ? | Shortcut sheet |
+| G then H, V or D / Ctrl 1–4 | Home, VPNs, Diagnostics, Settings |
+| Ctrl , | Settings |
+| / | Filter VPNs |
+| J K or ↑ ↓ | Move through the VPN list |
+| Enter | Open the selected VPN |
+| Space | Connect or disconnect the selected VPN |
+| Ctrl Z | Undo the last VPN change |
+| Ctrl Shift D | Disconnect all VPNs |
+| R | Run checks |
+| Ctrl R | Reload VPNs and link details |
+| Esc | Close an overlay, clear a filter or go back |
+| Ctrl W | Hide to tray |
+| Ctrl Q | Quit |
+
+## Settings
+
+Settings live in `~/.config/waypoint/settings.conf`. They cover start at login, close to tray, notifications, the check interval (manual, 30 seconds, 1 minute or 5 minutes) and the public IP lookup. The Integrations section reports which optional tools are installed.
+
+## Runtime dependencies
+
+A graphical session with OpenGL and X11 or Wayland, D-Bus, iproute2, iputils-ping, getent, coreutils and NetworkManager with nmcli. Optional: curl (public IP and speed test), nm-connection-editor, zenity or kdialog (file picker), a StatusNotifierItem host, and WiFiman Desktop for Teleport. On a system without NetworkManager the link details, graph and checks still work.
+
+## Vault sandbox (developer only)
+
+Start with `--dev-vault` or `WAYPOINT_DEV_VAULT=1` to show the vault sandbox at the bottom of the sidebar. It is an independent test area for the embedded Astra libraries and generates synthetic profiles only; it never receives NetworkManager credentials. Unlock with Enter, add a sample with Ctrl+N, search with Ctrl+F and lock with Esc or Ctrl+L. It locks after five minutes of inactivity.
+
+The SQLite file lives in the per-user local data directory, `~/.local/share/waypoint/profiles.sqlite3` on Linux. The keyring entry uses service `waypoint.local.v1` and account `desktop`. Losing that entry makes existing ciphertext unrecoverable. An inaccessible vault fails closed. Deletion removes the database row and cannot revoke a remote session or erase backups.
+
+The Rust library stores a profile in one atomic SQLite statement. Each field uses Astra's single-shot AES-256-GCM API with a fresh random nonce. The expected site ID, resource type, version label and field name are authenticated. A separately authenticated marker checks the OS key on reopen. IDs, row count and lengths remain visible. A full rollback, deletion, or compromise of the logged-in OS account is outside this protection. Secret wrappers redact Debug output and wipe their owned allocations on drop. This does not cover UI text, driver copies or memory dumps.
+
+The private vendor directory contains unmodified source and manifests for astra-kms-core and astra-kms-streaming from AstraRMM/kms at a84b1b6a4d341f123e3cf5a58bd23d69a53dc5d6, the upstream Apache license and a workspace manifest reduced to those two members. Keep this build private and synthetic pending library qualification and release approval.
+
+## Fonts
+
+Inter 4.1 and JetBrains Mono 2.304 are bundled under `assets/fonts` with their SIL Open Font License texts. A system Noto Sans CJK or Droid Sans Fallback font is used for CJK profile names when present.
 
 ## Build on a dedicated machine
 
 Use the pinned Rust toolchain. Linux needs a C compiler, CMake, pkg-config, D-Bus development headers, a running Secret Service, and a desktop with OpenGL and X11 or Wayland. Use `cargo run --locked` for a development build. Windows and macOS backends are configured but unverified. The verification scripts install packages and create a disposable session on a fresh Ubuntu check VM only.
 
-## Scope
-
-The Rust library stores a profile in one atomic SQLite statement. Each field uses Astra's single-shot AES-256-GCM API with a fresh random nonce. The expected site ID, resource type, version label and field name are authenticated. A separately authenticated marker checks the OS key on reopen. IDs, row count and lengths remain visible. A full rollback, deletion, or compromise of the logged-in OS account is outside this protection. Secret wrappers redact Debug output and wipe their owned allocations on drop. This does not cover UI text, driver copies or memory dumps.
-
-The private vendor directory contains unmodified source and manifests for astra-kms-core and astra-kms-streaming from AstraRMM/kms at a84b1b6a4d341f123e3cf5a58bd23d69a53dc5d6, the upstream Apache license and a workspace manifest reduced to those two members. The app uses the core secret types and the streaming ASTENV02 format. Keep this build private and synthetic pending library qualification and release approval.
-
 ## Verification
 
-The desktop smoke test runs in Xvfb with a disposable Secret Service instance. It measures the VM's network, substitutes a private nmcli test double to avoid changing VM routes, checks both activation and deactivation, captures compact and regular layouts, and exercises the synthetic vault. The simulated profiles are only loaded in the test process.
+`verify.sh` runs formatting, a locked build, Clippy, the unit tests and the desktop smoke test. The smoke test runs in Xvfb with a disposable Secret Service instance and a private nmcli test double, so it never changes the VM's routes. It drives the app entirely from the keyboard: onboarding, the command palette, connect and undo, list navigation, the VPN detail page, every section, the shortcut sheet, a compact window and the vault sandbox. It saves a screenshot of each screen.

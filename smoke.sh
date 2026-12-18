@@ -1,78 +1,133 @@
 set -euo pipefail
 trap 'echo "Desktop smoke failed on line $LINENO"' ERR
-mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME/waypoint" /tmp/shots
 eval "$(head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets)"
 cargo test --locked native_roundtrip -- --ignored
 source network-smoke.sh
-target/debug/waypoint &
+printf 'public_ip=false\ncheck_interval=30\n' >"$XDG_CONFIG_HOME/waypoint/settings.conf"
+on="$XDG_RUNTIME_DIR/nm/00000000-0000-0000-0000-000000000001"
+target/debug/waypoint --dev-vault &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
 window=$(timeout 25 xdotool search --sync --onlyvisible --name '^Waypoint$' | head -1)
-sleep 2
-click_primary() {
-    xdotool mousemove --window "$window" 10 10
-    sleep 0.3
-    import -window "$window" /tmp/waypoint-ui.png
-    read -r x y < <(python3 - "${1:-0}" <<'PY'
-from PIL import Image
-import sys
-im = Image.open("/tmp/waypoint-ui.png").convert("RGB")
-pts = [(x,y) for y in range(0,im.height,2) for x in range(int(sys.argv[1]),im.width-30)
-       if all(all(abs(a-b)<8 for a,b in zip(im.getpixel((x+dx,y)),(109,104,220))) for dx in (0,10,20,30))]
-assert pts, 'No primary button found'
-x,y = min(pts,key=lambda p:(p[1],p[0]))
-print(x+15,y+12)
-PY
-)
-    xdotool mousemove --window "$window" "$x" "$y" click 1
+sleep 3
+shot() {
+    xdotool mousemove --window "$window" 5 5
     sleep 1
+    import -window "$window" "/tmp/shots/$1.png"
 }
-click_at() {
-    xdotool mousemove --window "$window" "$1" "$2" click 1
-    sleep 1
+key() {
+    xdotool windowfocus --sync "$window" key --clearmodifiers "$@"
+    sleep 0.6
 }
-click_primary
+palette() {
+    key ctrl+k
+    xdotool type --delay 40 "$1"
+    sleep 0.8
+    key Return
+}
+wait_for() {
+    for _ in $(seq 40); do
+        if eval "$1"; then return 0; fi
+        sleep 0.25
+    done
+    echo "Timed out waiting for: $1"
+    return 1
+}
+shot welcome
+key Escape
+grep -q '^onboarded=true' "$XDG_CONFIG_HOME/waypoint/settings.conf"
 sleep 6
-import -window "$window" /tmp/network.png
-click_at 80 254
-click_primary 240
-test ! -f "$XDG_RUNTIME_DIR/active"
-click_primary 240
-sleep 2
-test -f "$XDG_RUNTIME_DIR/active"
-import -window "$window" /tmp/vpn.png
-click_primary 240
-test -f "$XDG_RUNTIME_DIR/active"
-click_primary 240
-sleep 2
-test ! -f "$XDG_RUNTIME_DIR/active"
-click_at 88 126
-xdotool windowsize "$window" 880 620
+shot home
+key ctrl+k
+xdotool type --delay 40 "amst"
+sleep 0.8
+shot palette
+key Return
+wait_for 'test -f "$on"'
+sleep 1.5
+shot connected
+key ctrl+z
+wait_for 'test ! -f "$on"'
+key ctrl+2
+key j
+key space
+wait_for 'test -f "$on"'
+sleep 1.5
+shot vpns
+key Return
+sleep 1.5
+shot vpn
+key space
+wait_for 'test ! -f "$on"'
+key Escape
+london="$XDG_RUNTIME_DIR/nm/00000000-0000-0000-0000-000000000002"
+palette "connect london"
+wait_for 'test -f "$london"'
 sleep 1
-import -window "$window" /tmp/compact.png
-xdotool windowsize "$window" 1140 740
+palette "switch to amst"
+wait_for 'test -f "$on" && test ! -f "$london"'
 sleep 1
-click_at 100 704
-click_primary
-click_primary
-xdotool windowfocus "$window" key ctrl+n
+shot switched
+key ctrl+z
+wait_for 'test ! -f "$on" && test -f "$london"'
 sleep 1
-xdotool key Escape
+key ctrl+shift+d
+wait_for 'test ! -f "$london"'
+key ctrl+3
 sleep 1
-click_primary
-xdotool key ctrl+k
+shot diagnostics
+key ctrl+4
 sleep 1
-xdotool type "Studio"
+shot settings
+key question
 sleep 1
-click_primary 240
-xdotool mousemove --window "$window" 10 10
+shot shortcuts
+key Escape
+touch "$XDG_RUNTIME_DIR/nm/fail"
+key ctrl+2
+key ctrl+r
+sleep 3
+shot stale
+rm "$XDG_RUNTIME_DIR/nm/fail"
+key ctrl+1
+xdotool windowsize "$window" 760 540
+sleep 1.5
+shot compact
+xdotool windowsize "$window" 1180 780
 sleep 1
-import -window "$window" /tmp/waypoint-ui.png
+palette "vault sandbox"
+sleep 1
+key Return
+sleep 3
+key ctrl+n
+key ctrl+n
+key ctrl+f
+xdotool type --delay 40 "Studio"
+sleep 1
+shot vault
 python3 - <<'PY'
 from pathlib import Path
-import os,sqlite3
+import os, sqlite3
 db, = Path(os.environ['XDG_DATA_HOME']).rglob('profiles.sqlite3')
 with sqlite3.connect(db) as conn:
-    assert conn.execute("SELECT count(*) FROM sites").fetchone()==(2,)
+    assert conn.execute("SELECT count(*) FROM sites").fetchone() == (2,)
 PY
+key Escape
+key Escape
+sleep 0.5
+shot vault-locked
+key ctrl+1
 kill -0 "$pid"
+key ctrl+q
+for _ in $(seq 40); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.25
+done
+if kill -0 "$pid" 2>/dev/null; then
+    echo "Ctrl+Q did not quit"
+    exit 1
+fi
+trap - EXIT
+wait "$pid"
+echo "Desktop smoke passed"
