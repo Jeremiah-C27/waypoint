@@ -126,10 +126,6 @@ impl Mode {
     pub fn hashed(self) -> bool {
         matches!(self, Mode::Lacp | Mode::Xor | Mode::Tlb)
     }
-
-    pub fn aggregates(self) -> bool {
-        !matches!(self, Mode::ActiveBackup | Mode::Broadcast)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
