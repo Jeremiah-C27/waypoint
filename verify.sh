@@ -11,3 +11,4 @@ export XDG_DATA_HOME="$XDG_RUNTIME_DIR/data"
 export XDG_CONFIG_HOME="$XDG_RUNTIME_DIR/config"
 export LIBGL_ALWAYS_SOFTWARE=1
 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash smoke.sh
+bash teaming-nm-check.sh

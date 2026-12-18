@@ -41,6 +41,97 @@ def value(p, f):
 if os.path.exists(os.path.join(state, "fail")):
     sys.stderr.write("Error: NetworkManager is not running.\n")
     sys.exit(8)
+import json, uuid as uuidlib
+teams_path = os.path.join(state, "teams.json")
+try:
+    teams = json.load(open(teams_path))
+except FileNotFoundError:
+    teams = []
+def save():
+    json.dump(teams, open(teams_path, "w"))
+def team(u):
+    return next((c for c in teams if c["uuid"] == u), None)
+def bond_of(c):
+    return next((b for b in teams if b["type"] == "bond" and c.get("master") in (b["uuid"], b["ifname"], b["name"])), None)
+def team_value(c, f):
+    return {
+        "UUID": c["uuid"], "TYPE": c["type"], "NAME": c["name"], "AUTOCONNECT": "yes",
+        "DEVICE": c["ifname"] if c["active"] else "", "ACTIVE": "yes" if c["active"] else "no",
+    }.get(f, "")
+def pairs(items):
+    return dict(zip(items[0::2], items[1::2]))
+nics = ["eth0", "eth1", "eth2", "eth3"]
+if rest[:2] in (["device", "status"], ["dev", "status"]):
+    for d in nics:
+        port = next((c for c in teams if c["type"] != "bond" and c["ifname"] == d and c["active"]), None)
+        if port:
+            row = (d, "ethernet", "connected", port["name"])
+        elif d == "eth0":
+            row = (d, "ethernet", "connected", "Wired connection 1")
+        else:
+            row = (d, "ethernet", "disconnected", "")
+        print(":".join(x.replace(":", "\\:") for x in row))
+    for b in teams:
+        if b["type"] == "bond" and b["active"]:
+            print(":".join((b["ifname"], "bond", "connected", b["name"])))
+    sys.exit(0)
+if rest[:2] in (["device", "connect"], ["dev", "connect"]):
+    sys.exit(0)
+if rest[:1] in (["connection"], ["con"], ["c"]):
+    sub = rest[1:]
+    target = sub[2] if len(sub) > 2 and sub[1] == "uuid" else None
+    c = team(target) if target else None
+    if sub[:1] == ["show"] and c:
+        lines = ["connection.id:" + c["name"], "connection.uuid:" + c["uuid"], "connection.type:" + c["type"],
+                 "connection.interface-name:" + c["ifname"], "connection.master:" + c.get("master", ""),
+                 "connection.slave-type:" + ("bond" if c.get("master") else "")]
+        if c["type"] == "bond":
+            lines += ["bond.options:" + c["options"]] + ["%s:%s" % (k, c.get(k, "")) for k in ("ipv4.method", "ipv4.addresses", "ipv4.gateway", "ipv4.dns")]
+        print("\n".join(lines))
+        sys.exit(0)
+    if sub[:1] == ["show"] and not target and "--active" not in sub:
+        for c in teams:
+            print(":".join(team_value(c, f) for f in (fields or ["NAME", "UUID", "TYPE", "DEVICE"])))
+    if sub[:1] == ["add"]:
+        kv = pairs(sub[1:])
+        kind = "bond" if kv.get("type") == "bond" else "802-3-ethernet"
+        if kind == "bond" and any(t["ifname"] == kv["ifname"] for t in teams if t["type"] == "bond"):
+            sys.stderr.write("Error: interface already in use.\n")
+            sys.exit(4)
+        c = {"uuid": str(uuidlib.uuid4()), "type": kind, "name": kv["con-name"], "ifname": kv["ifname"],
+             "active": False, "options": kv.get("bond.options", ""), "master": kv.get("master", "")}
+        for k in ("ipv4.method", "ipv4.addresses", "ipv4.gateway", "ipv4.dns"):
+            if k in kv:
+                c[k] = kv[k]
+        teams.append(c)
+        save()
+        print("Connection '%s' (%s) successfully added." % (c["name"], c["uuid"]))
+        sys.exit(0)
+    if sub[:1] == ["up"] and team(sub[-1]):
+        c = team(sub[-1])
+        c["active"] = True
+        if c["type"] != "bond" and bond_of(c):
+            bond_of(c)["active"] = True
+        save()
+        print("Connection successfully activated")
+        sys.exit(0)
+    if sub[:1] in (["modify"], ["mod"]) and c:
+        kv = pairs(sub[3:])
+        if "bond.options" in kv:
+            c["options"] = kv["bond.options"]
+        for k in ("ipv4.method", "ipv4.addresses", "ipv4.gateway", "ipv4.dns"):
+            if k in kv:
+                c[k] = kv[k]
+        save()
+        sys.exit(0)
+    if sub[:1] in (["delete"], ["del"]):
+        if not c:
+            sys.stderr.write("Error: unknown connection.\n")
+            sys.exit(10)
+        teams.remove(c)
+        save()
+        print("Connection '%s' (%s) successfully deleted." % (c["name"], c["uuid"]))
+        sys.exit(0)
 if rest[:1] in (["connection"], ["con"], ["c"]):
     sub = rest[1:]
     if sub[:1] == ["show"]:

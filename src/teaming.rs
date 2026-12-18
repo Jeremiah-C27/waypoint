@@ -1,0 +1,1199 @@
+use crate::{
+    monitor::{Monitor, Tone},
+    network::{
+        Job, NmError, Outcome,
+        teaming::{
+            self, Adapter, Hash, Health, Ipv4, LacpRate, Mode, Options, Snapshot, Spec, SwitchNeed,
+            Team,
+        },
+    },
+    theme::*,
+    widgets::{self, Button, Icon, Size, kbd, label, mono_text, pill, text},
+};
+use eframe::egui::{
+    self, Align, Align2, Color32, Context, Frame, Id, Key, Layout, Margin, Modifiers, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq)]
+enum IpChoice {
+    Auto,
+    Manual,
+    Disabled,
+    Keep,
+}
+
+struct Dialog {
+    edit: Option<String>,
+    name: String,
+    interface: String,
+    options: Options,
+    miimon: String,
+    members: Vec<String>,
+    ip: IpChoice,
+    original: Ipv4,
+    address: String,
+    gateway: String,
+    dns: String,
+    error: Option<String>,
+}
+
+impl Dialog {
+    fn ipv4(&self) -> Option<Ipv4> {
+        match self.ip {
+            IpChoice::Auto => Some(Ipv4::Auto),
+            IpChoice::Disabled => Some(Ipv4::Disabled),
+            IpChoice::Manual => Some(Ipv4::Manual {
+                address: self.address.trim().to_owned(),
+                gateway: Some(self.gateway.trim().to_owned()).filter(|g| !g.is_empty()),
+                dns: self
+                    .dns
+                    .split([',', ' '])
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            }),
+            IpChoice::Keep => None,
+        }
+    }
+
+    fn check(&mut self, snap: &Snapshot) -> Option<(Options, Option<Ipv4>)> {
+        self.error = None;
+        let mut options = self.options.clone();
+        match self.miimon.trim().parse() {
+            Ok(n) => options.miimon = n,
+            Err(_) => {
+                self.error = Some("Link check interval must be a number of milliseconds.".into());
+                return None;
+            }
+        }
+        if options.mode != Mode::ActiveBackup {
+            options.primary = None;
+        }
+        let ipv4 = self.ipv4();
+        let result = match &self.edit {
+            None => teaming::validate(
+                &Spec {
+                    name: self.name.clone(),
+                    interface: self.interface.clone(),
+                    options: options.clone(),
+                    ipv4: ipv4.clone().unwrap_or(Ipv4::Auto),
+                    members: self.members.clone(),
+                },
+                snap,
+            ),
+            Some(uuid) => {
+                let members: Vec<String> = snap
+                    .team(uuid)
+                    .map(|t| t.members.iter().map(|m| m.device.clone()).collect())
+                    .unwrap_or_default();
+                teaming::validate_options(&options, &members)
+                    .and_then(|()| ipv4.as_ref().map_or(Ok(()), Ipv4::validate))
+            }
+        };
+        match result {
+            Ok(()) => Some((options, ipv4)),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+}
+
+enum Confirm {
+    Delete {
+        uuid: String,
+        name: String,
+    },
+    Remove {
+        uuid: String,
+        team: String,
+        device: String,
+    },
+}
+
+#[derive(Default)]
+pub struct TeamingPage {
+    snap: Option<Snapshot>,
+    error: Option<NmError>,
+    loading: Job<Result<Snapshot, NmError>>,
+    loaded_at: Option<Instant>,
+    op: Job<Outcome>,
+    working: Option<String>,
+    cursor: Option<usize>,
+    dialog: Option<Dialog>,
+    confirm: Option<Confirm>,
+    scroll: bool,
+}
+
+pub fn speed(mbps: u32) -> String {
+    if mbps >= 1000 {
+        let g = mbps as f32 / 1000.;
+        if (g - g.round()).abs() < 0.05 {
+            format!("{} Gb/s", g.round())
+        } else {
+            format!("{g:.1} Gb/s")
+        }
+    } else {
+        format!("{mbps} Mb/s")
+    }
+}
+
+fn health_view(h: Health) -> (Color32, String) {
+    match h {
+        Health::Up => (SUCCESS, "Up".into()),
+        Health::Degraded { up, total } => (WARNING, format!("Degraded · {up} of {total} carrying")),
+        Health::Down => (DANGER, "Down".into()),
+        Health::Inactive => (TEXT_3, "Inactive".into()),
+        Health::Active => (SUCCESS, "Active".into()),
+    }
+}
+
+fn switch_text(m: Mode) -> &'static str {
+    match m.switch() {
+        SwitchNeed::None => "Any switch",
+        SwitchNeed::Lacp => "Switch with LACP",
+        SwitchNeed::Static => "Static switch group",
+    }
+}
+
+fn ipv4_text(ip: &Ipv4) -> String {
+    match ip {
+        Ipv4::Auto => "Automatic (DHCP)".into(),
+        Ipv4::Disabled => "None".into(),
+        Ipv4::Manual { address, .. } => address.clone(),
+        Ipv4::Other(m) if m == "external" => "Managed elsewhere".into(),
+        Ipv4::Other(m) => format!("NetworkManager: {m}"),
+    }
+}
+
+fn cell<R>(ui: &mut Ui, w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(vec2(w, 28.), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_width(w);
+        add(ui)
+    })
+    .inner
+}
+
+fn dot(ui: &mut Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
+    ui.painter().circle_filled(r.center(), 3.5, color);
+}
+
+fn warning_line(ui: &mut Ui, msg: &str, color: Color32) {
+    ui.horizontal_wrapped(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(14., 16.), Sense::hover());
+        widgets::icon(
+            ui,
+            egui::Rect::from_center_size(r.center(), vec2(13., 13.)),
+            Icon::Alert,
+            color,
+        );
+        ui.add(egui::Label::new(text(msg, 12.5, Weight::Regular, TEXT_2)).wrap());
+    });
+}
+
+fn modal_frame(ctx: &Context) -> Frame {
+    Frame::new()
+        .fill(ELEVATED)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(R_XL)
+        .inner_margin(Margin::same(20))
+        .shadow(ctx.style().visuals.window_shadow)
+}
+
+fn field(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, w: f32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        label(ui, text(caption, 12., Weight::Medium, TEXT_2));
+        ui.add_sized(
+            vec2(w, 30.),
+            egui::TextEdit::singleline(value)
+                .hint_text(RichText::new(hint).color(TEXT_3))
+                .font(font(13., Weight::Regular))
+                .margin(Margin::symmetric(8, 6)),
+        );
+    });
+}
+
+impl TeamingPage {
+    pub fn overlay(&self) -> bool {
+        self.dialog.is_some() || self.confirm.is_some()
+    }
+
+    pub fn summary(&self) -> Option<(usize, Color32)> {
+        let snap = self.snap.as_ref()?;
+        let active: Vec<&Team> = snap.teams.iter().filter(|t| t.active).collect();
+        if active.is_empty() {
+            return None;
+        }
+        let bad = active
+            .iter()
+            .any(|t| matches!(t.health(), Health::Degraded { .. } | Health::Down));
+        Some((active.len(), if bad { WARNING } else { SUCCESS }))
+    }
+
+    pub fn tick(&mut self, ctx: &Context, m: &Monitor, visible: bool) {
+        if let Some(r) = self.loading.poll() {
+            match r {
+                Ok(s) => {
+                    let n = s.teams.len();
+                    self.cursor = self.cursor.filter(|c| *c < n);
+                    self.snap = Some(s);
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(o) = self.op.poll() {
+            let tone = match o {
+                Outcome::Done(_) => Tone::Success,
+                Outcome::Failed(_) => Tone::Error,
+            };
+            m.info(o.message(), tone);
+            self.working = None;
+            self.loaded_at = None;
+            m.refresh();
+        }
+        let due = match self.loaded_at {
+            None => true,
+            Some(t) => visible && t.elapsed() >= Duration::from_secs(3),
+        };
+        if due && !self.loading.busy() && self.loading.start(teaming::snapshot) {
+            self.loaded_at = Some(Instant::now());
+        }
+        if visible || self.loading.busy() || self.op.busy() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn run(&mut self, m: &Monitor, key: String, f: impl FnOnce() -> Outcome + Send + 'static) {
+        if self.op.start(f) {
+            self.working = Some(key);
+        } else {
+            m.info("Another team change is still running", Tone::Info);
+        }
+    }
+
+    pub fn open_new(&mut self) {
+        let Some(snap) = &self.snap else { return };
+        self.dialog = Some(Dialog {
+            edit: None,
+            name: snap.next_name(),
+            interface: snap.next_interface(),
+            options: Options::new(Mode::Alb),
+            miimon: "100".into(),
+            members: Vec::new(),
+            ip: IpChoice::Auto,
+            original: Ipv4::Auto,
+            address: String::new(),
+            gateway: String::new(),
+            dns: String::new(),
+            error: None,
+        });
+    }
+
+    fn open_edit(&mut self, t: &Team) {
+        let Some(uuid) = t.uuid.clone() else { return };
+        let (ip, address, gateway, dns) = match &t.ipv4 {
+            Ipv4::Auto => (IpChoice::Auto, String::new(), String::new(), String::new()),
+            Ipv4::Disabled => (
+                IpChoice::Disabled,
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+            Ipv4::Manual {
+                address,
+                gateway,
+                dns,
+            } => (
+                IpChoice::Manual,
+                address.clone(),
+                gateway.clone().unwrap_or_default(),
+                dns.join(", "),
+            ),
+            Ipv4::Other(_) => (IpChoice::Keep, String::new(), String::new(), String::new()),
+        };
+        self.dialog = Some(Dialog {
+            edit: Some(uuid),
+            name: t.name.clone(),
+            interface: t.interface.clone(),
+            options: t.options.clone(),
+            miimon: t.options.miimon.to_string(),
+            members: t.members.iter().map(|m| m.device.clone()).collect(),
+            ip,
+            original: t.ipv4.clone(),
+            address,
+            gateway,
+            dns,
+            error: None,
+        });
+    }
+
+    fn keys(&mut self, ui: &Ui) {
+        if self.overlay() || ui.ctx().wants_keyboard_input() {
+            return;
+        }
+        let Some(snap) = self.snap.clone() else {
+            return;
+        };
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.open_new();
+            return;
+        }
+        if ui.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let n = snap.teams.len();
+        if n == 0 {
+            return;
+        }
+        let plain = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        if plain(Key::ArrowDown) || plain(Key::J) {
+            self.cursor = Some(self.cursor.map_or(0, |c| (c + 1).min(n - 1)));
+            self.scroll = true;
+        }
+        if plain(Key::ArrowUp) || plain(Key::K) {
+            self.cursor = Some(self.cursor.map_or(n - 1, |c| c.saturating_sub(1)));
+            self.scroll = true;
+        }
+        let Some(t) = self.cursor.and_then(|c| snap.teams.get(c)) else {
+            return;
+        };
+        let Some(uuid) = t.uuid.clone() else { return };
+        if plain(Key::E) || plain(Key::Enter) {
+            self.open_edit(t);
+        } else if plain(Key::Delete) || plain(Key::Backspace) {
+            self.confirm = Some(Confirm::Delete {
+                uuid,
+                name: t.name.clone(),
+            });
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, m: &Monitor) {
+        self.keys(ui);
+        let snap = self.snap.clone();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                label(ui, text("Teaming", 20., Weight::Semibold, TEXT));
+                label(
+                    ui,
+                    text(
+                        "Combine Ethernet adapters into one link for more bandwidth or automatic failover.",
+                        13.,
+                        Weight::Regular,
+                        TEXT_2,
+                    ),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if Button::primary("New team")
+                    .icon(Icon::Plus)
+                    .shortcut("Ctrl N")
+                    .enabled(snap.is_some())
+                    .show(ui)
+                    .clicked()
+                {
+                    self.open_new();
+                }
+                if Button::ghost("")
+                    .icon(Icon::Refresh)
+                    .tooltip("Refresh")
+                    .busy(self.loading.busy())
+                    .show(ui)
+                    .clicked()
+                {
+                    self.loaded_at = None;
+                }
+            });
+        });
+        ui.add_space(16.);
+        let Some(snap) = snap else {
+            match &self.error {
+                Some(e) => self.unavailable(ui, e),
+                None => {
+                    label(ui, text("Loading teams…", 13., Weight::Regular, TEXT_3));
+                }
+            }
+            return;
+        };
+        if let Some(e) = &self.error {
+            warning_line(
+                ui,
+                &format!("Showing the last known state. {}", e.message()),
+                WARNING,
+            );
+            ui.add_space(8.);
+        }
+        if snap.teams.is_empty() {
+            self.empty(ui, &snap);
+        }
+        for (i, t) in snap.teams.iter().enumerate() {
+            self.team_card(ui, m, t, self.cursor == Some(i), &snap);
+            ui.add_space(12.);
+        }
+        self.adapters(ui, &snap);
+        self.dialogs(ui.ctx(), m, &snap);
+    }
+
+    fn unavailable(&self, ui: &mut Ui, e: &NmError) {
+        widgets::card(ui, |ui| {
+            label(
+                ui,
+                text("Teaming isn't available", 15., Weight::Semibold, TEXT),
+            );
+            ui.add_space(4.);
+            let msg = match e {
+                NmError::NotInstalled if cfg!(windows) => {
+                    "Windows teaming support depends on which teaming stack this PC has. Run scripts/teaming-probe.ps1 in PowerShell and share the result."
+                        .to_owned()
+                }
+                NmError::NotInstalled => {
+                    "Teaming uses NetworkManager. Install NetworkManager with nmcli to create and manage teams."
+                        .to_owned()
+                }
+                other => other.message(),
+            };
+            ui.add(egui::Label::new(text(msg, 13., Weight::Regular, TEXT_2)).wrap());
+        });
+    }
+
+    fn empty(&self, ui: &mut Ui, snap: &Snapshot) {
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(36., 36.), Sense::hover());
+                ui.painter().rect_filled(r, R_LG, ACCENT_SUBTLE);
+                widgets::icon_at(ui, r.center(), Icon::Team, 18., ACCENT_TEXT);
+                ui.add_space(6.);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    label(ui, text("No teams yet", 15., Weight::Semibold, TEXT));
+                    let free = snap.free().count();
+                    label(
+                        ui,
+                        text(
+                            match free {
+                                0 => "No free Ethernet adapters were found.".to_owned(),
+                                1 => "1 Ethernet adapter is free. A team with one adapter is ready for more later.".to_owned(),
+                                n => format!("{n} Ethernet adapters are free to combine."),
+                            },
+                            13.,
+                            Weight::Regular,
+                            TEXT_2,
+                        ),
+                    );
+                });
+            });
+        });
+        ui.add_space(12.);
+    }
+
+    fn team_card(&mut self, ui: &mut Ui, m: &Monitor, t: &Team, selected: bool, snap: &Snapshot) {
+        let busy = t.uuid.is_some() && self.working.as_deref() == t.uuid.as_deref();
+        let (color, status) = health_view(t.health());
+        let frame = Frame::new()
+            .fill(RAISED)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if selected {
+                    tint(ACCENT, 160)
+                } else {
+                    BORDER_SUBTLE
+                },
+            ))
+            .corner_radius(R_LG)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    dot(ui, color);
+                    label(ui, text(&t.name, 15., Weight::Semibold, TEXT));
+                    label(ui, mono_text(&t.interface, 12., TEXT_3));
+                    pill(ui, t.mode().title(), ACCENT_TEXT, false);
+                    if !t.managed() {
+                        pill(ui, "Outside NetworkManager", TEXT_3, false);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let Some(uuid) = t.uuid.clone() else { return };
+                        if Button::ghost("")
+                            .icon(Icon::Close)
+                            .size(Size::Small)
+                            .tooltip("Delete team")
+                            .enabled(!busy)
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.confirm = Some(Confirm::Delete {
+                                uuid: uuid.clone(),
+                                name: t.name.clone(),
+                            });
+                        }
+                        if Button::new("Edit")
+                            .size(Size::Small)
+                            .enabled(!busy)
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.open_edit(t);
+                        }
+                        let free: Vec<&Adapter> = snap.free().collect();
+                        ui.add_enabled_ui(!busy && !free.is_empty(), |ui| {
+                            ui.menu_button(
+                                RichText::new("Add adapter").font(font(12., Weight::Medium)),
+                                |ui| {
+                                    for a in &free {
+                                        let label = match a.sys.speed {
+                                            Some(s) => format!("{}  ·  {}", a.device, speed(s)),
+                                            None => a.device.clone(),
+                                        };
+                                        if ui.button(label).clicked() {
+                                            let (u, d) = (uuid.clone(), a.device.clone());
+                                            self.run(m, uuid.clone(), move || {
+                                                teaming::add_member(&u, &d)
+                                            });
+                                            ui.close_menu();
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        if busy {
+                            let (r, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+                            widgets::spinner(ui, r.center(), 6., TEXT_2);
+                        }
+                    });
+                });
+                ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 32.;
+                    widgets::stat(ui, "Status", &status, false, color);
+                    widgets::stat(
+                        ui,
+                        "Capacity",
+                        &t.capacity().map_or_else(|| "—".into(), speed),
+                        false,
+                        TEXT,
+                    );
+                    widgets::stat(ui, "Needs", switch_text(t.mode()), false, TEXT);
+                    widgets::stat(ui, "Address", &ipv4_text(&t.ipv4), false, TEXT);
+                });
+                ui.add_space(12.);
+                self.members(ui, t, busy);
+                let warnings = t.warnings();
+                if !warnings.is_empty() {
+                    ui.add_space(8.);
+                    for w in &warnings {
+                        warning_line(ui, w, WARNING);
+                    }
+                }
+            });
+        if selected && self.scroll {
+            frame.response.scroll_to_me(None);
+            self.scroll = false;
+        }
+    }
+
+    fn members(&mut self, ui: &mut Ui, t: &Team, busy: bool) {
+        let cols = [150., 110., 100., 150., 80.];
+        ui.horizontal(|ui| {
+            for (w, h) in cols
+                .iter()
+                .zip(["Adapter", "Link", "Speed", "Role", "Failures"])
+            {
+                cell(ui, *w, |ui| label(ui, text(h, 12., Weight::Medium, TEXT_3)));
+            }
+        });
+        widgets::divider(ui);
+        if t.members.is_empty() {
+            ui.add_space(6.);
+            label(ui, text("No adapters", 13., Weight::Regular, TEXT_3));
+        }
+        for mem in &t.members {
+            ui.horizontal(|ui| {
+                cell(ui, cols[0], |ui| {
+                    label(ui, mono_text(&mem.device, 12.5, TEXT))
+                });
+                cell(ui, cols[1], |ui| {
+                    let (c, s) = match mem.link {
+                        Some(true) => (SUCCESS, "Up"),
+                        Some(false) => (DANGER, "No link"),
+                        None => (TEXT_3, "—"),
+                    };
+                    dot(ui, c);
+                    label(ui, text(s, 13., Weight::Regular, TEXT_2));
+                });
+                cell(ui, cols[2], |ui| {
+                    label(
+                        ui,
+                        text(
+                            mem.speed.map_or_else(|| "—".into(), speed),
+                            13.,
+                            Weight::Regular,
+                            TEXT_2,
+                        ),
+                    )
+                });
+                cell(ui, cols[3], |ui| {
+                    let role = match (t.mode(), mem.link, &t.kernel) {
+                        (_, _, None) => "—",
+                        (_, Some(false), _) => "Waiting for link",
+                        (Mode::ActiveBackup, _, _) if mem.current => "Active",
+                        (Mode::ActiveBackup, _, _) => "Standby",
+                        (Mode::Lacp, _, Some(k))
+                            if k.aggregator.is_some() && mem.aggregator == k.aggregator =>
+                        {
+                            "In aggregate"
+                        }
+                        (Mode::Lacp, _, _) => "Not aggregated",
+                        _ => "Sharing load",
+                    };
+                    label(ui, text(role, 13., Weight::Regular, TEXT_2))
+                });
+                cell(ui, cols[4], |ui| {
+                    label(
+                        ui,
+                        mono_text(
+                            mem.failures.map_or_else(|| "—".into(), |f| f.to_string()),
+                            12.5,
+                            TEXT_2,
+                        ),
+                    )
+                });
+                if let (Some(uuid), Some(_)) = (&t.uuid, &mem.port) {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Button::ghost("Remove")
+                            .size(Size::Small)
+                            .enabled(!busy)
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.confirm = Some(Confirm::Remove {
+                                uuid: uuid.clone(),
+                                team: t.name.clone(),
+                                device: mem.device.clone(),
+                            });
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    fn adapters(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        widgets::card(ui, |ui| {
+            label(ui, text("Ethernet adapters", 14., Weight::Semibold, TEXT));
+            ui.add_space(8.);
+            if snap.adapters.is_empty() {
+                label(
+                    ui,
+                    text(
+                        "NetworkManager doesn't manage any Ethernet adapters on this computer.",
+                        13.,
+                        Weight::Regular,
+                        TEXT_3,
+                    ),
+                );
+                return;
+            }
+            let cols = [110., 100., 90., 150.];
+            for a in &snap.adapters {
+                ui.horizontal(|ui| {
+                    cell(ui, cols[0], |ui| {
+                        label(ui, mono_text(&a.device, 12.5, TEXT))
+                    });
+                    cell(ui, cols[1], |ui| {
+                        let (c, s) = match a.sys.carrier {
+                            Some(true) => (SUCCESS, "Link"),
+                            Some(false) => (TEXT_3, "No cable"),
+                            None => (TEXT_3, "—"),
+                        };
+                        dot(ui, c);
+                        label(ui, text(s, 13., Weight::Regular, TEXT_2));
+                    });
+                    cell(ui, cols[2], |ui| {
+                        label(
+                            ui,
+                            text(
+                                a.sys.speed.map_or_else(|| "—".into(), speed),
+                                13.,
+                                Weight::Regular,
+                                TEXT_2,
+                            ),
+                        )
+                    });
+                    cell(ui, cols[3], |ui| {
+                        label(
+                            ui,
+                            mono_text(a.sys.mac.as_deref().unwrap_or("—"), 12., TEXT_3),
+                        )
+                    });
+                    if let Some(team) = a.team.as_deref().or(a.sys.master.as_deref()) {
+                        pill(ui, &format!("In {team}"), ACCENT_TEXT, false);
+                    } else if let Some(c) = &a.connection {
+                        label(ui, text(c, 12.5, Weight::Regular, TEXT_3));
+                    }
+                    if a.default_route {
+                        pill(ui, "Internet", WARNING, true);
+                    }
+                });
+            }
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &Context, m: &Monitor, snap: &Snapshot) {
+        if let Some(c) = self.confirm.take() {
+            let mut keep = true;
+            let (title, body, action) = match &c {
+                Confirm::Delete { name, .. } => (
+                    format!("Delete {name}?"),
+                    "Its adapters go back to their own connections. Traffic on the team stops for a few seconds.".to_owned(),
+                    "Delete team",
+                ),
+                Confirm::Remove { team, device, .. } => (
+                    format!("Remove {device} from {team}?"),
+                    "The team keeps running on its other adapters.".to_owned(),
+                    "Remove adapter",
+                ),
+            };
+            let r = egui::Modal::new(Id::new("team-confirm"))
+                .backdrop_color(Color32::from_black_alpha(120))
+                .frame(modal_frame(ctx))
+                .show(ctx, |ui| {
+                    ui.set_width(400.);
+                    label(ui, text(&title, 16., Weight::Semibold, TEXT));
+                    ui.add_space(4.);
+                    ui.add(egui::Label::new(text(&body, 13., Weight::Regular, TEXT_2)).wrap());
+                    ui.add_space(16.);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Button::danger(action).shortcut("↵").show(ui).clicked()
+                            || ui.input(|i| i.key_pressed(Key::Enter))
+                        {
+                            match &c {
+                                Confirm::Delete { uuid, .. } => {
+                                    let u = uuid.clone();
+                                    self.run(m, uuid.clone(), move || teaming::remove(&u));
+                                }
+                                Confirm::Remove { uuid, device, .. } => {
+                                    let (u, d) = (uuid.clone(), device.clone());
+                                    self.run(m, uuid.clone(), move || {
+                                        teaming::remove_member(&u, &d)
+                                    });
+                                }
+                            }
+                            keep = false;
+                        }
+                        if Button::new("Cancel").show(ui).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if r.should_close() {
+                keep = false;
+            }
+            if keep {
+                self.confirm = Some(c);
+            }
+        }
+        if let Some(mut d) = self.dialog.take() {
+            let mut keep = true;
+            let r = egui::Modal::new(Id::new("team-dialog"))
+                .backdrop_color(Color32::from_black_alpha(120))
+                .frame(modal_frame(ctx))
+                .show(ctx, |ui| {
+                    ui.set_width(560.);
+                    keep = self.dialog_body(ui, m, &mut d, snap);
+                });
+            if r.should_close() {
+                keep = false;
+            }
+            if keep {
+                self.dialog = Some(d);
+            }
+        }
+    }
+
+    fn dialog_body(&mut self, ui: &mut Ui, m: &Monitor, d: &mut Dialog, snap: &Snapshot) -> bool {
+        let creating = d.edit.is_none();
+        let alt = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::ALT, k));
+        let modes = Mode::ALL;
+        let idx = modes.iter().position(|x| *x == d.options.mode).unwrap_or(0);
+        if alt(Key::ArrowDown) {
+            d.options.mode = modes[(idx + 1).min(modes.len() - 1)];
+        }
+        if alt(Key::ArrowUp) {
+            d.options.mode = modes[idx.saturating_sub(1)];
+        }
+        let free: Vec<Adapter> = snap.free().cloned().collect();
+        if creating {
+            for (i, k) in [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if alt(k)
+                    && let Some(a) = free.get(i)
+                {
+                    toggle_member(&mut d.members, &a.device);
+                }
+            }
+        }
+        label(
+            ui,
+            text(
+                if creating {
+                    "New team".to_owned()
+                } else {
+                    format!("Edit {}", d.name)
+                },
+                16.,
+                Weight::Semibold,
+                TEXT,
+            ),
+        );
+        label(
+            ui,
+            text(
+                "NetworkManager keeps the team across restarts.",
+                13.,
+                Weight::Regular,
+                TEXT_2,
+            ),
+        );
+        ui.add_space(12.);
+        let max_h = (ui.ctx().screen_rect().height() - 220.).max(200.);
+        ScrollArea::vertical()
+            .max_height(max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if creating {
+                    ui.horizontal(|ui| {
+                        field(ui, "Name", &mut d.name, "Team 1", 300.);
+                        field(ui, "Interface", &mut d.interface, "bond0", 160.);
+                    });
+                    ui.add_space(14.);
+                }
+                ui.horizontal(|ui| {
+                    label(ui, text("Mode", 12., Weight::Medium, TEXT_2));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        kbd(ui, "Alt ↑↓");
+                    });
+                });
+                ui.add_space(4.);
+                for mode in Mode::ALL {
+                    mode_row(ui, &mut d.options.mode, mode);
+                }
+                ui.add_space(10.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.;
+                    if d.options.mode == Mode::Lacp {
+                        ui.vertical(|ui| {
+                            label(ui, text("LACP rate", 12., Weight::Medium, TEXT_2));
+                            widgets::segmented(
+                                ui,
+                                &mut d.options.lacp_rate,
+                                &[(LacpRate::Slow, "Slow"), (LacpRate::Fast, "Fast")],
+                            );
+                        });
+                    }
+                    if d.options.mode.hashed() {
+                        ui.vertical(|ui| {
+                            label(ui, text("Hash", 12., Weight::Medium, TEXT_2));
+                            widgets::segmented(
+                                ui,
+                                &mut d.options.hash,
+                                &[
+                                    (Hash::Layer2, "MAC"),
+                                    (Hash::Layer23, "MAC + IP"),
+                                    (Hash::Layer34, "IP + port"),
+                                ],
+                            );
+                        });
+                    }
+                    if d.options.mode == Mode::ActiveBackup {
+                        ui.vertical(|ui| {
+                            label(ui, text("Primary", 12., Weight::Medium, TEXT_2));
+                            let current = d.options.primary.clone().unwrap_or_else(|| "Any".into());
+                            egui::ComboBox::from_id_salt("team-primary")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut d.options.primary, None, "Any");
+                                    for mm in d.members.clone() {
+                                        ui.selectable_value(
+                                            &mut d.options.primary,
+                                            Some(mm.clone()),
+                                            mm,
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                    field(ui, "Link check (ms)", &mut d.miimon, "100", 110.);
+                });
+                if creating {
+                    ui.add_space(14.);
+                    ui.horizontal(|ui| {
+                        label(ui, text("Adapters", 12., Weight::Medium, TEXT_2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            kbd(ui, "Alt 1–9");
+                        });
+                    });
+                    ui.add_space(4.);
+                    if free.is_empty() {
+                        label(
+                            ui,
+                            text("No free Ethernet adapters.", 13., Weight::Regular, TEXT_3),
+                        );
+                    }
+                    for (i, a) in free.iter().enumerate() {
+                        adapter_row(ui, i, a, &mut d.members);
+                    }
+                    for a in free.iter().filter(|a| a.default_route && d.members.contains(&a.device)) {
+                        warning_line(
+                            ui,
+                            &format!(
+                                "{} carries your internet connection. Expect a short drop while the team takes over.",
+                                a.device
+                            ),
+                            WARNING,
+                        );
+                    }
+                }
+                ui.add_space(14.);
+                label(ui, text("Addressing", 12., Weight::Medium, TEXT_2));
+                ui.add_space(4.);
+                let mut choices = vec![
+                    (IpChoice::Auto, "Automatic"),
+                    (IpChoice::Manual, "Manual"),
+                    (IpChoice::Disabled, "None"),
+                ];
+                if let Ipv4::Other(_) = d.original {
+                    choices.push((IpChoice::Keep, "Keep current"));
+                }
+                widgets::segmented(ui, &mut d.ip, &choices);
+                if d.ip == IpChoice::Manual {
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        field(ui, "Address", &mut d.address, "192.168.1.20/24", 170.);
+                        field(ui, "Gateway", &mut d.gateway, "Optional", 150.);
+                        field(ui, "DNS", &mut d.dns, "1.1.1.1, 9.9.9.9", 170.);
+                    });
+                }
+                if d.options.mode.switch() != SwitchNeed::None {
+                    ui.add_space(10.);
+                    warning_line(
+                        ui,
+                        match d.options.mode.switch() {
+                            SwitchNeed::Lacp => {
+                                "Set the switch ports to one LACP (802.3ad) group, or the team falls back to a single adapter."
+                            }
+                            _ => "Set the switch ports to one static link aggregation group first.",
+                        },
+                        TEXT_3,
+                    );
+                }
+            });
+        if let Some(e) = &d.error {
+            ui.add_space(8.);
+            warning_line(ui, e, DANGER);
+        }
+        ui.add_space(16.);
+        let mut keep = true;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let submit = Button::primary(if creating { "Create team" } else { "Save" })
+                .shortcut("Ctrl ↵")
+                .show(ui)
+                .clicked()
+                || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+            if Button::new("Cancel").show(ui).clicked() {
+                keep = false;
+            }
+            if submit && let Some((options, ipv4)) = d.check(snap) {
+                match d.edit.clone() {
+                    None => {
+                        let spec = Spec {
+                            name: d.name.trim().to_owned(),
+                            interface: d.interface.trim().to_owned(),
+                            options,
+                            ipv4: ipv4.unwrap_or(Ipv4::Auto),
+                            members: d.members.clone(),
+                        };
+                        self.run(m, "new".into(), move || teaming::create(&spec));
+                    }
+                    Some(uuid) => {
+                        let changed_ip = ipv4.filter(|ip| *ip != d.original);
+                        let u = uuid.clone();
+                        self.run(m, uuid, move || {
+                            teaming::update(&u, &options, changed_ip.as_ref())
+                        });
+                    }
+                }
+                keep = false;
+            }
+        });
+        keep
+    }
+}
+
+fn toggle_member(members: &mut Vec<String>, device: &str) {
+    if let Some(i) = members.iter().position(|m| m == device) {
+        members.remove(i);
+    } else {
+        members.push(device.to_owned());
+    }
+}
+
+fn mode_row(ui: &mut Ui, value: &mut Mode, mode: Mode) {
+    let sel = *value == mode;
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 46.), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, sel, mode.title())
+    });
+    if resp.clicked() {
+        *value = mode;
+    }
+    let p = ui.painter();
+    if sel {
+        p.rect_filled(rect, R_MD, ACCENT_SUBTLE);
+        p.rect_stroke(
+            rect,
+            R_MD,
+            Stroke::new(1.0_f32, tint(ACCENT, 140)),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, R_MD, HOVER);
+    }
+    let c = pos2(rect.left() + 16., rect.top() + 15.);
+    p.circle_stroke(
+        c,
+        6.,
+        Stroke::new(1.5_f32, if sel { ACCENT } else { TEXT_3 }),
+    );
+    if sel {
+        p.circle_filled(c, 3., ACCENT);
+    }
+    p.text(
+        pos2(rect.left() + 32., rect.top() + 15.),
+        Align2::LEFT_CENTER,
+        mode.title(),
+        font(13., Weight::Medium),
+        TEXT,
+    );
+    let tag = switch_text(mode);
+    let tag_color = match mode.switch() {
+        SwitchNeed::None => SUCCESS,
+        _ => TEXT_3,
+    };
+    p.text(
+        pos2(rect.right() - 10., rect.top() + 15.),
+        Align2::RIGHT_CENTER,
+        tag,
+        font(11.5, Weight::Medium),
+        tag_color,
+    );
+    let job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 44.),
+        ..egui::text::LayoutJob::single_section(
+            mode.summary().to_owned(),
+            egui::TextFormat::simple(font(12., Weight::Regular), TEXT_3),
+        )
+    };
+    let g = ui.fonts(|f| f.layout_job(job));
+    ui.painter().galley(
+        pos2(rect.left() + 32., rect.top() + 32. - g.size().y / 2.),
+        g,
+        TEXT_3,
+    );
+    if resp.has_focus() {
+        widgets::focus_ring(ui, rect, R_MD);
+    }
+    resp.on_hover_text(mode.summary());
+}
+
+fn adapter_row(ui: &mut Ui, i: usize, a: &Adapter, members: &mut Vec<String>) {
+    let sel = members.contains(&a.device);
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, sel, &a.device)
+    });
+    if resp.clicked() {
+        toggle_member(members, &a.device);
+    }
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, R_MD, HOVER);
+    }
+    let bx = egui::Rect::from_center_size(pos2(rect.left() + 16., rect.center().y), vec2(14., 14.));
+    if sel {
+        p.rect_filled(bx, R_SM, ACCENT);
+        widgets::icon(ui, bx.shrink(1.), Icon::Check, Color32::WHITE);
+    } else {
+        p.rect_stroke(
+            bx,
+            R_SM,
+            Stroke::new(1.0_f32, BORDER_STRONG),
+            StrokeKind::Inside,
+        );
+    }
+    let p = ui.painter();
+    p.text(
+        pos2(rect.left() + 34., rect.center().y),
+        Align2::LEFT_CENTER,
+        &a.device,
+        mono(12.5),
+        TEXT,
+    );
+    let mut detail = Vec::new();
+    match a.sys.carrier {
+        Some(true) => detail.push("Link".to_owned()),
+        Some(false) => detail.push("No cable".to_owned()),
+        None => {}
+    }
+    if let Some(s) = a.sys.speed {
+        detail.push(speed(s));
+    }
+    if let Some(c) = &a.connection {
+        detail.push(c.clone());
+    }
+    if a.default_route {
+        detail.push("Internet".into());
+    }
+    p.text(
+        pos2(rect.left() + 130., rect.center().y),
+        Align2::LEFT_CENTER,
+        detail.join("  ·  "),
+        font(12., Weight::Regular),
+        if a.default_route { WARNING } else { TEXT_3 },
+    );
+    if i < 9 {
+        let key = format!("Alt {}", i + 1);
+        let g = p.layout_no_wrap(key, font(11., Weight::Medium), TEXT_3);
+        p.galley(
+            pos2(
+                rect.right() - g.size().x - 10.,
+                rect.center().y - g.size().y / 2.,
+            ),
+            g,
+            TEXT_3,
+        );
+    }
+    if resp.has_focus() {
+        widgets::focus_ring(ui, rect, R_MD);
+    }
+}

@@ -1367,5 +1367,7 @@ pub fn speed_test(progress: impl Fn(SpeedPhase) + Send) -> Result<Speed, String>
     })
 }
 
+pub mod teaming;
+
 #[cfg(test)]
 mod tests;

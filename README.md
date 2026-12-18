@@ -1,6 +1,6 @@
 # Waypoint
 
-Waypoint is a Linux desktop network monitor and NetworkManager VPN switcher. It runs in the system tray, tells you at a glance whether your connection is healthy, and switches VPN profiles from the keyboard.
+Waypoint is a Linux desktop network monitor, NetworkManager VPN switcher and NIC teaming tool. It runs in the system tray, tells you at a glance whether your connection is healthy, switches VPN profiles from the keyboard and combines Ethernet adapters into teams.
 
 ## Home
 
@@ -27,6 +27,18 @@ NetworkManager owns saved connections, credentials and routing. Waypoint lists W
 
 If NetworkManager stops answering, Waypoint keeps the last known list, marks it out of date and keeps polling. A VPN that drops without a request from Waypoint raises a notification.
 
+## Teaming
+
+Teaming combines Ethernet adapters into one NetworkManager bond, for more bandwidth or automatic failover. NetworkManager keeps teams across restarts.
+
+- **New team** picks the adapters, a mode and the addressing (DHCP, manual or none). Modes are LACP (802.3ad), adaptive and transmit load balancing, failover (active-backup), static XOR, round robin and broadcast. Each mode says whether it works with any switch or needs LACP or a static group on the switch.
+- Each team card shows its status, total capacity and per-adapter link, speed, role and link failures from `/proc/net/bonding`. Warnings call out adapters without link, adapters outside the LACP aggregate and LACP members at different speeds.
+- **Edit** changes the mode, LACP rate, hash policy, primary adapter, link check interval or addressing, then restarts the team. **Add adapter** and **Remove** change members while the team runs. **Delete** removes the team and returns its adapters to their own connections.
+- Adapters carrying the default route are marked **Internet**; adding one to a team briefly interrupts the connection.
+- Bonds created outside NetworkManager appear read-only.
+
+On Windows 11, teaming support depends on which stack the PC uses. `scripts/teaming-probe.ps1` is a read-only PowerShell report of LBFO, Hyper-V Switch Embedded Teaming, `NetSwitchTeam` and vendor teaming software on a machine.
+
 ## Diagnostics
 
 Diagnostics shows each check with what it measured, a speed test and a history of recent checks. The speed test uses curl against Cloudflare's speed endpoints, downloading about 50 MB and uploading 20 MB.
@@ -41,7 +53,7 @@ Waypoint registers a StatusNotifierItem. The tray menu shows the current status,
 | --- | --- |
 | Ctrl K | Search VPNs and run any command |
 | ? | Shortcut sheet |
-| G then H, V or D / Ctrl 1–4 | Home, VPNs, Diagnostics, Settings |
+| G then H, V, T or D / Ctrl 1–5 | Home, VPNs, Teaming, Diagnostics, Settings |
 | Ctrl , | Settings |
 | / | Filter VPNs |
 | J K or ↑ ↓ | Move through the VPN list |
@@ -49,6 +61,9 @@ Waypoint registers a StatusNotifierItem. The tray menu shows the current status,
 | Space | Connect or disconnect the selected VPN |
 | Ctrl Z | Undo the last VPN change |
 | Ctrl Shift D | Disconnect all VPNs |
+| Ctrl N | New team (on Teaming) |
+| J K, E, Delete | Select, edit or delete a team |
+| Alt 1–9, Alt ↑ ↓, Ctrl Enter | Pick adapters, change mode, create or save in the team dialog |
 | R | Run checks |
 | Ctrl R | Reload VPNs and link details |
 | Esc | Close an overlay, clear a filter or go back |
@@ -83,4 +98,4 @@ Use the pinned Rust toolchain. Linux needs a C compiler, CMake, pkg-config, D-Bu
 
 ## Verification
 
-`verify.sh` runs formatting, a locked build, Clippy, the unit tests and the desktop smoke test. The smoke test runs in Xvfb with a disposable Secret Service instance and a private nmcli test double, so it never changes the VM's routes. It drives the app entirely from the keyboard: onboarding, the command palette, connect and undo, list navigation, the VPN detail page, every section, the shortcut sheet, a compact window and the vault sandbox. It saves a screenshot of each screen.
+`verify.sh` runs formatting, a locked build, Clippy, the unit tests and the desktop smoke test. The smoke test runs in Xvfb with a disposable Secret Service instance and a private nmcli test double, so it never changes the VM's routes. It drives the app entirely from the keyboard: onboarding, the command palette, connect and undo, list navigation, the VPN detail page, every section, the shortcut sheet, a compact window and the vault sandbox. It saves a screenshot of each screen. It also creates, edits and deletes a team through the test double. `teaming-nm-check.sh` then installs a real NetworkManager on the disposable VM, limited to its own veth pairs, and runs the full team lifecycle against it: create, switch to LACP, add and remove an adapter, delete.

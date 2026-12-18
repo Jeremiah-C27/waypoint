@@ -8,6 +8,7 @@ use crate::{
     },
     palette::{self, Cmd, Item},
     system,
+    teaming::TeamingPage,
     theme::*,
     tray::{self, verdict_color, verdict_text},
     vault::VaultPage,
@@ -29,6 +30,7 @@ pub enum Page {
     Home,
     Vpns,
     Vpn(String),
+    Teaming,
     Diagnostics,
     Settings,
     Vault,
@@ -88,6 +90,7 @@ pub struct Desktop {
     cursor: Option<usize>,
     g_prefix: Option<Instant>,
     vault: Option<VaultPage>,
+    teaming: TeamingPage,
     start_at_login: bool,
     wifiman: Option<String>,
     nm_editor: bool,
@@ -123,6 +126,7 @@ impl Desktop {
             cursor: None,
             g_prefix: None,
             vault: dev_vault.then(VaultPage::default),
+            teaming: TeamingPage::default(),
             start_at_login: config::start_at_login(),
             wifiman: system::wifiman_id(),
             nm_editor: system::on_path("nm-connection-editor"),
@@ -190,6 +194,11 @@ impl Desktop {
         match cmd {
             Cmd::Home => self.go(Page::Home),
             Cmd::Vpns => self.go(Page::Vpns),
+            Cmd::Teaming => self.go(Page::Teaming),
+            Cmd::NewTeam => {
+                self.go(Page::Teaming);
+                self.teaming.open_new();
+            }
             Cmd::Diagnostics => self.go(Page::Diagnostics),
             Cmd::Settings => self.go(Page::Settings),
             Cmd::Vault => self.go(Page::Vault),
@@ -317,6 +326,13 @@ impl Desktop {
             Cmd::RunChecks,
         );
         action(
+            Icon::Team,
+            "New team",
+            "Combine Ethernet adapters",
+            None,
+            Cmd::NewTeam,
+        );
+        action(
             Icon::Gauge,
             "Run speed test",
             "Download and upload via Cloudflare",
@@ -418,6 +434,7 @@ impl Desktop {
         };
         nav(Icon::Home, "Home", Some("G H"), Cmd::Home);
         nav(Icon::Shield, "VPNs", Some("G V"), Cmd::Vpns);
+        nav(Icon::Team, "Teaming", Some("G T"), Cmd::Teaming);
         nav(Icon::Pulse, "Diagnostics", Some("G D"), Cmd::Diagnostics);
         nav(Icon::Gear, "Settings", Some("Ctrl ,"), Cmd::Settings);
         if self.vault.is_some() {
@@ -437,8 +454,11 @@ impl Desktop {
 
     fn keys(&mut self, ctx: &Context, v: &View) {
         let typing = ctx.wants_keyboard_input();
-        let overlay =
-            self.palette.is_some() || self.sheet || self.import.is_some() || self.onboarding;
+        let overlay = self.palette.is_some()
+            || self.sheet
+            || self.import.is_some()
+            || self.onboarding
+            || self.teaming.overlay();
         let cmd = Modifiers::COMMAND;
         let consume = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
         if consume(shortcut(cmd, Key::K)) {
@@ -473,8 +493,9 @@ impl Desktop {
         for (k, p) in [
             (Key::Num1, Page::Home),
             (Key::Num2, Page::Vpns),
-            (Key::Num3, Page::Diagnostics),
-            (Key::Num4, Page::Settings),
+            (Key::Num3, Page::Teaming),
+            (Key::Num4, Page::Diagnostics),
+            (Key::Num5, Page::Settings),
         ] {
             if consume(shortcut(cmd, k)) {
                 return self.go(p);
@@ -499,6 +520,7 @@ impl Desktop {
                 for (k, p) in [
                     (Key::H, Page::Home),
                     (Key::V, Page::Vpns),
+                    (Key::T, Page::Teaming),
                     (Key::D, Page::Diagnostics),
                     (Key::S, Page::Settings),
                 ] {
@@ -654,6 +676,7 @@ impl Desktop {
         ui.add_space(12.);
         let active_count = v.active().count();
         let count = active_count.to_string();
+        let team_count = self.teaming.summary().map(|(n, c)| (n.to_string(), c));
         let nav = [
             (Icon::Home, "Home", Page::Home, None),
             (
@@ -661,6 +684,12 @@ impl Desktop {
                 "VPNs",
                 Page::Vpns,
                 (active_count > 0).then_some((count.as_str(), SUCCESS)),
+            ),
+            (
+                Icon::Team,
+                "Teaming",
+                Page::Teaming,
+                team_count.as_ref().map(|(n, c)| (n.as_str(), *c)),
             ),
             (Icon::Pulse, "Diagnostics", Page::Diagnostics, None),
         ];
@@ -777,6 +806,7 @@ impl Desktop {
         match &self.page {
             Page::Home => vec!["Home".into()],
             Page::Vpns => vec!["VPNs".into()],
+            Page::Teaming => vec!["Teaming".into()],
             Page::Vpn(u) => vec![
                 "VPNs".into(),
                 v.site(u)
@@ -933,6 +963,7 @@ impl Desktop {
             Page::Home => self.home(ui, v),
             Page::Vpns => self.vpns(ui, v),
             Page::Vpn(u) => self.vpn(ui, v, &u),
+            Page::Teaming => self.teaming.show(ui, &self.m),
             Page::Diagnostics => self.diagnostics(ui, v),
             Page::Settings => self.settings(ui, v),
             Page::Vault => {
@@ -2338,8 +2369,9 @@ impl Desktop {
                             &[
                                 ("G H", "Home"),
                                 ("G V", "VPNs"),
+                                ("G T", "Teaming"),
                                 ("G D", "Diagnostics"),
-                                ("Ctrl 1-4", "Switch section"),
+                                ("Ctrl 1-5", "Switch section"),
                                 ("Esc", "Back or clear"),
                             ],
                         ),
@@ -2354,10 +2386,22 @@ impl Desktop {
                                 ("Ctrl ⇧ D", "Disconnect all"),
                             ],
                         ),
+                        (
+                            "Teaming",
+                            &[
+                                ("Ctrl N", "New team"),
+                                ("J K", "Select team"),
+                                ("E", "Edit team"),
+                                ("Del", "Delete team"),
+                                ("Alt 1-9", "Pick adapters"),
+                                ("Alt ↑ ↓", "Change mode"),
+                                ("Ctrl ↵", "Create or save"),
+                            ],
+                        ),
                     ];
                     ui.columns(2, |cols| {
                         for (gi, (g, rows)) in groups.iter().enumerate() {
-                            let ui = &mut cols[if gi == 0 { 0 } else { 1 }];
+                            let ui = &mut cols[if gi == 0 || gi == 3 { 0 } else { 1 }];
                             label(ui, text(*g, 12., Weight::Medium, TEXT_3));
                             ui.add_space(2.);
                             for (k, what) in rows.iter() {
@@ -2675,6 +2719,7 @@ impl eframe::App for Desktop {
         if let Some(vault) = &mut self.vault {
             vault.tick(ctx, &self.m);
         }
+        self.teaming.tick(ctx, &self.m, self.page == Page::Teaming);
         self.keys(ctx, &v);
         egui::SidePanel::left("sidebar")
             .exact_width(SIDEBAR_W)

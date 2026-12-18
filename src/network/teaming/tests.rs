@@ -1,0 +1,669 @@
+use super::*;
+
+const BOND: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+const PORT1: &str = "aaaaaaaa-0000-0000-0000-000000000002";
+const PORT2: &str = "aaaaaaaa-0000-0000-0000-000000000003";
+const WIRED: &str = "aaaaaaaa-0000-0000-0000-000000000004";
+
+const LACP_PROC: &str = "Ethernet Channel Bonding Driver: v6.8.0
+
+Bonding Mode: IEEE 802.3ad Dynamic link aggregation
+Transmit Hash Policy: layer3+4 (1)
+MII Status: up
+MII Polling Interval (ms): 100
+Up Delay (ms): 0
+Down Delay (ms): 0
+Peer Notification Delay (ms): 0
+
+802.3ad info
+LACP active: on
+LACP rate: fast
+Min links: 0
+Aggregator selection policy (ad_select): stable
+System priority: 65535
+System MAC address: 52:54:00:12:34:56
+Active Aggregator Info:
+\tAggregator ID: 1
+\tNumber of ports: 1
+\tActor Key: 9
+\tPartner Key: 1
+\tPartner Mac Address: 00:00:00:00:00:00
+
+Slave Interface: eth1
+MII Status: up
+Speed: 1000 Mbps
+Duplex: full
+Link Failure Count: 2
+Permanent HW addr: 52:54:00:12:34:56
+Slave queue ID: 0
+Aggregator ID: 1
+Actor Churn State: none
+details actor lacp pdu:
+    system priority: 65535
+    port state: 61
+details partner lacp pdu:
+    system priority: 65535
+    port state: 1
+
+Slave Interface: eth2
+MII Status: up
+Speed: 1000 Mbps
+Duplex: full
+Link Failure Count: 0
+Permanent HW addr: 52:54:00:12:34:57
+Slave queue ID: 0
+Aggregator ID: 2
+";
+
+const AB_PROC: &str = "Ethernet Channel Bonding Driver: v6.8.0
+
+Bonding Mode: fault-tolerance (active-backup)
+Primary Slave: eth1 (primary_reselect always)
+Currently Active Slave: eth2
+MII Status: up
+MII Polling Interval (ms): 100
+
+Slave Interface: eth1
+MII Status: down
+Speed: Unknown
+Duplex: Unknown
+Link Failure Count: 1
+
+Slave Interface: eth2
+MII Status: up
+Speed: 2500 Mbps
+Duplex: full
+Link Failure Count: 0
+";
+
+fn fields(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+fn raw() -> Raw {
+    Raw {
+        devices: parse_devices(
+            "eth0:ethernet:connected:Wired connection 1\n\
+             eth1:ethernet:connected:Team 1 port eth1\n\
+             eth2:ethernet:connected:Team 1 port eth2\n\
+             eth3:ethernet:disconnected:\n\
+             veth9:veth:unmanaged:\n\
+             wlan0:wifi:connected:Home\n\
+             bond0:bond:connected:Team 1\n",
+        ),
+        connections: parse_connections(&format!(
+            "{BOND}:bond:yes:bond0:Team 1\n\
+             {PORT1}:802-3-ethernet:yes:eth1:Team 1 port eth1\n\
+             {PORT2}:ethernet:yes:eth2:Team 1 port eth2\n\
+             {WIRED}:802-3-ethernet:yes:eth0:Wired connection 1\n"
+        )),
+        details: HashMap::from([
+            (
+                BOND.to_owned(),
+                fields(&[
+                    ("connection.interface-name", "bond0"),
+                    (
+                        "bond.options",
+                        "mode=802.3ad,miimon=100,lacp_rate=fast,xmit_hash_policy=layer3+4",
+                    ),
+                    ("ipv4.method", "auto"),
+                ]),
+            ),
+            (
+                PORT1.to_owned(),
+                fields(&[
+                    ("connection.interface-name", "eth1"),
+                    ("connection.master", BOND),
+                    ("connection.slave-type", "bond"),
+                ]),
+            ),
+            (
+                PORT2.to_owned(),
+                fields(&[
+                    ("connection.interface-name", "eth2"),
+                    ("connection.controller", "bond0"),
+                    ("connection.port-type", "bond"),
+                ]),
+            ),
+            (
+                WIRED.to_owned(),
+                fields(&[
+                    ("connection.interface-name", "--"),
+                    ("connection.master", "--"),
+                ]),
+            ),
+        ]),
+        kernel: HashMap::from([("bond0".to_owned(), parse_proc(LACP_PROC))]),
+        sys: HashMap::from([(
+            "eth3".to_owned(),
+            SysInfo {
+                mac: Some("52:54:00:00:00:03".into()),
+                speed: Some(1000),
+                carrier: Some(true),
+                master: None,
+            },
+        )]),
+        kernel_bonds: vec!["bond0".into()],
+        default_devices: HashSet::from(["eth0".to_owned()]),
+    }
+}
+
+#[test]
+fn modes_parse_names_and_kernel_numbers() {
+    for m in Mode::ALL {
+        assert_eq!(Mode::parse(m.nm()), Some(m));
+    }
+    assert_eq!(Mode::parse("4"), Some(Mode::Lacp));
+    assert_eq!(Mode::parse("1"), Some(Mode::ActiveBackup));
+    assert_eq!(Mode::parse("6"), Some(Mode::Alb));
+    assert_eq!(Mode::parse("bogus"), None);
+    assert_eq!(
+        Mode::from_kernel("IEEE 802.3ad Dynamic link aggregation"),
+        Some(Mode::Lacp)
+    );
+    assert_eq!(
+        Mode::from_kernel("fault-tolerance (active-backup)"),
+        Some(Mode::ActiveBackup)
+    );
+    assert_eq!(
+        Mode::from_kernel("adaptive load balancing"),
+        Some(Mode::Alb)
+    );
+    assert_eq!(
+        Mode::from_kernel("load balancing (round-robin)"),
+        Some(Mode::RoundRobin)
+    );
+    assert_eq!(Mode::from_kernel("load balancing (xor)"), Some(Mode::Xor));
+}
+
+#[test]
+fn options_round_trip_keeps_unknown_keys_for_the_same_mode() {
+    let o = Options::parse(
+        "mode=802.3ad,miimon=200,lacp_rate=fast,xmit_hash_policy=layer3+4,ad_select=bandwidth,min_links=1",
+    );
+    assert_eq!(o.mode, Mode::Lacp);
+    assert_eq!(o.miimon, 200);
+    assert_eq!(o.lacp_rate, LacpRate::Fast);
+    assert_eq!(o.hash, Hash::Layer34);
+    assert_eq!(
+        o.to_nm(),
+        "mode=802.3ad,miimon=200,lacp_rate=fast,xmit_hash_policy=layer3+4,ad_select=bandwidth,min_links=1"
+    );
+    assert_eq!(Options::parse(&o.to_nm()), o);
+}
+
+#[test]
+fn changing_mode_drops_options_that_belong_to_the_old_mode() {
+    let mut o = Options::parse("mode=802.3ad,lacp_rate=fast,ad_select=bandwidth");
+    o.mode = Mode::ActiveBackup;
+    o.primary = Some("eth1".into());
+    assert_eq!(o.to_nm(), "mode=active-backup,miimon=100,primary=eth1");
+    o.mode = Mode::Alb;
+    assert_eq!(o.to_nm(), "mode=balance-alb,miimon=100");
+    o.mode = Mode::Tlb;
+    assert_eq!(
+        o.to_nm(),
+        "mode=balance-tlb,miimon=100,xmit_hash_policy=layer2"
+    );
+}
+
+#[test]
+fn options_tolerate_numeric_and_missing_values() {
+    let o = Options::parse("mode=1,primary=eth2");
+    assert_eq!(o.mode, Mode::ActiveBackup);
+    assert_eq!(o.miimon, 100);
+    assert_eq!(o.primary.as_deref(), Some("eth2"));
+    assert_eq!(Options::parse("").mode, Mode::RoundRobin);
+    assert_eq!(
+        Options::parse("mode=4,lacp_rate=1").lacp_rate,
+        LacpRate::Fast
+    );
+}
+
+#[test]
+fn proc_parser_reads_lacp_aggregates() {
+    let k = parse_proc(LACP_PROC);
+    assert_eq!(k.mode, Some(Mode::Lacp));
+    assert!(k.up);
+    assert_eq!(k.aggregator, Some(1));
+    assert_eq!(k.lacp_rate.as_deref(), Some("fast"));
+    assert_eq!(k.hash.as_deref(), Some("layer3+4"));
+    assert_eq!(k.slaves.len(), 2);
+    assert_eq!(k.slaves[0].device, "eth1");
+    assert_eq!(k.slaves[0].speed, Some(1000));
+    assert_eq!(k.slaves[0].failures, 2);
+    assert_eq!(k.slaves[0].aggregator, Some(1));
+    assert_eq!(k.slaves[1].aggregator, Some(2));
+}
+
+#[test]
+fn proc_parser_reads_active_backup() {
+    let k = parse_proc(AB_PROC);
+    assert_eq!(k.mode, Some(Mode::ActiveBackup));
+    assert_eq!(k.active.as_deref(), Some("eth2"));
+    assert!(!k.slaves[0].up);
+    assert_eq!(k.slaves[0].speed, None);
+    assert_eq!(k.slaves[0].duplex, None);
+    assert_eq!(k.slaves[1].speed, Some(2500));
+}
+
+#[test]
+fn assemble_matches_ports_by_uuid_or_interface() {
+    let s = assemble(&raw());
+    assert_eq!(s.teams.len(), 1);
+    let t = &s.teams[0];
+    assert_eq!(t.uuid.as_deref(), Some(BOND));
+    assert_eq!(t.interface, "bond0");
+    assert_eq!(t.options.mode, Mode::Lacp);
+    assert_eq!(t.ipv4, Ipv4::Auto);
+    let devices: Vec<&str> = t.members.iter().map(|m| m.device.as_str()).collect();
+    assert_eq!(devices, ["eth1", "eth2"]);
+    assert_eq!(t.members[0].port.as_deref(), Some(PORT1));
+    assert_eq!(t.members[1].port.as_deref(), Some(PORT2));
+}
+
+#[test]
+fn adapters_list_managed_ethernet_with_team_and_route_flags() {
+    let s = assemble(&raw());
+    let names: Vec<&str> = s.adapters.iter().map(|a| a.device.as_str()).collect();
+    assert_eq!(names, ["eth0", "eth1", "eth2", "eth3"]);
+    assert!(s.adapters[0].default_route);
+    assert_eq!(s.adapters[1].team.as_deref(), Some("bond0"));
+    let free: Vec<&str> = s.free().map(|a| a.device.as_str()).collect();
+    assert_eq!(free, ["eth0", "eth3"]);
+    assert_eq!(s.adapters[3].sys.speed, Some(1000));
+}
+
+#[test]
+fn lacp_member_outside_the_aggregate_degrades_the_team() {
+    let s = assemble(&raw());
+    let t = &s.teams[0];
+    assert_eq!(t.health(), Health::Degraded { up: 1, total: 2 });
+    assert_eq!(t.capacity(), Some(1000));
+    let w = t.warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].starts_with("eth2 is up but outside the LACP aggregate"));
+}
+
+#[test]
+fn healthy_lacp_sums_member_speeds() {
+    let mut r = raw();
+    let mut k = parse_proc(LACP_PROC);
+    k.slaves[1].aggregator = Some(1);
+    r.kernel.insert("bond0".into(), k);
+    let t = assemble(&r).teams.remove(0);
+    assert_eq!(t.health(), Health::Up);
+    assert_eq!(t.capacity(), Some(2000));
+    assert!(t.warnings().is_empty());
+}
+
+#[test]
+fn mixed_speeds_warn_for_lacp() {
+    let mut r = raw();
+    let mut k = parse_proc(LACP_PROC);
+    k.slaves[1].aggregator = Some(1);
+    k.slaves[1].speed = Some(2500);
+    r.kernel.insert("bond0".into(), k);
+    let t = assemble(&r).teams.remove(0);
+    assert!(t.warnings().iter().any(|w| w.contains("different speeds")));
+}
+
+#[test]
+fn active_backup_capacity_is_the_active_member() {
+    let mut r = raw();
+    r.details.get_mut(BOND).unwrap().insert(
+        "bond.options".into(),
+        "mode=active-backup,miimon=100,primary=eth1".into(),
+    );
+    r.kernel.insert("bond0".into(), parse_proc(AB_PROC));
+    let t = assemble(&r).teams.remove(0);
+    assert_eq!(t.mode(), Mode::ActiveBackup);
+    assert!(t.members[1].current);
+    assert_eq!(t.health(), Health::Degraded { up: 1, total: 2 });
+    assert_eq!(t.capacity(), Some(2500));
+    assert!(
+        t.warnings()
+            .iter()
+            .any(|w| w.starts_with("eth1 has no link"))
+    );
+}
+
+#[test]
+fn inactive_team_reports_inactive_without_warnings() {
+    let mut r = raw();
+    r.connections[0].active = false;
+    let t = assemble(&r).teams.remove(0);
+    assert_eq!(t.health(), Health::Inactive);
+    assert_eq!(t.capacity(), None);
+    assert!(t.warnings().is_empty());
+}
+
+#[test]
+fn kernel_bond_outside_networkmanager_is_listed_read_only() {
+    let mut r = raw();
+    r.kernel_bonds.push("bond7".into());
+    r.kernel.insert("bond7".into(), parse_proc(AB_PROC));
+    let s = assemble(&r);
+    let t = s.team("bond7").unwrap();
+    assert!(!t.managed());
+    assert_eq!(t.mode(), Mode::ActiveBackup);
+    let devices: Vec<&str> = t.members.iter().map(|m| m.device.as_str()).collect();
+    assert_eq!(devices, ["eth1", "eth2"]);
+}
+
+#[test]
+fn unmanaged_ports_and_other_port_types_are_ignored() {
+    let mut r = raw();
+    r.details
+        .get_mut(PORT2)
+        .unwrap()
+        .insert("connection.port-type".into(), "bridge".into());
+    let s = assemble(&r);
+    let devices: Vec<&str> = s.teams[0]
+        .members
+        .iter()
+        .map(|m| m.device.as_str())
+        .collect();
+    assert_eq!(devices, ["eth1", "eth2"]);
+    assert_eq!(s.teams[0].members[1].port, None);
+}
+
+fn spec(members: &[&str]) -> Spec {
+    Spec {
+        name: "Team 2".into(),
+        interface: "bond1".into(),
+        options: Options::new(Mode::Alb),
+        ipv4: Ipv4::Auto,
+        members: members.iter().map(|m| (*m).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn validation_accepts_free_adapters() {
+    let s = assemble(&raw());
+    assert_eq!(validate(&spec(&["eth3"]), &s), Ok(()));
+    assert_eq!(validate(&spec(&["eth0", "eth3"]), &s), Ok(()));
+}
+
+#[test]
+fn validation_rejects_bad_specs() {
+    let s = assemble(&raw());
+    let err = |sp: Spec| validate(&sp, &s).unwrap_err();
+    assert!(err(spec(&[])).contains("at least one"));
+    assert!(err(spec(&["eth1"])).contains("already belongs to bond0"));
+    assert!(err(spec(&["eth9"])).contains("no longer available"));
+    assert!(err(spec(&["eth3", "eth3"])).contains("twice"));
+    let mut sp = spec(&["eth3"]);
+    sp.interface = "bond0".into();
+    assert!(err(sp).contains("already in use"));
+    let mut sp = spec(&["eth3"]);
+    sp.interface = "bond 1".into();
+    assert!(err(sp).contains("Interface names"));
+    let mut sp = spec(&["eth3"]);
+    sp.interface = "averyveryverylongname".into();
+    assert!(err(sp).contains("Interface names"));
+    let mut sp = spec(&["eth3"]);
+    sp.name = "Team 1".into();
+    assert!(err(sp).contains("already exists"));
+    let mut sp = spec(&["eth3"]);
+    sp.name = "  ".into();
+    assert!(err(sp).contains("name"));
+    let mut sp = spec(&["eth3"]);
+    sp.options = Options::new(Mode::ActiveBackup);
+    sp.options.primary = Some("eth0".into());
+    assert!(err(sp).contains("isn't in this team"));
+    let mut sp = spec(&["eth3"]);
+    sp.options.miimon = 0;
+    assert!(err(sp).contains("between 1 and 10000"));
+}
+
+#[test]
+fn manual_addresses_are_validated() {
+    let manual = |a: &str, g: Option<&str>, d: &[&str]| Ipv4::Manual {
+        address: a.into(),
+        gateway: g.map(Into::into),
+        dns: d.iter().map(|x| (*x).to_owned()).collect(),
+    };
+    assert_eq!(
+        manual(
+            "192.168.1.20/24",
+            Some("192.168.1.1"),
+            &["1.1.1.1", "2606:4700::1111"]
+        )
+        .validate(),
+        Ok(())
+    );
+    assert!(
+        manual("192.168.1.20", None, &[])
+            .validate()
+            .unwrap_err()
+            .contains("prefix")
+    );
+    assert!(manual("192.168.1.300/24", None, &[]).validate().is_err());
+    assert!(
+        manual("192.168.1.20/33", None, &[])
+            .validate()
+            .unwrap_err()
+            .contains("between 1 and 32")
+    );
+    assert!(manual("0.0.0.0/8", None, &[]).validate().is_err());
+    assert!(
+        manual("10.0.0.2/8", Some("gateway"), &[])
+            .validate()
+            .unwrap_err()
+            .contains("Gateway")
+    );
+    assert!(
+        manual("10.0.0.2/8", None, &["dns.example"])
+            .validate()
+            .unwrap_err()
+            .contains("DNS")
+    );
+}
+
+#[test]
+fn ipv4_settings_map_to_nmcli_arguments() {
+    assert_eq!(
+        Ipv4::Manual {
+            address: "10.9.0.1/24".into(),
+            gateway: None,
+            dns: vec!["1.1.1.1".into(), "9.9.9.9".into()],
+        }
+        .args(),
+        [
+            "ipv4.method",
+            "manual",
+            "ipv4.addresses",
+            "10.9.0.1/24",
+            "ipv4.gateway",
+            "",
+            "ipv4.dns",
+            "1.1.1.1,9.9.9.9",
+            "ipv6.method",
+            "auto",
+        ]
+    );
+    assert_eq!(Ipv4::Disabled.args()[1], "disabled");
+    assert_eq!(Ipv4::Disabled.args()[7], "disabled");
+    assert!(Ipv4::Other("shared".into()).args().is_empty());
+}
+
+#[test]
+fn ipv4_reads_manual_settings_from_nmcli_fields() {
+    let f = fields(&[
+        ("ipv4.method", "manual"),
+        ("ipv4.addresses", "10.9.0.1/24, 10.9.0.2/24"),
+        ("ipv4.gateway", "--"),
+        ("ipv4.dns", "1.1.1.1,9.9.9.9"),
+    ]);
+    assert_eq!(
+        Ipv4::from_fields(&f),
+        Ipv4::Manual {
+            address: "10.9.0.1/24".into(),
+            gateway: None,
+            dns: vec!["1.1.1.1".into(), "9.9.9.9".into()],
+        }
+    );
+    assert_eq!(
+        Ipv4::from_fields(&fields(&[("ipv4.method", "shared")])),
+        Ipv4::Other("shared".into())
+    );
+}
+
+#[test]
+fn helpers_parse_nmcli_and_ip_output() {
+    assert_eq!(
+        parse_added(&format!("Connection 'Team 2' ({BOND}) successfully added.")).as_deref(),
+        Some(BOND)
+    );
+    assert_eq!(parse_added("Error: nope"), None);
+    let d = parse_default_devices(
+        "default via 10.0.0.1 dev eth0 proto dhcp metric 100\ndefault via fe80::1 dev bond0 proto ra metric 300 pref medium\n",
+    );
+    assert_eq!(d, HashSet::from(["eth0".to_owned(), "bond0".to_owned()]));
+    let c = parse_connections("not-a-uuid:bond:yes::x\n");
+    assert!(c.is_empty());
+    let devs = parse_devices("en\\:x:ethernet:connected:\n");
+    assert!(devs.is_empty());
+}
+
+#[test]
+fn next_names_skip_used_ones() {
+    let s = assemble(&raw());
+    assert_eq!(s.next_interface(), "bond1");
+    assert_eq!(s.next_name(), "Team 2");
+}
+
+#[test]
+fn active_team_without_kernel_details_is_reported_active() {
+    let mut r = raw();
+    r.kernel.clear();
+    let t = assemble(&r).teams.remove(0);
+    assert_eq!(t.health(), Health::Active);
+    assert_eq!(t.capacity(), None);
+    assert!(t.members.iter().all(|m| m.link.is_none()));
+}
+
+#[test]
+fn idle_kernel_bonds_are_hidden_but_reserve_their_name() {
+    let mut r = raw();
+    r.kernel_bonds.push("bond1".into());
+    r.kernel.insert("bond1".into(), Kernel::default());
+    let s = assemble(&r);
+    assert!(s.team("bond1").is_none());
+    assert_eq!(s.next_interface(), "bond2");
+    let mut sp = spec(&["eth3"]);
+    sp.interface = "bond1".into();
+    assert!(validate(&sp, &s).unwrap_err().contains("already in use"));
+    sp.interface = "wlan0".into();
+    assert!(validate(&sp, &s).unwrap_err().contains("already in use"));
+}
+
+fn wait_until(what: &str, f: impl Fn(&Snapshot) -> bool) -> Snapshot {
+    for _ in 0..40 {
+        let s = snapshot().expect("NetworkManager snapshot");
+        if f(&s) {
+            return s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    panic!("timed out waiting for {what}: {:#?}", snapshot());
+}
+
+fn done(o: Outcome) {
+    assert!(matches!(o, Outcome::Done(_)), "{o:?}");
+}
+
+#[test]
+#[ignore = "needs a disposable NetworkManager with spare adapters in WAYPOINT_NM_TEAM_DEVICES"]
+fn real_networkmanager_bond_lifecycle() {
+    let devs: Vec<String> = std::env::var("WAYPOINT_NM_TEAM_DEVICES")
+        .expect("WAYPOINT_NM_TEAM_DEVICES")
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(devs.len(), 3);
+    let s = snapshot().expect("snapshot");
+    for d in &devs {
+        assert!(
+            s.free().any(|a| &a.device == d),
+            "{d} is not free: {:#?}",
+            s.adapters
+        );
+    }
+    let mut options = Options::new(Mode::ActiveBackup);
+    options.primary = Some(devs[0].clone());
+    let ipv4 = Ipv4::Manual {
+        address: "10.231.0.1/24".into(),
+        gateway: None,
+        dns: vec!["10.231.0.53".into()],
+    };
+    done(create(&Spec {
+        name: "Waypoint check".into(),
+        interface: "wpbond0".into(),
+        options,
+        ipv4: ipv4.clone(),
+        members: devs[..2].to_vec(),
+    }));
+    let s = wait_until("an active-backup team with two linked members", |s| {
+        s.team("wpbond0").is_some_and(|t| {
+            t.active
+                && t.mode() == Mode::ActiveBackup
+                && t.members.len() == 2
+                && t.members
+                    .iter()
+                    .all(|m| m.link == Some(true) && m.port_active)
+        })
+    });
+    let t = s.team("wpbond0").unwrap().clone();
+    let uuid = t.uuid.clone().unwrap();
+    eprintln!("created: {t:#?}");
+    assert_eq!(t.name, "Waypoint check");
+    assert_eq!(t.ipv4, ipv4);
+    assert_eq!(t.options.primary.as_deref(), Some(devs[0].as_str()));
+    assert_eq!(t.health(), Health::Up);
+    assert!(t.capacity().is_some());
+    assert!(t.members.iter().any(|m| m.current));
+    for d in &devs[..2] {
+        let a = s.adapters.iter().find(|a| &a.device == d).unwrap();
+        assert_eq!(a.team.as_deref(), Some("wpbond0"));
+        assert_eq!(a.sys.master.as_deref(), Some("wpbond0"));
+    }
+
+    let mut lacp = Options::new(Mode::Lacp);
+    lacp.lacp_rate = LacpRate::Fast;
+    lacp.hash = Hash::Layer34;
+    done(update(&uuid, &lacp, Some(&Ipv4::Disabled)));
+    let s = wait_until("the team to switch to LACP with both members", |s| {
+        s.team("wpbond0").is_some_and(|t| {
+            t.kernel.as_ref().and_then(|k| k.mode) == Some(Mode::Lacp)
+                && t.members.iter().filter(|m| m.link == Some(true)).count() == 2
+        })
+    });
+    let t = s.team("wpbond0").unwrap();
+    eprintln!("lacp: {t:#?}");
+    assert_eq!(t.ipv4, Ipv4::Disabled);
+    let k = t.kernel.as_ref().unwrap();
+    assert_eq!(k.lacp_rate.as_deref(), Some("fast"));
+    assert_eq!(k.hash.as_deref(), Some("layer3+4"));
+
+    done(add_member(&uuid, &devs[2]));
+    wait_until("the third member to join", |s| {
+        s.team("wpbond0")
+            .is_some_and(|t| t.members.iter().filter(|m| m.link == Some(true)).count() == 3)
+    });
+    done(remove_member(&uuid, &devs[2]));
+    wait_until("the third member to leave", |s| {
+        s.team("wpbond0").is_some_and(|t| t.members.len() == 2)
+            && s.free().any(|a| a.device == devs[2])
+    });
+
+    done(remove(&uuid));
+    let s = wait_until("the team to disappear", |s| {
+        s.team("wpbond0").is_none() && devs.iter().all(|d| s.free().any(|a| &a.device == d))
+    });
+    assert!(s.teams.iter().all(|t| t.name != "Waypoint check"));
+}

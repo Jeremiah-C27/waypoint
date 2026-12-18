@@ -4,6 +4,8 @@ use crate::widgets::Icon;
 pub enum Cmd {
     Home,
     Vpns,
+    Teaming,
+    NewTeam,
     Diagnostics,
     Settings,
     Vault,

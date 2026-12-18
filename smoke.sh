@@ -127,16 +127,61 @@ wait_for 'test ! -f "$on" && test -f "$london"'
 sleep 1
 key ctrl+shift+d
 wait_for 'test ! -f "$london"'
-key ctrl+3
+key ctrl+4
 sleep 1
 shot diagnostics
-key ctrl+4
+key ctrl+5
 sleep 1
 shot settings
 key question
 sleep 1
 shot shortcuts
 key Escape
+teams() {
+    python3 - "$1" <<'PY'
+import json, os, sys
+path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "nm", "teams.json")
+teams = json.load(open(path)) if os.path.exists(path) else []
+bonds = [t for t in teams if t["type"] == "bond"]
+ports = [t for t in teams if t["type"] != "bond"]
+checks = {
+    "created": len(bonds) == 1 and bonds[0]["active"] and sorted(p["ifname"] for p in ports) == ["eth1", "eth2"]
+        and all(p["active"] and p["master"] == bonds[0]["uuid"] for p in ports)
+        and bonds[0]["options"].startswith("mode=balance-alb,"),
+    "lacp": len(bonds) == 1 and bonds[0]["options"].startswith("mode=802.3ad,") and "lacp_rate=slow" in bonds[0]["options"],
+    "gone": not teams,
+}
+sys.exit(0 if checks[sys.argv[1]] else 1)
+PY
+}
+key ctrl+3
+sleep 1.5
+shot teaming-empty
+key ctrl+n
+sleep 1
+key alt+2
+key alt+3
+sleep 0.5
+shot team-new
+key ctrl+Return
+wait_for 'teams created'
+sleep 2
+shot teaming
+key j
+key e
+sleep 1
+key alt+Up
+sleep 0.3
+shot team-edit
+key ctrl+Return
+wait_for 'teams lacp'
+sleep 2
+key Delete
+sleep 0.5
+shot team-delete
+key Return
+wait_for 'teams gone'
+sleep 1
 touch "$XDG_RUNTIME_DIR/nm/fail"
 key ctrl+2
 key ctrl+r

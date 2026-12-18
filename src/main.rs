@@ -7,6 +7,7 @@ mod monitor;
 mod network;
 mod palette;
 mod system;
+mod teaming;
 mod theme;
 mod tray;
 mod vault;

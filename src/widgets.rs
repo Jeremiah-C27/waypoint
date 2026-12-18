@@ -33,6 +33,7 @@ pub enum Icon {
     Keyboard,
     Import,
     Vault,
+    Team,
     Dot,
 }
 
@@ -241,6 +242,14 @@ pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
             rrect(2., 2.5, 12., 11., 2);
             ring(8., 8., 2.6);
             poly(&[(8., 5.4), (8., 4.4)]);
+        }
+        Icon::Team => {
+            ring(3., 3.5, 1.5);
+            ring(3., 12.5, 1.5);
+            poly(&[(4.5, 3.8), (8.5, 8.)]);
+            poly(&[(4.5, 12.2), (8.5, 8.)]);
+            poly(&[(2., 8.), (14., 8.)]);
+            p.circle_filled(at(14., 8.), 1.6 * s, color);
         }
         Icon::Dot => {
             p.circle_filled(at(8., 8.), 3.5 * s, color);
