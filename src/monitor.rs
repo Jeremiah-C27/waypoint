@@ -265,7 +265,6 @@ impl Monitor {
                 return;
             }
             let now = Instant::now();
-            let mut dirty = false;
             if now.duration_since(last_link) >= Duration::from_secs(3) || want_checks {
                 last_link = now;
                 let link = network::link();
@@ -275,7 +274,6 @@ impl Monitor {
                     || s.link.address4 != link.address4;
                 if s.link != link {
                     s.link = link;
-                    dirty = true;
                 }
                 if route_changed && last_checks.is_some() {
                     last_checks = None;
@@ -286,7 +284,6 @@ impl Monitor {
                 let device = s.link.device.clone();
                 s.traffic.sample(&device);
             }
-            dirty = true;
             if want_profiles || now.duration_since(last_profiles) >= Duration::from_secs(5) {
                 last_profiles = now;
                 self.refresh_profiles();
@@ -301,9 +298,7 @@ impl Monitor {
                 last_checks = Some(now);
                 self.start_checks();
             }
-            if dirty {
-                self.changed();
-            }
+            self.changed();
         }
     }
 
@@ -343,7 +338,8 @@ impl Monitor {
                             dropped.push(row.name.clone());
                         }
                     }
-                    s.expected.retain(|u| s.busy.contains(u));
+                    let busy = s.busy.clone();
+                    s.expected.retain(|u| busy.contains(u));
                     s.sites = rows;
                     s.inventory = Inventory::Ready;
                     s.tunnels = tunnels;

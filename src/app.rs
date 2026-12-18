@@ -3,8 +3,8 @@ use crate::{
     config::{self, Interval, Settings},
     monitor::{CheckRecord, Inventory, Monitor, Op, SpeedState, Toast, Tone, Undo},
     network::{
-        Checks, Link, LinkKind, Probe, Sample, Site, Speed, SpeedPhase, Tunnel, Verdict, VpnKind,
-        format_ago, format_pct, format_rate,
+        Checks, Job, Link, LinkKind, Probe, Sample, Site, Speed, SpeedPhase, Tunnel, Verdict,
+        VpnKind, format_ago, format_pct, format_rate,
     },
     palette::{self, Cmd, Item},
     system,
@@ -72,6 +72,7 @@ struct PaletteState {
 
 struct ImportDialog {
     path: String,
+    picking: Job<Option<std::path::PathBuf>>,
 }
 
 pub struct Desktop {
@@ -224,6 +225,7 @@ impl Desktop {
             Cmd::Import => {
                 self.import = Some(ImportDialog {
                     path: String::new(),
+                    picking: Job::default(),
                 })
             }
             Cmd::CopyText(t, what) => {
@@ -604,7 +606,12 @@ impl Desktop {
         {
             let p = ui.painter();
             p.rect_filled(r, R_MD, if resp.hovered() { white(9) } else { white(5) });
-            p.rect_stroke(r, R_MD, Stroke::new(1., BORDER_SUBTLE), StrokeKind::Inside);
+            p.rect_stroke(
+                r,
+                R_MD,
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                StrokeKind::Inside,
+            );
             widgets::icon(
                 ui,
                 Rect::from_min_size(pos2(r.left() + 9., r.center().y - 7.), vec2(14., 14.)),
@@ -624,7 +631,7 @@ impl Desktop {
                 vec2(g.size().x + 10., 18.),
             );
             p.rect_filled(kr, R_SM, white(8));
-            p.rect_stroke(kr, R_SM, Stroke::new(1., BORDER), StrokeKind::Inside);
+            p.rect_stroke(kr, R_SM, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
             p.galley(kr.center() - g.size() / 2., g, TEXT_2);
         }
         resp.widget_info(|| {
@@ -969,10 +976,10 @@ impl Desktop {
                 ui.painter().rect_stroke(
                     r,
                     R_LG,
-                    Stroke::new(1., tint(color, 70)),
+                    Stroke::new(1.0_f32, tint(color, 70)),
                     StrokeKind::Inside,
                 );
-                if v.verdict.is_none() || v.checking && v.verdict.is_none() {
+                if v.verdict.is_none() {
                     widgets::spinner(ui, r.center(), 8., color);
                 } else {
                     widgets::icon_at(ui, r.center(), icon, 18., color);
@@ -1319,7 +1326,7 @@ impl Desktop {
             ui.add_space(4.);
             Frame::new()
                 .fill(RAISED)
-                .stroke(Stroke::new(1., BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(R_LG)
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
@@ -1436,7 +1443,7 @@ impl Desktop {
                 },
             );
             ui.painter()
-                .rect_stroke(r, R_LG, Stroke::new(1., BORDER), StrokeKind::Inside);
+                .rect_stroke(r, R_LG, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
             widgets::icon_at(
                 ui,
                 r.center(),
@@ -2083,7 +2090,7 @@ impl Desktop {
                 .frame(
                     Frame::new()
                         .fill(ELEVATED)
-                        .stroke(Stroke::new(1., BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(R_XL)
                         .shadow(ctx.style().visuals.window_shadow),
                 )
@@ -2240,7 +2247,7 @@ impl Desktop {
                                             ui.painter().rect_stroke(
                                                 kr,
                                                 R_SM,
-                                                Stroke::new(1., BORDER),
+                                                Stroke::new(1.0_f32, BORDER),
                                                 StrokeKind::Inside,
                                             );
                                             ui.painter().galley(
@@ -2290,7 +2297,7 @@ impl Desktop {
                 .frame(
                     Frame::new()
                         .fill(ELEVATED)
-                        .stroke(Stroke::new(1., BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(R_XL)
                         .inner_margin(Margin::same(20))
                         .shadow(ctx.style().visuals.window_shadow),
@@ -2379,7 +2386,7 @@ impl Desktop {
                 .frame(
                     Frame::new()
                         .fill(ELEVATED)
-                        .stroke(Stroke::new(1., BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(R_XL)
                         .inner_margin(Margin::same(20))
                         .shadow(ctx.style().visuals.window_shadow),
@@ -2419,12 +2426,16 @@ impl Desktop {
                                 .font(mono(12.5))
                                 .margin(Margin::symmetric(8, 7)),
                         );
+                        if let Some(Some(p)) = d.picking.poll() {
+                            d.path = p.display().to_string();
+                        }
                         if system::file_picker_available()
-                            && Button::new("Browse…").show(ui).clicked()
+                            && Button::new("Browse…")
+                                .busy(d.picking.busy())
+                                .show(ui)
+                                .clicked()
                         {
-                            if let Some(p) = system::pick_file() {
-                                d.path = p.display().to_string();
-                            }
+                            d.picking.start(system::pick_file);
                         }
                     });
                     ui.add_space(16.);
@@ -2454,7 +2465,7 @@ impl Desktop {
                 .frame(
                     Frame::new()
                         .fill(ELEVATED)
-                        .stroke(Stroke::new(1., BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(R_XL)
                         .inner_margin(Margin::same(24))
                         .shadow(ctx.style().visuals.window_shadow),
@@ -2519,10 +2530,9 @@ impl Desktop {
                         "Run in the background after you sign in.",
                         &mut login,
                         true,
-                    ) {
-                        if config::set_start_at_login(login).is_ok() {
-                            self.start_at_login = login;
-                        }
+                    ) && config::set_start_at_login(login).is_ok()
+                    {
+                        self.start_at_login = login;
                     }
                     ui.add_space(14.);
                     ui.horizontal(|ui| {
@@ -2587,7 +2597,7 @@ impl Desktop {
                     };
                     Frame::new()
                         .fill(ELEVATED)
-                        .stroke(Stroke::new(1., BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(R_LG)
                         .inner_margin(Margin {
                             left: 12,
@@ -2686,7 +2696,7 @@ impl eframe::App for Desktop {
                 ui.painter().rect_stroke(
                     outer,
                     R_LG + 2,
-                    Stroke::new(1., BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
                     StrokeKind::Inside,
                 );
                 let top = Rect::from_min_size(outer.min, vec2(outer.width(), TOPBAR_H));
@@ -2699,12 +2709,12 @@ impl eframe::App for Desktop {
                 ui.painter().hline(
                     outer.x_range(),
                     top.bottom(),
-                    Stroke::new(1., BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
                 );
                 ui.painter().hline(
                     outer.x_range(),
                     bottom.top(),
-                    Stroke::new(1., BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
                 );
                 ui.scope_builder(UiBuilder::new().max_rect(top), |ui| self.topbar(ui, &v));
                 ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
@@ -2853,7 +2863,7 @@ fn grid(ui: &mut Ui, rows: &[(&str, String)]) {
 fn banner(ui: &mut Ui, color: Color32, msg: &str) {
     Frame::new()
         .fill(tint(color, 22))
-        .stroke(Stroke::new(1., tint(color, 70)))
+        .stroke(Stroke::new(1.0_f32, tint(color, 70)))
         .corner_radius(R_MD)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {

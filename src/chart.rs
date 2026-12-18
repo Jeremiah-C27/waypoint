@@ -65,7 +65,7 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
         p.hline(
             r.x_range(),
             y,
-            Stroke::new(1., if i == 0 { BORDER } else { GRID }),
+            Stroke::new(1.0_f32, if i == 0 { BORDER } else { GRID }),
         );
         if i % 2 == 0 {
             p.text(
@@ -118,7 +118,7 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
                 p.add(fill(&run, r.bottom(), tint(color, 40)));
             }
             if run.len() > 1 {
-                p.add(Shape::line(run, Stroke::new(1.5, color)));
+                p.add(Shape::line(run, Stroke::new(1.5_f32, color)));
             } else if let Some(pt) = run.first() {
                 p.circle_filled(*pt, 1.5, color);
             }
@@ -133,7 +133,7 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
             return;
         };
         let x = x_of(s);
-        p.vline(x, r.y_range(), Stroke::new(1., BORDER_STRONG));
+        p.vline(x, r.y_range(), Stroke::new(1.0_f32, BORDER_STRONG));
         p.circle_filled(pos2(x, y_of(s.down_mbps)), 3.5, SERIES_DOWN);
         p.circle_filled(pos2(x, y_of(s.up_mbps)), 3.5, SERIES_UP);
         let ago = now.duration_since(s.at).as_secs();
@@ -167,7 +167,7 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
             Color32::from_black_alpha(70),
         ));
         fp.rect_filled(tip, R_MD, ELEVATED);
-        fp.rect_stroke(tip, R_MD, Stroke::new(1., BORDER), StrokeKind::Inside);
+        fp.rect_stroke(tip, R_MD, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
         for (i, (g, (_, _, dot))) in galleys.into_iter().zip(lines.iter()).enumerate() {
             let y = tip.top() + 6. + 18. * i as f32;
             if let Some(c) = dot {

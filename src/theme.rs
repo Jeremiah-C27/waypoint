@@ -146,9 +146,9 @@ fn widget(bg: Color32, stroke: Color32, fg: Color32) -> WidgetVisuals {
     WidgetVisuals {
         bg_fill: bg,
         weak_bg_fill: bg,
-        bg_stroke: Stroke::new(1., stroke),
+        bg_stroke: Stroke::new(1.0_f32, stroke),
         corner_radius: CornerRadius::same(R_MD),
-        fg_stroke: Stroke::new(1., fg),
+        fg_stroke: Stroke::new(1.0_f32, fg),
         expansion: 0.,
     }
 }
@@ -162,7 +162,7 @@ pub fn install(ctx: &egui::Context) {
     v.extreme_bg_color = INPUT;
     v.faint_bg_color = RAISED;
     v.code_bg_color = RAISED;
-    v.window_stroke = Stroke::new(1., BORDER);
+    v.window_stroke = Stroke::new(1.0_f32, BORDER);
     v.window_corner_radius = CornerRadius::same(R_XL);
     v.menu_corner_radius = CornerRadius::same(R_LG);
     v.window_shadow = Shadow {
@@ -181,8 +181,8 @@ pub fn install(ctx: &egui::Context) {
     v.warn_fg_color = WARNING;
     v.error_fg_color = DANGER;
     v.selection.bg_fill = tint(ACCENT, 110);
-    v.selection.stroke = Stroke::new(1., TEXT);
-    v.text_cursor.stroke = Stroke::new(1.5, ACCENT_TEXT);
+    v.selection.stroke = Stroke::new(1.0_f32, TEXT);
+    v.text_cursor.stroke = Stroke::new(1.5_f32, ACCENT_TEXT);
     v.widgets.noninteractive = widget(SURFACE, BORDER_SUBTLE, TEXT_2);
     v.widgets.inactive = widget(RAISED, BORDER, TEXT);
     v.widgets.hovered = widget(ELEVATED, BORDER_STRONG, TEXT);

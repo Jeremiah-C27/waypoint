@@ -156,7 +156,7 @@ impl VaultPage {
         ui.painter().vline(
             list_rect.right() + 12.,
             full.y_range(),
-            egui::Stroke::new(1., BORDER_SUBTLE),
+            egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
         );
         let mut select: Option<usize> = None;
         let mut created = false;

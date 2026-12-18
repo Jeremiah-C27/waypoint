@@ -1,7 +1,7 @@
 use crate::theme::*;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Response,
-    RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Response, RichText,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,7 +26,6 @@ pub enum Icon {
     Ethernet,
     Globe,
     Gauge,
-    Bolt,
     Power,
     Undo,
     Copy,
@@ -211,14 +210,6 @@ pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
             poly(&[(8., 10.), (11., 6.)]);
             p.circle_filled(at(8., 10.), st.width * 0.8, color);
         }
-        Icon::Bolt => closed(&[
-            (9., 1.5),
-            (3.5, 9.),
-            (7.5, 9.),
-            (7., 14.5),
-            (12.5, 7.),
-            (8.5, 7.),
-        ]),
         Icon::Power => {
             arc(8., 8.5, 5.5, -PI * 0.3, PI * 1.3);
             poly(&[(8., 1.8), (8., 7.)]);
@@ -270,7 +261,7 @@ pub fn focus_ring(ui: &Ui, rect: Rect, radius: u8) {
     ui.painter().rect_stroke(
         rect.expand(2.),
         radius + 2,
-        Stroke::new(2., FOCUS),
+        Stroke::new(2.0_f32, FOCUS),
         StrokeKind::Outside,
     );
 }
@@ -453,7 +444,7 @@ impl<'a> Button<'a> {
                 p.rect_stroke(
                     rect,
                     R_MD,
-                    Stroke::new(1., border.gamma_multiply(alpha)),
+                    Stroke::new(1.0_f32, border.gamma_multiply(alpha)),
                     StrokeKind::Inside,
                 );
             }
@@ -513,7 +504,8 @@ pub fn spinner(ui: &Ui, center: Pos2, r: f32, color: Color32) {
             center + vec2(a.cos(), a.sin()) * r
         })
         .collect();
-    ui.painter().add(Shape::line(pts, Stroke::new(1.5, color)));
+    ui.painter()
+        .add(Shape::line(pts, Stroke::new(1.5_f32, color)));
     ui.ctx().request_repaint();
 }
 
@@ -527,7 +519,7 @@ pub fn kbd(ui: &mut Ui, keys: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, R_SM, white(8));
-    p.rect_stroke(rect, R_SM, Stroke::new(1., BORDER), StrokeKind::Inside);
+    p.rect_stroke(rect, R_SM, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
     p.galley(rect.center() - g.size() / 2., g, TEXT_2);
     resp
 }
@@ -546,7 +538,7 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32, dot: bool) -> Response {
     p.rect_stroke(
         rect,
         CornerRadius::same(11),
-        Stroke::new(1., tint(color, 60)),
+        Stroke::new(1.0_f32, tint(color, 60)),
         StrokeKind::Inside,
     );
     if dot {
@@ -579,7 +571,7 @@ pub fn label(ui: &mut Ui, rt: RichText) -> Response {
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(RAISED)
-        .stroke(Stroke::new(1., BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(R_LG)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
@@ -589,26 +581,19 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-pub fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(4.);
-    label(ui, text(title, 14., Weight::Semibold, TEXT));
-    ui.add_space(2.);
-}
-
 pub fn divider(ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
     let y = rect.top();
     ui.painter().hline(
         rect.left()..=rect.right(),
         y,
-        Stroke::new(1., BORDER_SUBTLE),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
     );
     ui.add_space(1.);
 }
 
 pub struct RowOut {
     pub response: Response,
-    pub rect: Rect,
 }
 
 pub fn nav_row(
@@ -675,7 +660,6 @@ pub fn nav_row(
     }
     RowOut {
         response: resp.on_hover_cursor(egui::CursorIcon::PointingHand),
-        rect,
     }
 }
 
@@ -723,7 +707,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let mut changed = false;
     Frame::new()
         .fill(INPUT)
-        .stroke(Stroke::new(1., BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(R_MD)
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
@@ -747,7 +731,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
                         ui.painter().rect_stroke(
                             rect,
                             R_SM,
-                            Stroke::new(1., BORDER),
+                            Stroke::new(1.0_f32, BORDER),
                             StrokeKind::Inside,
                         );
                     } else if resp.hovered() {
@@ -786,7 +770,7 @@ pub fn search_field(
     p.rect_stroke(
         rect,
         R_MD,
-        Stroke::new(1., if has_focus { tint(ACCENT, 200) } else { BORDER }),
+        Stroke::new(1.0_f32, if has_focus { tint(ACCENT, 200) } else { BORDER }),
         StrokeKind::Inside,
     );
     icon(
@@ -809,7 +793,7 @@ pub fn search_field(
         );
         ui.painter().rect_filled(kr, R_SM, white(8));
         ui.painter()
-            .rect_stroke(kr, R_SM, Stroke::new(1., BORDER), StrokeKind::Inside);
+            .rect_stroke(kr, R_SM, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
         ui.painter().galley(kr.center() - g.size() / 2., g, TEXT_2);
         right = kr.left() - 4.;
     }
@@ -859,20 +843,6 @@ pub fn kv_row(ui: &mut Ui, key: &str, value: &str, mono_value: bool) -> Response
     .inner
 }
 
-pub fn sense_focusable(ui: &mut Ui, rect: Rect, id: egui::Id) -> Response {
-    ui.interact(rect, id, Sense::click())
-}
-
 pub fn align_center<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.with_layout(Layout::top_down(Align::Center), add).inner
-}
-
-pub fn galley_size(ui: &Ui, s: &str, f: egui::FontId) -> Vec2 {
-    ui.painter()
-        .layout_no_wrap(s.to_owned(), f, Color32::PLACEHOLDER)
-        .size()
-}
-
-pub fn painter_text(ui: &Ui, pos: Pos2, anchor: Align2, s: &str, f: egui::FontId, c: Color32) {
-    ui.painter().text(pos, anchor, s, f, c);
 }
