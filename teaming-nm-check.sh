@@ -22,6 +22,8 @@ cleanup() {
         [ -e "$f" ] && ! grep -qxF "$f" "$netplan_before" && rm -f "$f"
     done
     systemctl stop NetworkManager 2>/dev/null || true
+    modprobe -r bonding 2>/dev/null || true
+    modprobe -r tls 2>/dev/null || true
 }
 netplan_before=$(mktemp)
 ls /etc/netplan/90-NM-*.yaml >"$netplan_before" 2>/dev/null || true
@@ -42,7 +44,8 @@ echo 'SUBSYSTEM=="net", ENV{INTERFACE}=="wpp*", ENV{NM_UNMANAGED}="0"' >"$rule"
 udevadm control --reload || true
 DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends network-manager
 if ! modprobe bonding; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+    grep -rh '^install tls' /etc/modprobe.d/ || true
+    modprobe --ignore-install tls
     modprobe bonding || { dmesg | tail -20; echo "The bonding module is unavailable on $(uname -r)" >&2; exit 1; }
 fi
 systemctl restart NetworkManager
