@@ -117,7 +117,19 @@ fn autostart_file() -> Option<PathBuf> {
 }
 
 pub fn autostart_entry(exe: &str) -> String {
-    let quoted = format!("\"{}\"", exe.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut quoted = String::from("\"");
+    for c in exe.chars() {
+        match c {
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(c);
+            }
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
     format!(
         "[Desktop Entry]\nType=Application\nName=Waypoint\nComment=Network monitor and VPN switcher\nExec={quoted} --hidden\nIcon=network-vpn\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
@@ -162,7 +174,7 @@ mod tests {
 
     #[test]
     fn autostart_quotes_exec_path() {
-        let e = autostart_entry("/opt/my apps/way\"point");
-        assert!(e.contains("Exec=\"/opt/my apps/way\\\"point\" --hidden\n"));
+        let e = autostart_entry("/opt/my apps/way\"point$1%u\\x");
+        assert!(e.contains(r#"Exec="/opt/my apps/way\\"point\\$1%%u\\\\x" --hidden"#));
     }
 }

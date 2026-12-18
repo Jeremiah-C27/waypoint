@@ -53,6 +53,17 @@ impl VaultPage {
         Ok(())
     }
 
+    pub fn tick(&mut self, ctx: &egui::Context, m: &Monitor) {
+        if let Some(last) = self.activity {
+            if last.elapsed() >= Duration::from_secs(300) {
+                self.lock();
+                m.info("Vault locked after 5 minutes of inactivity", Tone::Info);
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, m: &Monitor) {
         if let Some(r) = self.opening.poll() {
             match r {
@@ -70,14 +81,8 @@ impl VaultPage {
                 Err(e) => self.error = Some(e),
             }
         }
-        if let Some(last) = self.activity {
-            if last.elapsed() >= Duration::from_secs(300) {
-                self.lock();
-                m.info("Vault locked after 5 minutes of inactivity", Tone::Info);
-            } else if ui.input(|i| !i.events.is_empty()) {
-                self.activity = Some(Instant::now());
-            }
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        if self.activity.is_some() && ui.input(|i| !i.events.is_empty()) {
+            self.activity = Some(Instant::now());
         }
         if self.vault.is_some() {
             let typing = ui.ctx().wants_keyboard_input();
@@ -100,8 +105,9 @@ impl VaultPage {
             return;
         }
         if let Err(e) = self.unlocked(ui, m) {
-            m.info(e, Tone::Error);
-            let _ = self.refresh();
+            self.lock();
+            self.error = Some(e);
+            m.info(format!("Vault locked: {e}"), Tone::Error);
         }
     }
 

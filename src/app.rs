@@ -92,6 +92,7 @@ pub struct Desktop {
     wifiman: Option<String>,
     nm_editor: bool,
     curl: bool,
+    picker: bool,
     frames: u32,
     start_hidden: bool,
 }
@@ -126,6 +127,7 @@ impl Desktop {
             wifiman: system::wifiman_id(),
             nm_editor: system::on_path("nm-connection-editor"),
             curl: system::on_path("curl"),
+            picker: system::file_picker_available(),
             frames: 0,
             start_hidden,
         }
@@ -536,6 +538,9 @@ impl Desktop {
         if plain(Key::Slash) && matches!(self.page, Page::Vpns | Page::Vpn(_)) {
             self.go(Page::Vpns);
             ctx.memory_mut(|m| m.request_focus(Id::new(FILTER_ID)));
+            return;
+        }
+        if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
         match &self.page {
@@ -2409,12 +2414,7 @@ impl Desktop {
                     );
                     ui.add_space(12.);
                     ui.horizontal(|ui| {
-                        let w = ui.available_width()
-                            - if system::file_picker_available() {
-                                92.
-                            } else {
-                                0.
-                            };
+                        let w = ui.available_width() - if self.picker { 92. } else { 0. };
                         ui.add_sized(
                             vec2(w, 30.),
                             egui::TextEdit::singleline(&mut d.path)
@@ -2425,7 +2425,7 @@ impl Desktop {
                         if let Some(Some(p)) = d.picking.poll() {
                             d.path = p.display().to_string();
                         }
-                        if system::file_picker_available()
+                        if self.picker
                             && Button::new("Browse…")
                                 .busy(d.picking.busy())
                                 .show(ui)
@@ -2526,9 +2526,13 @@ impl Desktop {
                         "Run in the background after you sign in.",
                         &mut login,
                         true,
-                    ) && config::set_start_at_login(login).is_ok()
-                    {
-                        self.start_at_login = login;
+                    ) {
+                        match config::set_start_at_login(login) {
+                            Ok(()) => self.start_at_login = login,
+                            Err(e) => self
+                                .m
+                                .info(format!("Could not update autostart: {e}"), Tone::Error),
+                        }
                     }
                     ui.add_space(14.);
                     ui.horizontal(|ui| {
@@ -2667,6 +2671,9 @@ impl eframe::App for Desktop {
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide(ctx);
+        }
+        if let Some(vault) = &mut self.vault {
+            vault.tick(ctx, &self.m);
         }
         self.keys(ctx, &v);
         egui::SidePanel::left("sidebar")

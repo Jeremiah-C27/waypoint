@@ -51,6 +51,33 @@ item=$(head -1 "$XDG_RUNTIME_DIR/tray-items")
 dbus-send --session --type=method_call --dest="$item" /StatusNotifierItem org.kde.StatusNotifierItem.Activate int32:0 int32:0
 wait_for visible
 sleep 1
+tray_click() {
+    python3 - "$item" "$1" <<'PY'
+import sys, dbus
+bus = dbus.SessionBus()
+menu = bus.get_object(sys.argv[1], "/MenuBar")
+_, layout = menu.GetLayout(0, -1, [], dbus_interface="com.canonical.dbusmenu")
+def find(node):
+    ident, props, children = node
+    if props.get("label") == sys.argv[2]:
+        return ident
+    for c in children:
+        found = find(c)
+        if found is not None:
+            return found
+ident = find(layout)
+assert ident is not None, "tray item not found"
+menu.Event(ident, "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0), dbus_interface="com.canonical.dbusmenu")
+PY
+}
+wait_for 'grep -q Amsterdam <(python3 -c "import dbus; print(dbus.SessionBus().get_object(\"$item\", \"/MenuBar\").GetLayout(0, -1, [], dbus_interface=\"com.canonical.dbusmenu\"))")'
+tray_click Amsterdam
+wait_for 'test -f "$on"'
+key ctrl+k
+key Escape
+tray_click Amsterdam
+wait_for 'test ! -f "$on"'
+sleep 1
 sleep 6
 shot home
 key ctrl+k

@@ -205,13 +205,14 @@ impl ksni::Tray for Tray {
                     checked: active,
                     enabled: !busy,
                     activate: Box::new(move |t: &mut Self| {
-                        if let Some(m) = t.monitor.upgrade() {
-                            m.op(if active {
-                                Op::Disconnect(uuid.clone())
-                            } else {
-                                Op::Connect(uuid.clone())
-                            });
-                        }
+                        let op = if active {
+                            Op::Disconnect(uuid.clone())
+                        } else {
+                            Op::Connect(uuid.clone())
+                        };
+                        detach(&t.monitor, move |m| {
+                            m.op(op);
+                        });
                     }),
                     ..Default::default()
                 }
@@ -222,11 +223,7 @@ impl ksni::Tray for Tray {
             MenuItem::Separator,
             StandardItem {
                 label: "Run checks".into(),
-                activate: Box::new(|t: &mut Self| {
-                    if let Some(m) = t.monitor.upgrade() {
-                        m.run_checks();
-                    }
-                }),
+                activate: Box::new(|t: &mut Self| detach(&t.monitor, |m| m.run_checks())),
                 ..Default::default()
             }
             .into(),
@@ -239,15 +236,20 @@ impl ksni::Tray for Tray {
             StandardItem {
                 label: "Quit Waypoint".into(),
                 activate: Box::new(|t: &mut Self| {
-                    if let Some(m) = t.monitor.upgrade() {
-                        quit(&t.ctx, &m);
-                    }
+                    let ctx = t.ctx.clone();
+                    detach(&t.monitor, move |m| quit(&ctx, m));
                 }),
                 ..Default::default()
             }
             .into(),
         ]);
         items
+    }
+}
+
+fn detach(monitor: &Weak<Monitor>, f: impl FnOnce(&Arc<Monitor>) + Send + 'static) {
+    if let Some(m) = monitor.upgrade() {
+        std::thread::spawn(move || f(&m));
     }
 }
 
@@ -261,14 +263,15 @@ pub fn start(ctx: Context, monitor: &Arc<Monitor>) -> bool {
         return false;
     };
     monitor.set_tray(true);
+    let last = std::sync::Mutex::new(Snapshot::default());
     *monitor.on_change.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(Box::new(move |s: &State| {
-            let snap = Snapshot::of(s);
-            handle.update(|t: &mut Tray| {
-                if t.snap != snap {
-                    t.snap = snap;
-                }
-            });
+        Some(Box::new(move |m: &Monitor| {
+            let snap = Snapshot::of(&m.lock());
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != snap {
+                *last = snap.clone();
+                handle.update(|t: &mut Tray| t.snap = snap);
+            }
         }));
     true
 }

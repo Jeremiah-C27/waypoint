@@ -100,9 +100,6 @@ impl State {
     }
     fn toast(&mut self, text: impl Into<String>, tone: Tone, undo: Option<Undo>) {
         self.next_toast += 1;
-        if undo.is_some() {
-            self.last_undo = undo.clone();
-        }
         self.toasts.push_back(Toast {
             id: self.next_toast,
             text: text.into(),
@@ -126,13 +123,14 @@ struct Wake {
     checks: bool,
 }
 
-pub type ChangeHook = Box<dyn Fn(&State) + Send>;
+pub type ChangeHook = Box<dyn Fn(&Monitor) + Send>;
 
 pub struct Monitor {
     state: Mutex<State>,
     wake: Mutex<Wake>,
     signal: Condvar,
     ctx: Context,
+    refreshing: Mutex<()>,
     pub on_change: Mutex<Option<ChangeHook>>,
 }
 
@@ -179,6 +177,7 @@ impl Monitor {
             }),
             signal: Condvar::new(),
             ctx,
+            refreshing: Mutex::new(()),
             on_change: Mutex::new(None),
         });
         let worker = Arc::clone(&m);
@@ -195,14 +194,16 @@ impl Monitor {
 
     fn changed(&self) {
         self.ctx.request_repaint();
+    }
+
+    fn publish(&self) {
         if let Some(f) = self
             .on_change
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let s = self.lock();
-            f(&s);
+            f(self);
         }
     }
 
@@ -221,7 +222,15 @@ impl Monitor {
     }
 
     pub fn dismiss(&self, id: u64) {
-        self.lock().toasts.retain(|t| t.id != id);
+        let mut s = self.lock();
+        if let Some(t) = s.toasts.iter().find(|t| t.id == id)
+            && t.undo.is_some()
+            && t.undo == s.last_undo
+        {
+            s.last_undo = None;
+        }
+        s.toasts.retain(|t| t.id != id);
+        drop(s);
         self.ctx.request_repaint();
     }
 
@@ -239,7 +248,6 @@ impl Monitor {
         if let Err(e) = snapshot.save() {
             self.info(format!("Could not save settings: {e}"), Tone::Error);
         }
-        self.signal.notify_all();
         self.changed();
     }
 
@@ -301,10 +309,12 @@ impl Monitor {
                 self.start_checks();
             }
             self.changed();
+            self.publish();
         }
     }
 
     fn refresh_profiles(self: &Arc<Self>) {
+        let _serial = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
         let result = network::profiles();
         let active: Vec<String> = match &result {
             Ok(rows) => rows
@@ -501,6 +511,7 @@ impl Monitor {
                 for k in &keys {
                     s.busy.remove(k);
                 }
+                s.last_undo = undo.clone();
                 s.toast(text, tone, undo);
             }
             me.refresh_profiles();
@@ -519,7 +530,18 @@ impl Monitor {
             };
             (o.message().to_owned(), tone, None)
         };
+        let was_active = |u: &str| self.lock().site(u).map(|s| s.active);
         match op {
+            Op::Connect(u) if was_active(&u) == Some(true) => (
+                format!("{} is already connected", name(&u)),
+                Tone::Info,
+                None,
+            ),
+            Op::Disconnect(u) if was_active(&u) == Some(false) => (
+                format!("{} is already disconnected", name(&u)),
+                Tone::Info,
+                None,
+            ),
             Op::Connect(u) => match network::connect(&u) {
                 Outcome::Done(_) => (
                     format!("Connected to {}", name(&u)),
@@ -543,11 +565,16 @@ impl Monitor {
                     .filter(|s| s.uuid != u)
                     .map(|s| s.uuid.clone())
                     .collect();
+                let down = if was_active(&u) == Some(true) {
+                    String::new()
+                } else {
+                    u.clone()
+                };
                 match network::switch_to(&u) {
                     Outcome::Done(_) => (
                         format!("Switched to {}", name(&u)),
                         Tone::Success,
-                        Some(Undo::Restore { up, down: u }),
+                        Some(Undo::Restore { up, down }),
                     ),
                     o => fail(o),
                 }
@@ -555,22 +582,21 @@ impl Monitor {
             Op::DisconnectAll => {
                 let active: Vec<String> = self.lock().active().map(|s| s.uuid.clone()).collect();
                 let mut errors = Vec::new();
-                for u in &active {
-                    if let Outcome::Failed(m) = network::disconnect(u) {
-                        errors.push(m);
+                let mut done = Vec::new();
+                for u in active {
+                    match network::disconnect(&u) {
+                        Outcome::Failed(m) => errors.push(m),
+                        Outcome::Done(_) => done.push(u),
                     }
                 }
+                let undo = (!done.is_empty()).then(|| Undo::Restore {
+                    up: done,
+                    down: String::new(),
+                });
                 if errors.is_empty() {
-                    (
-                        "Disconnected all VPNs".into(),
-                        Tone::Success,
-                        Some(Undo::Restore {
-                            up: active,
-                            down: String::new(),
-                        }),
-                    )
+                    ("Disconnected all VPNs".into(), Tone::Success, undo)
                 } else {
-                    (errors.join("; "), Tone::Error, None)
+                    (errors.join("; "), Tone::Error, undo)
                 }
             }
             Op::Autoconnect(u, on) => match network::set_autoconnect(&u, on) {
