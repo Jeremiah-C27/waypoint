@@ -836,10 +836,10 @@ pub fn kv_row(ui: &mut Ui, key: &str, value: &str, mono_value: bool) -> Response
     ui.horizontal(|ui| {
         ui.set_min_height(22.);
         ui.allocate_ui_with_layout(
-            vec2(150., 22.),
+            vec2(104., 22.),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.set_min_width(150.);
+                ui.set_min_width(104.);
                 label(ui, text(key, 13., Weight::Regular, TEXT_3))
             },
         );

@@ -108,7 +108,12 @@ impl State {
             undo,
         });
         while self.toasts.len() > 4 {
-            self.toasts.pop_front();
+            if let Some(old) = self.toasts.pop_front()
+                && old.undo.is_some()
+                && old.undo == self.last_undo
+            {
+                self.last_undo = None;
+            }
         }
     }
     fn name(&self, uuid: &str) -> String {
@@ -315,6 +320,10 @@ impl Monitor {
 
     fn refresh_profiles(self: &Arc<Self>) {
         let _serial = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_profiles_serialized();
+    }
+
+    fn refresh_profiles_serialized(self: &Arc<Self>) {
         let result = network::profiles();
         let active: Vec<String> = match &result {
             Ok(rows) => rows
@@ -506,6 +515,7 @@ impl Monitor {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
             let (text, tone, undo) = me.execute(op);
+            let serial = me.refreshing.lock().unwrap_or_else(|e| e.into_inner());
             {
                 let mut s = me.lock();
                 for k in &keys {
@@ -514,7 +524,8 @@ impl Monitor {
                 s.last_undo = undo.clone();
                 s.toast(text, tone, undo);
             }
-            me.refresh_profiles();
+            me.refresh_profiles_serialized();
+            drop(serial);
             me.poke(false, true);
         });
         true

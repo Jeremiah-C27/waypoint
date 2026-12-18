@@ -33,7 +33,7 @@ Diagnostics shows each check with what it measured, a speed test and a history o
 
 ## Tray and notifications
 
-Waypoint registers a StatusNotifierItem. The tray menu shows the current status, toggles each VPN, runs checks and opens or quits the app. With **Close to tray** on, closing the window keeps Waypoint running. Desktop notifications report lost and restored internet and unexpected VPN drops. **Start at login** writes `~/.config/autostart/waypoint.desktop`, which launches Waypoint with `--hidden`. Without a tray host, closing the window quits.
+Waypoint registers a StatusNotifierItem. The tray menu shows the current status, toggles each VPN, runs checks and opens or quits the app. With **Close to tray** on, closing the window keeps Waypoint running. Desktop notifications report lost and restored internet and unexpected VPN drops. **Start at login** writes `~/.config/autostart/waypoint.desktop`, which launches Waypoint with `--hidden`. Without a tray host, closing the window quits. On Wayland, hiding minimizes the window instead, because compositors don't let an app unmap and later raise its own window; choosing **Open Waypoint** from the tray restores it only where the compositor honors that request.
 
 ## Keyboard
 

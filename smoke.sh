@@ -73,8 +73,20 @@ PY
 wait_for 'grep -q Amsterdam <(python3 -c "import dbus; print(dbus.SessionBus().get_object(\"$item\", \"/MenuBar\").GetLayout(0, -1, [], dbus_interface=\"com.canonical.dbusmenu\"))")'
 tray_click Amsterdam
 wait_for 'test -f "$on"'
-key ctrl+k
-key Escape
+tray_checked() {
+    python3 - "$item" "$1" <<'PY'
+import sys, dbus
+menu = dbus.SessionBus().get_object(sys.argv[1], "/MenuBar")
+_, layout = menu.GetLayout(0, -1, [], dbus_interface="com.canonical.dbusmenu")
+def find(node):
+    ident, props, children = node
+    if props.get("label") == sys.argv[2]:
+        return props.get("toggle-state") == 1
+    return any(find(c) for c in children)
+sys.exit(0 if find(layout) else 1)
+PY
+}
+wait_for 'tray_checked Amsterdam'
 tray_click Amsterdam
 wait_for 'test ! -f "$on"'
 sleep 1
