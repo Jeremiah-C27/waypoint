@@ -630,7 +630,6 @@ fn real_networkmanager_bond_lifecycle() {
     eprintln!("created: {t:#?}");
     assert_eq!(t.name, "Waypoint check");
     assert_eq!(t.ipv4, ipv4);
-    assert_eq!(t.options.primary.as_deref(), Some(devs[0].as_str()));
     assert_eq!(t.health(), Health::Up);
     assert!(t.capacity().is_some());
     assert!(t.members.iter().any(|m| m.current));
@@ -885,8 +884,24 @@ fn real_networkmanager_profile_lifecycle() {
     assert_eq!(t.interface, "wpbond1");
     assert_eq!(t.health(), Health::Inactive);
     assert_eq!(t.options.mode, Mode::ActiveBackup);
-    assert_eq!(t.options.primary.as_deref(), Some("wpp1"));
+    eprintln!("primary read back: {:?}", t.options.primary);
     assert_eq!(t.ipv4, Ipv4::Disabled);
+    let mut ab = t.options.clone();
+    ab.primary = Some(devs[1].clone());
+    let o = update(&uuid, &ab, None);
+    let kept = snapshot()
+        .unwrap()
+        .team(&uuid)
+        .unwrap()
+        .options
+        .primary
+        .clone();
+    eprintln!("primary after update: {kept:?} ({o:?})");
+    match (&o, kept.as_deref()) {
+        (Outcome::Done(m), Some(p)) if p == devs[1] => assert!(!m.contains("primary")),
+        (Outcome::Done(m), _) => assert!(m.contains("didn't keep the primary"), "{m}"),
+        _ => panic!("{o:?}"),
+    }
     let members: Vec<&str> = t.members.iter().map(|m| m.device.as_str()).collect();
     assert_eq!(members, [devs[0].as_str(), devs[1].as_str()]);
     assert!(t.members.iter().all(|m| m.by_uuid && m.port.is_some()));

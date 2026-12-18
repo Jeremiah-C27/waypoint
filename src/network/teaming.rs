@@ -1089,6 +1089,18 @@ fn restore(snap: &Snapshot, device: &str, previous: Option<&str>) {
     }
 }
 
+const PRIMARY_DROPPED: &str =
+    " NetworkManager on this system didn't keep the primary adapter setting.";
+
+fn primary_note(wanted: &Options, team: Option<&Team>) -> &'static str {
+    let kept = team.and_then(|t| t.options.primary.as_deref());
+    if wanted.uses_primary() && wanted.primary.is_some() && kept != wanted.primary.as_deref() {
+        PRIMARY_DROPPED
+    } else {
+        ""
+    }
+}
+
 fn load() -> Result<Snapshot, Outcome> {
     snapshot().map_err(|e| Outcome::Failed(e.message()))
 }
@@ -1174,10 +1186,11 @@ pub fn create(spec: &Spec) -> Outcome {
         match snapshot().ok().and_then(|s| s.team(&team).cloned()) {
             Some(t) if t.active => {
                 return Outcome::Done(format!(
-                    "Created {name} ({}) with {} adapter{}",
+                    "Created {name} ({}) with {} adapter{}.{}",
                     t.interface,
                     spec.members.len(),
-                    if spec.members.len() == 1 { "" } else { "s" }
+                    if spec.members.len() == 1 { "" } else { "s" },
+                    primary_note(&spec.options, Some(&t))
                 ));
             }
             _ => problem = Some(format!("{name} didn't become active, so it was removed.")),
@@ -1247,7 +1260,12 @@ pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
             ));
         }
     }
-    Outcome::Done(format!("Updated {}", team.name))
+    let after = snapshot().ok().and_then(|s| s.team(uuid).cloned());
+    Outcome::Done(format!(
+        "Updated {}.{}",
+        team.name,
+        primary_note(options, after.as_ref())
+    ))
 }
 
 pub fn add_member(uuid: &str, device: &str) -> Outcome {
