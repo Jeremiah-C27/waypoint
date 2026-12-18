@@ -11,7 +11,6 @@ use std::{
 };
 
 #[allow(dead_code, unused_imports)]
-pub mod legacy;
 
 const COMMAND_SECS: u32 = 28;
 
