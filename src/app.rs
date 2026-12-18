@@ -91,7 +91,7 @@ pub struct Desktop {
     wifiman: Option<String>,
     nm_editor: bool,
     curl: bool,
-    hidden_once: bool,
+    frames: u32,
     start_hidden: bool,
 }
 
@@ -125,7 +125,7 @@ impl Desktop {
             wifiman: system::wifiman_id(),
             nm_editor: system::on_path("nm-connection-editor"),
             curl: system::on_path("curl"),
-            hidden_once: false,
+            frames: 0,
             start_hidden,
         }
     }
@@ -2657,10 +2657,12 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let v = self.view();
-        if self.start_hidden && !self.hidden_once {
-            self.hidden_once = true;
+        self.frames = self.frames.saturating_add(1);
+        if self.start_hidden && self.frames == 2 {
             if v.tray {
                 self.hide(ctx);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
         }
         if ctx.input(|i| i.viewport().close_requested())

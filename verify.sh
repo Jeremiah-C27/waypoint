@@ -1,6 +1,6 @@
 set -euo pipefail
 apt-get update -qq
-apt-get install -qy --no-install-recommends libglx-mesa0 libxrandr2 libxi6 libxcursor1 libdbus-1-dev pkg-config libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libgl1 xvfb xauth xdotool dbus-x11 gnome-keyring imagemagick python3-pil iputils-ping iproute2 curl python3
+apt-get install -qy --no-install-recommends libglx-mesa0 libxrandr2 libxi6 libxcursor1 libdbus-1-dev pkg-config libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libgl1 xvfb xauth xdotool dbus-x11 gnome-keyring imagemagick python3-pil iputils-ping iproute2 curl python3 python3-dbus python3-gi gir1.2-glib-2.0
 cargo fmt --check -p waypoint
 cargo build --locked
 cp target/debug/waypoint /tmp/waypoint-linux

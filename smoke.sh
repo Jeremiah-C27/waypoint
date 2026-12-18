@@ -6,11 +6,6 @@ cargo test --locked native_roundtrip -- --ignored
 source network-smoke.sh
 printf 'public_ip=false\ncheck_interval=30\n' >"$XDG_CONFIG_HOME/waypoint/settings.conf"
 on="$XDG_RUNTIME_DIR/nm/00000000-0000-0000-0000-000000000001"
-target/debug/waypoint --dev-vault &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
-window=$(timeout 25 xdotool search --sync --onlyvisible --name '^Waypoint$' | head -1)
-sleep 3
 shot() {
     xdotool mousemove --window "$window" 5 5
     sleep 1
@@ -27,16 +22,35 @@ palette() {
     key Return
 }
 wait_for() {
-    for _ in $(seq 40); do
+    for _ in $(seq 60); do
         if eval "$1"; then return 0; fi
         sleep 0.25
     done
     echo "Timed out waiting for: $1"
     return 1
 }
+visible() {
+    xdotool search --onlyvisible --name '^Waypoint$' >/dev/null 2>&1
+}
+python3 smoke-session.py "$XDG_RUNTIME_DIR" &
+session=$!
+wait_for 'test -f "$XDG_RUNTIME_DIR/ready"'
+target/debug/waypoint --dev-vault &
+pid=$!
+trap 'kill "$pid" "$session" 2>/dev/null || true; wait "$pid" || true' EXIT
+window=$(timeout 25 xdotool search --sync --onlyvisible --name '^Waypoint$' | head -1)
+sleep 3
 shot welcome
 key Escape
 grep -q '^onboarded=true' "$XDG_CONFIG_HOME/waypoint/settings.conf"
+wait_for 'test -s "$XDG_RUNTIME_DIR/tray-items"'
+key ctrl+w
+wait_for '! visible'
+kill -0 "$pid"
+item=$(head -1 "$XDG_RUNTIME_DIR/tray-items")
+dbus-send --session --type=method_call --dest="$item" /StatusNotifierItem org.kde.StatusNotifierItem.Activate int32:0 int32:0
+wait_for visible
+sleep 1
 sleep 6
 shot home
 key ctrl+k
@@ -90,6 +104,13 @@ key ctrl+r
 sleep 3
 shot stale
 rm "$XDG_RUNTIME_DIR/nm/fail"
+palette "connect amst"
+wait_for 'test -f "$on"'
+sleep 2
+rm "$on"
+wait_for 'grep -q "VPN disconnected" "$XDG_RUNTIME_DIR/notifications"'
+sleep 1
+shot dropped
 key ctrl+1
 xdotool windowsize "$window" 760 540
 sleep 1.5
@@ -130,4 +151,5 @@ if kill -0 "$pid" 2>/dev/null; then
 fi
 trap - EXIT
 wait "$pid"
+kill "$session" 2>/dev/null || true
 echo "Desktop smoke passed"
