@@ -37,6 +37,7 @@ pub enum Page {
 struct View {
     link: Link,
     samples: Vec<Sample>,
+    latest: Option<Sample>,
     checks: Option<Checks>,
     checking: bool,
     verdict: Option<Verdict>,
@@ -135,6 +136,7 @@ impl Desktop {
         View {
             link: s.link.clone(),
             samples: s.traffic.series().iter().cloned().collect(),
+            latest: s.traffic.latest().copied(),
             checks: s.checks.clone(),
             checking: s.checking,
             verdict: s.verdict.clone(),
@@ -1043,10 +1045,8 @@ impl Desktop {
                     label(ui, mono_text(&v.link.device, 12., TEXT_3));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(w) = &v.link.wifi {
-                        if let Some(sig) = w.signal_pct {
-                            signal_bars(ui, sig);
-                        }
+                    if let Some(sig) = v.link.wifi.as_ref().and_then(|w| w.signal_pct) {
+                        signal_bars(ui, sig);
                     }
                 });
             });
@@ -1105,7 +1105,7 @@ impl Desktop {
             ui.horizontal(|ui| {
                 label(ui, text("Throughput", 14., Weight::Semibold, TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    chart::legend(ui, v.samples.last());
+                    chart::legend(ui, v.latest.as_ref());
                 });
             });
             ui.add_space(8.);
@@ -1304,10 +1304,10 @@ impl Desktop {
             });
             return;
         }
-        if let Some(c) = self.cursor {
-            if c >= list.len() {
-                self.cursor = Some(list.len() - 1);
-            }
+        if let Some(c) = self.cursor
+            && c >= list.len()
+        {
+            self.cursor = Some(list.len() - 1);
         }
         let active_n = list.iter().filter(|s| s.active).count();
         for (group, range) in [("Active", 0..active_n), ("Saved", active_n..list.len())] {
@@ -2103,10 +2103,10 @@ impl Desktop {
                     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) && n > 0 {
                         p.selected = (p.selected + n - 1) % n;
                     }
-                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-                        if let Some(it) = items.get(p.selected) {
-                            run = Some(it.cmd.clone());
-                        }
+                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                        && let Some(it) = items.get(p.selected)
+                    {
+                        run = Some(it.cmd.clone());
                     }
                     Frame::new()
                         .inner_margin(Margin {
@@ -2626,17 +2626,16 @@ impl Desktop {
                                         .wrap()
                                         .selectable(false),
                                 );
-                                if let Some(u) = &t.undo {
-                                    if Button::ghost("Undo")
+                                if let Some(u) = &t.undo
+                                    && Button::ghost("Undo")
                                         .icon(Icon::Undo)
                                         .size(Size::Small)
                                         .shortcut("Ctrl Z")
                                         .show(ui)
                                         .clicked()
-                                    {
-                                        self.m.op(Op::Undo(u.clone()));
-                                        self.m.dismiss(t.id);
-                                    }
+                                {
+                                    self.m.op(Op::Undo(u.clone()));
+                                    self.m.dismiss(t.id);
                                 }
                                 if Button::ghost("")
                                     .icon(Icon::Close)

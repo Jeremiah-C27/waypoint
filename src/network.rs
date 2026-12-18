@@ -10,8 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[allow(dead_code, unused_imports)]
-
 const COMMAND_SECS: u32 = 28;
 
 struct Output {

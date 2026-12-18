@@ -126,12 +126,14 @@ struct Wake {
     checks: bool,
 }
 
+pub type ChangeHook = Box<dyn Fn(&State) + Send>;
+
 pub struct Monitor {
     state: Mutex<State>,
     wake: Mutex<Wake>,
     signal: Condvar,
     ctx: Context,
-    pub on_change: Mutex<Option<Box<dyn Fn(&State) + Send>>>,
+    pub on_change: Mutex<Option<ChangeHook>>,
 }
 
 fn notify(summary: &str, body: &str) {
@@ -501,9 +503,13 @@ impl Monitor {
 
     fn execute(&self, op: Op) -> (String, Tone, Option<Undo>) {
         let name = |u: &str| self.lock().name(u);
-        let fail = |o: Outcome| match o {
-            Outcome::Done(m) => (m, Tone::Success, None),
-            Outcome::Failed(m) => (m, Tone::Error, None),
+        let fail = |o: Outcome| {
+            let tone = if matches!(o, Outcome::Done(_)) {
+                Tone::Success
+            } else {
+                Tone::Error
+            };
+            (o.message().to_owned(), tone, None)
         };
         match op {
             Op::Connect(u) => match network::connect(&u) {
@@ -576,10 +582,10 @@ impl Monitor {
             Op::Undo(Undo::Disconnect(u)) => fail(network::disconnect(&u)),
             Op::Undo(Undo::Restore { up, down }) => {
                 let mut errors = Vec::new();
-                if !down.is_empty() {
-                    if let Outcome::Failed(m) = network::disconnect(&down) {
-                        errors.push(m);
-                    }
+                if !down.is_empty()
+                    && let Outcome::Failed(m) = network::disconnect(&down)
+                {
+                    errors.push(m);
                 }
                 for u in &up {
                     if let Outcome::Failed(m) = network::connect(u) {
