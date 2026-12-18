@@ -107,6 +107,10 @@ rm "$XDG_RUNTIME_DIR/nm/fail"
 palette "connect amst"
 wait_for 'test -f "$on"'
 sleep 2
+if grep -q "VPN disconnected" "$XDG_RUNTIME_DIR/notifications" 2>/dev/null; then
+    echo "Unexpected drop alert for a requested change"
+    exit 1
+fi
 rm "$on"
 wait_for 'grep -q "VPN disconnected" "$XDG_RUNTIME_DIR/notifications"'
 sleep 1
