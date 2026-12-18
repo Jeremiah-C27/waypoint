@@ -444,8 +444,16 @@ impl Monitor {
 
     pub fn op(self: &Arc<Self>, op: Op) -> bool {
         let keys: Vec<String> = match &op {
-            Op::Connect(u) | Op::Disconnect(u) | Op::Switch(u) | Op::Autoconnect(u, _) => {
-                vec![u.clone()]
+            Op::Connect(u) | Op::Disconnect(u) | Op::Autoconnect(u, _) => vec![u.clone()],
+            Op::Switch(u) => {
+                let mut v: Vec<String> = self
+                    .lock()
+                    .active()
+                    .filter(|s| &s.uuid != u)
+                    .map(|s| s.uuid.clone())
+                    .collect();
+                v.push(u.clone());
+                v
             }
             Op::DisconnectAll => self.lock().active().map(|s| s.uuid.clone()).collect(),
             Op::Import(_) => vec!["import".into()],

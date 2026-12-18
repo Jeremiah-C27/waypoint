@@ -714,7 +714,7 @@ impl Desktop {
                     }
                 }
             });
-        if let Inventory::Stale(e) = &v.inventory {
+        if let Inventory::Stale(_) = &v.inventory {
             ui.horizontal(|ui| {
                 ui.add_space(8.);
                 widgets::icon(
@@ -726,12 +726,7 @@ impl Desktop {
                 ui.add_space(16.);
                 label(
                     ui,
-                    text(
-                        format!("Out of date · {}", e.message()),
-                        11.,
-                        Weight::Regular,
-                        WARNING,
-                    ),
+                    text("List may be out of date", 11., Weight::Regular, WARNING),
                 );
             });
         }
@@ -1549,6 +1544,7 @@ impl Desktop {
                     vec2(150., 22.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.set_min_width(150.);
                         label(
                             ui,
                             text("Connect automatically", 13., Weight::Regular, TEXT_3),
@@ -1566,6 +1562,7 @@ impl Desktop {
                     vec2(150., 22.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.set_min_width(150.);
                         label(ui, text("Profile ID", 13., Weight::Regular, TEXT_3));
                     },
                 );
@@ -1655,12 +1652,7 @@ impl Desktop {
                 (
                     "Gateway",
                     format!("ICMP to {gw}"),
-                    c.map_or("—".into(), |c| match &c.gateway {
-                        Probe::Ok(p) => {
-                            format!("{:.1} ms · {} loss", p.avg_ms, format_pct(p.loss_pct))
-                        }
-                        Probe::Failed(e) => e.clone(),
-                    }),
+                    c.map_or("—".into(), |c| ping_text(&c.gateway)),
                     probe_color_ping(c.map(|c| &c.gateway)),
                 ),
                 (
@@ -1696,6 +1688,7 @@ impl Desktop {
                         vec2(110., 20.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            ui.set_min_width(110.);
                             label(ui, text(name, 13., Weight::Medium, TEXT));
                         },
                     );
@@ -1836,6 +1829,7 @@ impl Desktop {
                         vec2(w, 18.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            ui.set_min_width(w);
                             label(ui, text(h, 12., Weight::Medium, TEXT_3));
                         },
                     );
@@ -1865,6 +1859,7 @@ impl Desktop {
                             vec2(w, 20.),
                             Layout::left_to_right(Align::Center),
                             |ui| {
+                                ui.set_min_width(w);
                                 if m {
                                     label(ui, mono_text(t, 12., c));
                                 } else {
@@ -2028,6 +2023,7 @@ impl Desktop {
                         vec2(140., 20.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            ui.set_min_width(140.);
                             label(ui, text(name, 13., Weight::Regular, TEXT));
                         },
                     );

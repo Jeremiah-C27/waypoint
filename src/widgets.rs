@@ -713,7 +713,13 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.;
             ui.horizontal(|ui| {
-                for (v, name) in options {
+                let rtl = ui.layout().prefer_right_to_left();
+                let ordered: Vec<&(T, &str)> = if rtl {
+                    options.iter().rev().collect()
+                } else {
+                    options.iter().collect()
+                };
+                for (v, name) in ordered {
                     let sel = *value == *v;
                     let g = ui.painter().layout_no_wrap(
                         (*name).to_owned(),
@@ -832,7 +838,10 @@ pub fn kv_row(ui: &mut Ui, key: &str, value: &str, mono_value: bool) -> Response
         ui.allocate_ui_with_layout(
             vec2(150., 22.),
             Layout::left_to_right(Align::Center),
-            |ui| label(ui, text(key, 13., Weight::Regular, TEXT_3)),
+            |ui| {
+                ui.set_min_width(150.);
+                label(ui, text(key, 13., Weight::Regular, TEXT_3))
+            },
         );
         if mono_value {
             label(ui, mono_text(value, 12.5, TEXT))
