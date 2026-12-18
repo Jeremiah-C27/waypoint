@@ -345,7 +345,7 @@ impl Ipv4 {
                 .trim()
                 .parse::<Ipv4Addr>()
                 .map_err(|_| format!("Gateway {g} is not an IPv4 address."))?;
-            if u32::from(gw) & mask != u32::from(ip) & mask || gw == ip {
+            if gw == ip || (prefix < 32 && u32::from(gw) & mask != u32::from(ip) & mask) {
                 return Err(format!("Gateway {gw} isn't reachable from {ip}/{prefix}."));
             }
         }
@@ -648,8 +648,15 @@ pub struct Snapshot {
     pub adapters: Vec<Adapter>,
     pub taken: HashSet<String>,
     pub orphans: Vec<Orphan>,
-    pub standalone: Vec<(String, Option<String>)>,
+    pub standalone: Vec<Standalone>,
     pub default_devices: HashSet<String>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Standalone {
+    pub uuid: String,
+    pub interface: Option<String>,
+    pub mac: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -665,9 +672,19 @@ impl Snapshot {
     }
 
     fn restorable(&self, device: &str) -> bool {
+        let mac = self
+            .adapters
+            .iter()
+            .find(|a| a.device == device)
+            .and_then(|a| a.sys.mac.as_deref())
+            .map(str::to_ascii_lowercase);
         self.standalone
             .iter()
-            .any(|(_, iface)| iface.as_deref().is_none_or(|i| i == device))
+            .any(|p| match (&p.interface, &p.mac) {
+                (Some(i), _) => i == device,
+                (None, Some(m)) => mac.as_deref() == Some(m.as_str()),
+                (None, None) => true,
+            })
     }
 
     pub fn team(&self, key: &str) -> Option<&Team> {
@@ -828,10 +845,13 @@ pub fn assemble(raw: &Raw) -> Snapshot {
         let d = details(&c.uuid);
         let port_type = field(d, &["connection.port-type", "connection.slave-type"]);
         let Some(controller) = field(d, &["connection.controller", "connection.master"]) else {
-            standalone.push((
-                c.uuid.clone(),
-                field(d, &["connection.interface-name"]).map(str::to_owned),
-            ));
+            if !d.is_empty() {
+                standalone.push(Standalone {
+                    uuid: c.uuid.clone(),
+                    interface: field(d, &["connection.interface-name"]).map(str::to_owned),
+                    mac: field(d, &["802-3-ethernet.mac-address"]).map(|m| m.to_ascii_lowercase()),
+                });
+            }
             continue;
         };
         if port_type.is_some_and(|t| t != "bond") {
@@ -1169,7 +1189,8 @@ pub fn create(spec: &Spec) -> Outcome {
             }
         }
     }
-    if problem.is_none() {
+    let activated = problem.is_none();
+    if activated {
         let failed: Vec<String> = ports
             .iter()
             .zip(&spec.members)
@@ -1183,7 +1204,20 @@ pub fn create(spec: &Spec) -> Outcome {
         }
     }
     if problem.is_none() {
-        match snapshot().ok().and_then(|s| s.team(&team).cloned()) {
+        let mut state = Err(NmError::Unavailable(String::new()));
+        for _ in 0..3 {
+            state = snapshot();
+            if state.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let Ok(state) = state else {
+            return Outcome::Failed(format!(
+                "Created {name}, but couldn't read its state back. Check it on the Teaming page."
+            ));
+        };
+        match state.team(&team).cloned() {
             Some(t) if t.active => {
                 return Outcome::Done(format!(
                     "Created {name} ({}) with {} adapter{}.{}",
@@ -1200,8 +1234,10 @@ pub fn create(spec: &Spec) -> Outcome {
         let _ = delete(p);
     }
     let _ = delete(&team);
-    for (m, prev) in spec.members.iter().zip(&previous) {
-        restore(&snap, m, prev.as_deref());
+    if activated {
+        for (m, prev) in spec.members.iter().zip(&previous) {
+            restore(&snap, m, prev.as_deref());
+        }
     }
     Outcome::Failed(problem.unwrap_or_default())
 }
@@ -1336,25 +1372,25 @@ pub fn remove(uuid: &str) -> Outcome {
         .count()
         == 1;
     let mut failed = Vec::new();
+    let mut detached = Vec::new();
     for m in team.members.iter().filter(|m| m.by_uuid || unique) {
-        if let Some(p) = &m.port
-            && let Err(e) = delete(p)
-        {
-            failed.push(format!("{}: {e}", m.device));
+        if let Some(p) = &m.port {
+            match delete(p) {
+                Ok(()) => detached.push(m.device.clone()),
+                Err(e) => failed.push(format!("{}: {e}", m.device)),
+            }
         }
     }
-    if !failed.is_empty() {
+    let gone = failed.is_empty() && delete(uuid).map_err(|e| failed.push(e)).is_ok();
+    for d in &detached {
+        restore(&snap, d, None);
+    }
+    if !gone {
         return Outcome::Failed(format!(
-            "Could not delete {}. Some adapters couldn't be detached. {}",
+            "Could not fully delete {}. {}",
             team.name,
             failed.join(" ")
         ));
-    }
-    if let Err(e) = delete(uuid) {
-        return Outcome::Failed(format!("Could not delete {}: {e}", team.name));
-    }
-    for m in &team.members {
-        restore(&snap, &m.device, None);
     }
     Outcome::Done(format!("Deleted {}", team.name))
 }
@@ -1421,7 +1457,7 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
         let fields = if c.kind == "bond" {
             "connection,bond,ipv4"
         } else if is_ethernet_type(&c.kind) {
-            "connection"
+            "connection,802-3-ethernet"
         } else {
             continue;
         };
