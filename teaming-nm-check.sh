@@ -18,8 +18,13 @@ cleanup() {
     for i in 1 2 3; do ip link del "wpp$i" 2>/dev/null || true; done
     ip link del wpbond0 2>/dev/null || true
     rm -f "$conf" "$rule"
+    for f in /etc/netplan/90-NM-*.yaml; do
+        [ -e "$f" ] && ! grep -qxF "$f" "$netplan_before" && rm -f "$f"
+    done
     systemctl stop NetworkManager 2>/dev/null || true
 }
+netplan_before=$(mktemp)
+ls /etc/netplan/90-NM-*.yaml >"$netplan_before" 2>/dev/null || true
 trap cleanup EXIT
 mkdir -p "$(dirname "$conf")" "$(dirname "$rule")"
 existing=$(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | sed 's/^/interface-name:/' | paste -sd';')
@@ -36,7 +41,10 @@ cat "$conf"
 echo 'SUBSYSTEM=="net", ENV{INTERFACE}=="wpp*", ENV{NM_UNMANAGED}="0"' >"$rule"
 udevadm control --reload || true
 DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends network-manager
-modprobe bonding || true
+if ! modprobe bonding; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+    modprobe bonding || { dmesg | tail -20; echo "The bonding module is unavailable on $(uname -r)" >&2; exit 1; }
+fi
 systemctl restart NetworkManager
 nmcli --version
 for i in 1 2 3; do
