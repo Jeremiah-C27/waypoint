@@ -1,21 +1,46 @@
 set -euo pipefail
-mkdir -p /etc/NetworkManager/conf.d /etc/udev/rules.d
-cat >/etc/NetworkManager/conf.d/90-waypoint-check.conf <<'CONF'
+if [ "${WAYPOINT_DISPOSABLE_VM:-}" != 1 ]; then
+    echo "Refusing to reconfigure NetworkManager: set WAYPOINT_DISPOSABLE_VM=1 on a disposable VM." >&2
+    exit 2
+fi
+if command -v nmcli >/dev/null 2>&1 || systemctl is-active --quiet NetworkManager 2>/dev/null; then
+    echo "Refusing to run: NetworkManager is already installed on this host." >&2
+    exit 2
+fi
+conf=/etc/NetworkManager/conf.d/90-waypoint-check.conf
+rule=/etc/udev/rules.d/99-waypoint-check.rules
+cleanup() {
+    status=$?
+    if [ "$status" != 0 ]; then
+        journalctl -u NetworkManager --no-pager -n 150 || true
+        nmcli -f GENERAL,BOND,CONNECTIONS device show wpbond0 || true
+    fi
+    for i in 1 2 3; do ip link del "wpp$i" 2>/dev/null || true; done
+    ip link del wpbond0 2>/dev/null || true
+    rm -f "$conf" "$rule"
+    systemctl stop NetworkManager 2>/dev/null || true
+}
+trap cleanup EXIT
+mkdir -p "$(dirname "$conf")" "$(dirname "$rule")"
+existing=$(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | sed 's/^/interface-name:/' | paste -sd';')
+cat >"$conf" <<CONF
 [main]
 dns=none
 rc-manager=unmanaged
 no-auto-default=*
 
 [keyfile]
-unmanaged-devices=*,except:interface-name:wpp*,except:interface-name:wpbond*
+unmanaged-devices=$existing;interface-name:wpq*
 CONF
-echo 'SUBSYSTEM=="net", ENV{INTERFACE}=="wpp*", ENV{NM_UNMANAGED}="0"' >/etc/udev/rules.d/99-waypoint-check.rules
+cat "$conf"
+echo 'SUBSYSTEM=="net", ENV{INTERFACE}=="wpp*", ENV{NM_UNMANAGED}="0"' >"$rule"
 udevadm control --reload || true
 DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends network-manager
 modprobe bonding || true
 systemctl restart NetworkManager
 nmcli --version
 for i in 1 2 3; do
+    ip link del "wpp$i" 2>/dev/null || true
     ip link add "wpp$i" type veth peer name "wpq$i"
     ip link set "wpq$i" up
 done
@@ -30,5 +55,10 @@ done
 sleep 2
 nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status
 WAYPOINT_NM_TEAM_DEVICES=wpp1,wpp2,wpp3 cargo test --locked --bin waypoint real_networkmanager -- --ignored --nocapture
-nmcli -t -f UUID,TYPE,ACTIVE,DEVICE,NAME connection show
+leftover=$(nmcli -t -f NAME connection show | grep -c '^Waypoint check' || true)
+if [ "$leftover" != 0 ]; then
+    echo "Teaming profiles were left behind" >&2
+    nmcli connection show
+    exit 1
+fi
 echo "Real NetworkManager teaming check passed"

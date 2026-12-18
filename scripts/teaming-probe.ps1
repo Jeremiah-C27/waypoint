@@ -19,7 +19,10 @@ Get-NetAdapter -IncludeHidden | Sort-Object Name |
 
 Section 'LBFO (Windows Server NIC Teaming)'
 "NetLbfo module present: {0}" -f [bool](Get-Module -ListAvailable NetLbfo)
-"New-NetLbfoTeam available: {0}" -f (Has 'New-NetLbfoTeam')
+"New-NetLbfoTeam cmdlet present: {0}" -f (Has 'New-NetLbfoTeam')
+if ($os.ProductType -eq 1) {
+    "Note: this is a client edition. Microsoft doesn't support creating LBFO teams here even when the cmdlet exists."
+}
 $lbfoBinding = Get-NetAdapterBinding -ComponentID ms_lbfo -AllBindings -IncludeHidden
 "ms_lbfo protocol bindings: {0}" -f (@($lbfoBinding).Count)
 $lbfoBinding | Format-Table -AutoSize Name, DisplayName, Enabled | Out-String -Width 200
@@ -58,11 +61,16 @@ if (Has 'Get-NetSwitchTeam') {
 
 Section 'Vendor teaming'
 Get-NetAdapter -IncludeHidden | Where-Object {
-    $_.InterfaceDescription -match 'Team|Multiplexor|Bond|Aggregat|ANS|LACP'
+    $_.InterfaceDescription -match 'Multiplexor|\bTeam(ing)?\b|\bBond\b|Link Aggregation|Advanced Network Services|\bLACP\b'
 } | Format-Table -AutoSize Name, InterfaceDescription, DriverProvider, DriverVersion | Out-String -Width 200
-Get-CimInstance Win32_Product | Where-Object {
-    $_.Name -match 'PROSet|Advanced Network|Realtek.*(Diagnostic|Team)|Killer|Marvell|Aquantia|Broadcom.*(BACS|Advanced Control)'
-} | Format-Table -AutoSize Name, Version, Vendor | Out-String -Width 200
+$uninstall = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+Get-ItemProperty -Path $uninstall | Where-Object {
+    $_.DisplayName -match 'PROSet|Advanced Network Services|Realtek.*(Diagnostic|Team)|Killer|Marvell|Aquantia|Broadcom.*(BACS|Advanced Control)'
+} | Sort-Object DisplayName -Unique |
+    Format-Table -AutoSize DisplayName, DisplayVersion, Publisher | Out-String -Width 200
 
 Section 'Default routes'
 Get-NetRoute -DestinationPrefix '0.0.0.0/0', '::/0' |

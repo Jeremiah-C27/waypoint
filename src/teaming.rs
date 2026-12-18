@@ -68,7 +68,7 @@ impl Dialog {
                 return None;
             }
         }
-        if options.mode != Mode::ActiveBackup {
+        if !options.uses_primary() {
             options.primary = None;
         }
         let ipv4 = self.ipv4();
@@ -111,6 +111,16 @@ enum Confirm {
         uuid: String,
         team: String,
         device: String,
+        last: bool,
+    },
+    Add {
+        uuid: String,
+        team: String,
+        device: String,
+    },
+    Leftover {
+        uuid: String,
+        name: String,
     },
 }
 
@@ -259,7 +269,7 @@ impl TeamingPage {
         }
         let due = match self.loaded_at {
             None => true,
-            Some(t) => visible && t.elapsed() >= Duration::from_secs(3),
+            Some(t) => t.elapsed() >= Duration::from_secs(if visible { 3 } else { 30 }),
         };
         if due && !self.loading.busy() && self.loading.start(teaming::snapshot) {
             self.loaded_at = Some(Instant::now());
@@ -269,11 +279,18 @@ impl TeamingPage {
         }
     }
 
-    fn run(&mut self, m: &Monitor, key: String, f: impl FnOnce() -> Outcome + Send + 'static) {
+    fn run(
+        &mut self,
+        m: &Monitor,
+        key: String,
+        f: impl FnOnce() -> Outcome + Send + 'static,
+    ) -> bool {
         if self.op.start(f) {
             self.working = Some(key);
+            true
         } else {
             m.info("Another team change is still running", Tone::Info);
+            false
         }
     }
 
@@ -437,6 +454,10 @@ impl TeamingPage {
             self.team_card(ui, m, t, self.cursor == Some(i), &snap);
             ui.add_space(12.);
         }
+        if !snap.orphans.is_empty() {
+            self.leftovers(ui, &snap);
+            ui.add_space(12.);
+        }
         self.adapters(ui, &snap);
         self.dialogs(ui.ctx(), m, &snap);
     }
@@ -552,10 +573,18 @@ impl TeamingPage {
                                             None => a.device.clone(),
                                         };
                                         if ui.button(label).clicked() {
-                                            let (u, d) = (uuid.clone(), a.device.clone());
-                                            self.run(m, uuid.clone(), move || {
-                                                teaming::add_member(&u, &d)
-                                            });
+                                            if a.default_route {
+                                                self.confirm = Some(Confirm::Add {
+                                                    uuid: uuid.clone(),
+                                                    team: t.name.clone(),
+                                                    device: a.device.clone(),
+                                                });
+                                            } else {
+                                                let (u, d) = (uuid.clone(), a.device.clone());
+                                                self.run(m, uuid.clone(), move || {
+                                                    teaming::add_member(&u, &d)
+                                                });
+                                            }
                                             ui.close_menu();
                                         }
                                     }
@@ -676,12 +705,55 @@ impl TeamingPage {
                                 uuid: uuid.clone(),
                                 team: t.name.clone(),
                                 device: mem.device.clone(),
+                                last: t.members.len() == 1,
                             });
                         }
                     });
                 }
             });
         }
+    }
+
+    fn leftovers(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        widgets::card(ui, |ui| {
+            label(ui, text("Leftover team ports", 14., Weight::Semibold, TEXT));
+            label(
+                ui,
+                text(
+                    "These port profiles point at a team that no longer exists. They can take over their adapter at the next boot.",
+                    12.5,
+                    Weight::Regular,
+                    TEXT_3,
+                ),
+            );
+            ui.add_space(6.);
+            for o in &snap.orphans {
+                ui.horizontal(|ui| {
+                    cell(ui, 260., |ui| {
+                        label(ui, text(&o.name, 13., Weight::Regular, TEXT))
+                    });
+                    cell(ui, 110., |ui| {
+                        label(
+                            ui,
+                            mono_text(o.device.as_deref().unwrap_or("—"), 12.5, TEXT_2),
+                        )
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Button::ghost("Delete")
+                            .size(Size::Small)
+                            .enabled(!self.op.busy())
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.confirm = Some(Confirm::Leftover {
+                                uuid: o.uuid.clone(),
+                                name: o.name.clone(),
+                            });
+                        }
+                    });
+                });
+            }
+        });
     }
 
     fn adapters(&mut self, ui: &mut Ui, snap: &Snapshot) {
@@ -749,15 +821,37 @@ impl TeamingPage {
         if let Some(c) = self.confirm.take() {
             let mut keep = true;
             let (title, body, action) = match &c {
-                Confirm::Delete { name, .. } => (
+                Confirm::Delete { uuid, name } => (
                     format!("Delete {name}?"),
-                    "Its adapters go back to their own connections. Traffic on the team stops for a few seconds.".to_owned(),
+                    if snap.team(uuid).is_some_and(|t| snap.carries_internet(t)) {
+                        "This team carries your internet connection. You'll be offline until an adapter reconnects on its own profile.".to_owned()
+                    } else {
+                        "Its adapters go back to their own connections. Traffic on the team stops for a few seconds.".to_owned()
+                    },
                     "Delete team",
                 ),
-                Confirm::Remove { team, device, .. } => (
+                Confirm::Remove {
+                    team, device, last, ..
+                } => (
                     format!("Remove {device} from {team}?"),
-                    "The team keeps running on its other adapters.".to_owned(),
+                    if *last {
+                        format!("{device} is the last adapter, so {team} stops carrying traffic.")
+                    } else {
+                        "The team keeps running on its other adapters.".to_owned()
+                    },
                     "Remove adapter",
+                ),
+                Confirm::Add { team, device, .. } => (
+                    format!("Add {device} to {team}?"),
+                    format!(
+                        "{device} carries your internet connection. It leaves its current connection and uses {team}'s addressing, so expect a short drop."
+                    ),
+                    "Add adapter",
+                ),
+                Confirm::Leftover { name, .. } => (
+                    format!("Delete {name}?"),
+                    "This port profile points at a team that no longer exists.".to_owned(),
+                    "Delete profile",
                 ),
             };
             let r = egui::Modal::new(Id::new("team-confirm"))
@@ -770,22 +864,30 @@ impl TeamingPage {
                     ui.add(egui::Label::new(text(&body, 13., Weight::Regular, TEXT_2)).wrap());
                     ui.add_space(16.);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if Button::danger(action).shortcut("↵").show(ui).clicked()
-                            || ui.input(|i| i.key_pressed(Key::Enter))
-                        {
-                            match &c {
+                        let enter = ui.memory(|mem| mem.focused().is_none())
+                            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+                        if Button::danger(action).shortcut("↵").show(ui).clicked() || enter {
+                            let started = match &c {
                                 Confirm::Delete { uuid, .. } => {
                                     let u = uuid.clone();
-                                    self.run(m, uuid.clone(), move || teaming::remove(&u));
+                                    self.run(m, uuid.clone(), move || teaming::remove(&u))
                                 }
                                 Confirm::Remove { uuid, device, .. } => {
                                     let (u, d) = (uuid.clone(), device.clone());
                                     self.run(m, uuid.clone(), move || {
                                         teaming::remove_member(&u, &d)
-                                    });
+                                    })
                                 }
-                            }
-                            keep = false;
+                                Confirm::Add { uuid, device, .. } => {
+                                    let (u, d) = (uuid.clone(), device.clone());
+                                    self.run(m, uuid.clone(), move || teaming::add_member(&u, &d))
+                                }
+                                Confirm::Leftover { uuid, .. } => {
+                                    let u = uuid.clone();
+                                    self.run(m, uuid.clone(), move || teaming::delete_leftover(&u))
+                                }
+                            };
+                            keep = !started;
                         }
                         if Button::new("Cancel").show(ui).clicked() {
                             keep = false;
@@ -808,7 +910,7 @@ impl TeamingPage {
                     ui.set_width(560.);
                     keep = self.dialog_body(ui, m, &mut d, snap);
                 });
-            if r.should_close() {
+            if r.should_close() && ctx.input(|i| i.key_pressed(Key::Escape)) {
                 keep = false;
             }
             if keep {
@@ -848,6 +950,11 @@ impl TeamingPage {
                     && let Some(a) = free.get(i)
                 {
                     toggle_member(&mut d.members, &a.device);
+                    let digit = (i + 1).to_string();
+                    ui.input_mut(|inp| {
+                        inp.events
+                            .retain(|e| !matches!(e, egui::Event::Text(t) if *t == digit))
+                    });
                 }
             }
         }
@@ -923,7 +1030,7 @@ impl TeamingPage {
                             );
                         });
                     }
-                    if d.options.mode == Mode::ActiveBackup {
+                    if d.options.uses_primary() {
                         ui.vertical(|ui| {
                             label(ui, text("Primary", 12., Weight::Medium, TEXT_2));
                             let current = d.options.primary.clone().unwrap_or_else(|| "Any".into());
@@ -1031,17 +1138,16 @@ impl TeamingPage {
                             ipv4: ipv4.unwrap_or(Ipv4::Auto),
                             members: d.members.clone(),
                         };
-                        self.run(m, "new".into(), move || teaming::create(&spec));
+                        keep = !self.run(m, "new".into(), move || teaming::create(&spec));
                     }
                     Some(uuid) => {
                         let changed_ip = ipv4.filter(|ip| *ip != d.original);
                         let u = uuid.clone();
-                        self.run(m, uuid, move || {
+                        keep = !self.run(m, uuid, move || {
                             teaming::update(&u, &options, changed_ip.as_ref())
                         });
                     }
                 }
-                keep = false;
             }
         });
         keep

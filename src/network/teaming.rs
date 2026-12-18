@@ -1,7 +1,7 @@
 use super::{NmError, Outcome, nmcli, present, run, split_escaped, valid_ifname, valid_uuid};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr},
+    net::Ipv4Addr,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -168,9 +168,10 @@ pub struct Options {
     pub primary: Option<String>,
     extra: Vec<(String, String)>,
     extra_mode: Mode,
+    extra_hash: Hash,
 }
 
-const MANAGED: [&str; 5] = ["mode", "miimon", "lacp_rate", "xmit_hash_policy", "primary"];
+const MANAGED: [&str; 4] = ["mode", "miimon", "lacp_rate", "primary"];
 
 impl Options {
     pub fn new(mode: Mode) -> Self {
@@ -182,7 +183,12 @@ impl Options {
             primary: None,
             extra: Vec::new(),
             extra_mode: mode,
+            extra_hash: Hash::Layer2,
         }
+    }
+
+    pub fn uses_primary(&self) -> bool {
+        matches!(self.mode, Mode::ActiveBackup | Mode::Alb | Mode::Tlb)
     }
 
     pub fn parse(text: &str) -> Self {
@@ -203,31 +209,42 @@ impl Options {
         let mode = get("mode")
             .and_then(Mode::parse)
             .unwrap_or(Mode::RoundRobin);
+        let known_hash = get("xmit_hash_policy").and_then(Hash::parse);
+        let hash = known_hash.unwrap_or(Hash::Layer2);
+        let arp = get("arp_interval").is_some_and(|v| v != "0");
         Self {
             mode,
-            miimon: get("miimon").and_then(|v| v.parse().ok()).unwrap_or(100),
+            miimon: get("miimon")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if arp { 0 } else { 100 }),
             lacp_rate: match get("lacp_rate") {
                 Some("fast" | "1") => LacpRate::Fast,
                 _ => LacpRate::Slow,
             },
-            hash: get("xmit_hash_policy")
-                .and_then(Hash::parse)
-                .unwrap_or(Hash::Layer2),
+            hash,
             primary: get("primary").and_then(present),
             extra: pairs
                 .iter()
-                .filter(|(k, _)| !MANAGED.contains(&k.as_str()))
+                .filter(|(k, _)| {
+                    !MANAGED.contains(&k.as_str())
+                        && !(k == "xmit_hash_policy" && known_hash.is_some())
+                })
                 .cloned()
                 .collect(),
             extra_mode: mode,
+            extra_hash: hash,
         }
     }
 
     pub fn to_nm(&self) -> String {
-        let mut out = vec![
-            format!("mode={}", self.mode.nm()),
-            format!("miimon={}", self.miimon),
-        ];
+        let mut out = vec![format!("mode={}", self.mode.nm())];
+        if self.miimon > 0 {
+            out.push(format!("miimon={}", self.miimon));
+        }
+        let keep_extra = self.mode == self.extra_mode;
+        let raw_hash = keep_extra
+            && self.hash == self.extra_hash
+            && self.extra.iter().any(|(k, _)| k == "xmit_hash_policy");
         if self.mode == Mode::Lacp {
             out.push(format!(
                 "lacp_rate={}",
@@ -237,16 +254,21 @@ impl Options {
                 }
             ));
         }
-        if self.mode.hashed() {
+        if self.mode.hashed() && !raw_hash {
             out.push(format!("xmit_hash_policy={}", self.hash.nm()));
         }
-        if self.mode == Mode::ActiveBackup
+        if self.uses_primary()
             && let Some(p) = &self.primary
         {
             out.push(format!("primary={p}"));
         }
-        if self.mode == self.extra_mode {
-            out.extend(self.extra.iter().map(|(k, v)| format!("{k}={v}")));
+        if keep_extra {
+            out.extend(
+                self.extra
+                    .iter()
+                    .filter(|(k, _)| raw_hash || k != "xmit_hash_policy")
+                    .map(|(k, v)| format!("{k}={v}")),
+            );
         }
         out.join(",")
     }
@@ -309,18 +331,28 @@ impl Ipv4 {
             .ok()
             .filter(|p| (1..=32).contains(p))
             .ok_or("The prefix must be between 1 and 32.")?;
-        if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+        let host = u32::from(ip) & !mask;
+        if ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || (prefix <= 30 && (host == 0 || host == !mask))
+        {
             return Err(format!("{ip}/{prefix} can't be assigned to an interface."));
         }
         if let Some(g) = gateway {
-            g.trim()
+            let gw = g
+                .trim()
                 .parse::<Ipv4Addr>()
                 .map_err(|_| format!("Gateway {g} is not an IPv4 address."))?;
+            if u32::from(gw) & mask != u32::from(ip) & mask || gw == ip {
+                return Err(format!("Gateway {gw} isn't reachable from {ip}/{prefix}."));
+            }
         }
         for d in dns {
             d.trim()
-                .parse::<IpAddr>()
-                .map_err(|_| format!("DNS server {d} is not an IP address."))?;
+                .parse::<Ipv4Addr>()
+                .map_err(|_| format!("DNS server {d} is not an IPv4 address."))?;
         }
         Ok(())
     }
@@ -335,8 +367,8 @@ impl Ipv4 {
                 "",
                 "ipv4.gateway",
                 "",
-                "ipv6.method",
-                "auto",
+                "ipv4.dns",
+                "",
             ]),
             Ipv4::Disabled => v(&[
                 "ipv4.method",
@@ -345,8 +377,8 @@ impl Ipv4 {
                 "",
                 "ipv4.gateway",
                 "",
-                "ipv6.method",
-                "disabled",
+                "ipv4.dns",
+                "",
             ]),
             Ipv4::Manual {
                 address,
@@ -361,8 +393,6 @@ impl Ipv4 {
                 gateway.as_deref().unwrap_or("").trim().into(),
                 "ipv4.dns".into(),
                 dns.iter().map(|d| d.trim()).collect::<Vec<_>>().join(","),
-                "ipv6.method".into(),
-                "auto".into(),
             ],
             Ipv4::Other(_) => Vec::new(),
         }
@@ -385,6 +415,7 @@ pub struct Adapter {
     pub sys: SysInfo,
     pub default_route: bool,
     pub team: Option<String>,
+    pub profile: Option<String>,
 }
 
 impl Adapter {
@@ -476,6 +507,7 @@ pub fn parse_proc(text: &str) -> Kernel {
 pub struct Member {
     pub device: String,
     pub port: Option<String>,
+    pub by_uuid: bool,
     pub port_active: bool,
     pub link: Option<bool>,
     pub speed: Option<u32>,
@@ -615,9 +647,29 @@ pub struct Snapshot {
     pub teams: Vec<Team>,
     pub adapters: Vec<Adapter>,
     pub taken: HashSet<String>,
+    pub orphans: Vec<Orphan>,
+    pub standalone: Vec<(String, Option<String>)>,
+    pub default_devices: HashSet<String>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Orphan {
+    pub uuid: String,
+    pub name: String,
+    pub device: Option<String>,
 }
 
 impl Snapshot {
+    pub fn carries_internet(&self, t: &Team) -> bool {
+        self.default_devices.contains(&t.interface)
+    }
+
+    fn restorable(&self, device: &str) -> bool {
+        self.standalone
+            .iter()
+            .any(|(_, iface)| iface.as_deref().is_none_or(|i| i == device))
+    }
+
     pub fn team(&self, key: &str) -> Option<&Team> {
         self.teams
             .iter()
@@ -770,31 +822,52 @@ pub fn assemble(raw: &Raw) -> Snapshot {
             }
         })
         .collect();
+    let mut orphans = Vec::new();
+    let mut standalone = Vec::new();
     for c in raw.connections.iter().filter(|c| is_ethernet_type(&c.kind)) {
         let d = details(&c.uuid);
         let port_type = field(d, &["connection.port-type", "connection.slave-type"]);
         let Some(controller) = field(d, &["connection.controller", "connection.master"]) else {
+            standalone.push((
+                c.uuid.clone(),
+                field(d, &["connection.interface-name"]).map(str::to_owned),
+            ));
             continue;
         };
         if port_type.is_some_and(|t| t != "bond") {
             continue;
         }
-        let Some(team) = teams.iter_mut().find(|t| {
-            t.uuid.as_deref() == Some(controller)
-                || t.interface == controller
-                || t.name == controller
-        }) else {
-            continue;
-        };
-        let Some(device) = field(d, &["connection.interface-name"])
+        let device = field(d, &["connection.interface-name"])
             .map(str::to_owned)
-            .or_else(|| c.device.clone())
-        else {
+            .or_else(|| c.device.clone());
+        let by_uuid = teams
+            .iter()
+            .position(|t| t.uuid.as_deref() == Some(controller));
+        let by_name = || {
+            let named: Vec<usize> = teams
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.interface == controller)
+                .map(|(i, _)| i)
+                .collect();
+            named
+                .iter()
+                .copied()
+                .find(|i| teams[*i].active)
+                .or_else(|| (named.len() == 1).then(|| named[0]))
+        };
+        let (Some(i), Some(device)) = (by_uuid.or_else(by_name), device.clone()) else {
+            orphans.push(Orphan {
+                uuid: c.uuid.clone(),
+                name: c.name.clone(),
+                device,
+            });
             continue;
         };
-        team.members.push(Member {
+        teams[i].members.push(Member {
             device,
             port: Some(c.uuid.clone()),
+            by_uuid: by_uuid.is_some(),
             port_active: c.active,
             link: None,
             speed: None,
@@ -828,6 +901,7 @@ pub fn assemble(raw: &Raw) -> Snapshot {
                 t.members.push(Member {
                     device: s.device.clone(),
                     port: None,
+                    by_uuid: false,
                     port_active: true,
                     link: None,
                     speed: None,
@@ -865,6 +939,11 @@ pub fn assemble(raw: &Raw) -> Snapshot {
             connection: d.connection.clone(),
             sys: raw.sys.get(&d.device).cloned().unwrap_or_default(),
             default_route: raw.default_devices.contains(&d.device),
+            profile: raw
+                .connections
+                .iter()
+                .find(|c| c.active && c.device.as_deref() == Some(d.device.as_str()))
+                .map(|c| c.uuid.clone()),
             team: teams
                 .iter()
                 .find(|t| t.members.iter().any(|m| m.device == d.device))
@@ -882,6 +961,9 @@ pub fn assemble(raw: &Raw) -> Snapshot {
         teams,
         adapters,
         taken,
+        orphans,
+        standalone,
+        default_devices: raw.default_devices.clone(),
     }
 }
 
@@ -941,10 +1023,7 @@ pub fn validate(spec: &Spec, snap: &Snapshot) -> Result<(), String> {
 }
 
 pub fn validate_options(o: &Options, members: &[String]) -> Result<(), String> {
-    if !(1..=10_000).contains(&o.miimon) {
-        return Err("Link check interval must be between 1 and 10000 ms.".into());
-    }
-    if o.mode == Mode::ActiveBackup
+    if o.uses_primary()
         && let Some(p) = &o.primary
         && !members.contains(p)
     {
@@ -1002,20 +1081,43 @@ fn up(uuid: &str) -> Result<(), String> {
         .map_err(|e| e.message())
 }
 
-fn reconnect(device: &str) {
-    if valid_ifname(device) {
+fn restore(snap: &Snapshot, device: &str, previous: Option<&str>) {
+    if let Some(p) = previous.filter(|p| valid_uuid(p)) {
+        let _ = nmcli(&["-w", "10", "connection", "up", "uuid", p]);
+    } else if valid_ifname(device) && snap.restorable(device) {
         let _ = nmcli(&["-w", "10", "device", "connect", device]);
     }
 }
 
+fn load() -> Result<Snapshot, Outcome> {
+    snapshot().map_err(|e| Outcome::Failed(e.message()))
+}
+
+fn managed_team(snap: &Snapshot, uuid: &str) -> Result<Team, Outcome> {
+    snap.team(uuid)
+        .filter(|t| t.managed())
+        .cloned()
+        .ok_or_else(|| Outcome::Failed("Team not found. Refresh and try again.".into()))
+}
+
 pub fn create(spec: &Spec) -> Outcome {
-    let snap = match snapshot() {
+    let snap = match load() {
         Ok(s) => s,
-        Err(e) => return Outcome::Failed(e.message()),
+        Err(o) => return o,
     };
     if let Err(e) = validate(spec, &snap) {
         return Outcome::Failed(e);
     }
+    let previous: Vec<Option<String>> = spec
+        .members
+        .iter()
+        .map(|m| {
+            snap.adapters
+                .iter()
+                .find(|a| &a.device == m)
+                .and_then(|a| a.profile.clone())
+        })
+        .collect();
     let name = spec.name.trim();
     let mut args = strs(&[
         "connection",
@@ -1030,6 +1132,12 @@ pub fn create(spec: &Spec) -> Outcome {
         &spec.options.to_nm(),
         "connection.autoconnect",
         "yes",
+        "ipv6.method",
+        if spec.ipv4 == Ipv4::Disabled {
+            "disabled"
+        } else {
+            "auto"
+        },
     ]);
     args.extend(spec.ipv4.args());
     let team = match nm_owned(&args).and_then(|o| {
@@ -1039,47 +1147,60 @@ pub fn create(spec: &Spec) -> Outcome {
         Err(e) => return Outcome::Failed(format!("Could not create {name}: {e}")),
     };
     let mut ports = Vec::new();
+    let mut problem = None;
     for m in &spec.members {
         match add_port(&team, name, m) {
             Ok(p) => ports.push(p),
             Err(e) => {
-                for p in &ports {
-                    let _ = delete(p);
-                }
-                let _ = delete(&team);
-                return Outcome::Failed(format!("Could not add {m} to {name}: {e}"));
+                problem = Some(format!("Could not add {m} to {name}: {e}"));
+                break;
             }
         }
     }
-    let failed: Vec<String> = ports
-        .iter()
-        .zip(&spec.members)
-        .filter_map(|(p, m)| up(p).err().map(|e| format!("{m}: {e}")))
-        .collect();
-    if !failed.is_empty() {
-        return Outcome::Failed(format!(
-            "{name} was created, but some adapters didn't join. {}",
-            failed.join(" ")
-        ));
+    if problem.is_none() {
+        let failed: Vec<String> = ports
+            .iter()
+            .zip(&spec.members)
+            .filter_map(|(p, m)| up(p).err().map(|e| format!("{m}: {e}")))
+            .collect();
+        if !failed.is_empty() {
+            problem = Some(format!(
+                "{name} didn't come up, so it was removed. {}",
+                failed.join(" ")
+            ));
+        }
     }
-    match snapshot().ok().and_then(|s| s.team(&team).cloned()) {
-        Some(t) if t.active => Outcome::Done(format!(
-            "Created {name} ({}) with {} adapter{}",
-            t.interface,
-            spec.members.len(),
-            if spec.members.len() == 1 { "" } else { "s" }
-        )),
-        _ => Outcome::Failed(format!("{name} was created but isn't active yet")),
+    if problem.is_none() {
+        match snapshot().ok().and_then(|s| s.team(&team).cloned()) {
+            Some(t) if t.active => {
+                return Outcome::Done(format!(
+                    "Created {name} ({}) with {} adapter{}",
+                    t.interface,
+                    spec.members.len(),
+                    if spec.members.len() == 1 { "" } else { "s" }
+                ));
+            }
+            _ => problem = Some(format!("{name} didn't become active, so it was removed.")),
+        }
     }
+    for p in &ports {
+        let _ = delete(p);
+    }
+    let _ = delete(&team);
+    for (m, prev) in spec.members.iter().zip(&previous) {
+        restore(&snap, m, prev.as_deref());
+    }
+    Outcome::Failed(problem.unwrap_or_default())
 }
 
 pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
-    let snap = match snapshot() {
+    let snap = match load() {
         Ok(s) => s,
-        Err(e) => return Outcome::Failed(e.message()),
+        Err(o) => return o,
     };
-    let Some(team) = snap.team(uuid).filter(|t| t.managed()).cloned() else {
-        return Outcome::Failed("Team not found. Refresh and try again.".into());
+    let team = match managed_team(&snap, uuid) {
+        Ok(t) => t,
+        Err(o) => return o,
     };
     let members: Vec<String> = team.members.iter().map(|m| m.device.clone()).collect();
     if let Err(e) = validate_options(options, &members) {
@@ -1090,9 +1211,17 @@ pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
     {
         return Outcome::Failed(e);
     }
-    let mut args = strs(&["connection", "modify", "uuid", uuid, "bond.options"]);
-    args.push(options.to_nm());
-    if let Some(ip) = ipv4 {
+    let bond_changed = options.to_nm() != team.options.to_nm();
+    let ip_changed = ipv4.is_some_and(|ip| *ip != team.ipv4);
+    if !bond_changed && !ip_changed {
+        return Outcome::Done(format!("{} is unchanged", team.name));
+    }
+    let mut args = strs(&["connection", "modify", "uuid", uuid]);
+    if bond_changed {
+        args.push("bond.options".into());
+        args.push(options.to_nm());
+    }
+    if let Some(ip) = ipv4.filter(|_| ip_changed) {
         args.extend(ip.args());
     }
     if let Err(e) = nm_owned(&args) {
@@ -1105,6 +1234,7 @@ pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
         let failed: Vec<String> = team
             .members
             .iter()
+            .filter(|m| m.port_active)
             .filter_map(|m| {
                 let p = m.port.as_deref()?;
                 up(p).err().map(|e| format!("{}: {e}", m.device))
@@ -1121,33 +1251,39 @@ pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
 }
 
 pub fn add_member(uuid: &str, device: &str) -> Outcome {
-    let snap = match snapshot() {
+    let snap = match load() {
         Ok(s) => s,
-        Err(e) => return Outcome::Failed(e.message()),
+        Err(o) => return o,
     };
-    let Some(team) = snap.team(uuid).filter(|t| t.managed()).cloned() else {
-        return Outcome::Failed("Team not found. Refresh and try again.".into());
+    let team = match managed_team(&snap, uuid) {
+        Ok(t) => t,
+        Err(o) => return o,
     };
-    if !snap.free().any(|a| a.device == device) {
+    let Some(adapter) = snap.free().find(|a| a.device == device).cloned() else {
         return Outcome::Failed(format!("{device} isn't available."));
-    }
+    };
     let port = match add_port(uuid, &team.name, device) {
         Ok(p) => p,
         Err(e) => return Outcome::Failed(format!("Could not add {device}: {e}")),
     };
     match up(&port) {
         Ok(()) => Outcome::Done(format!("Added {device} to {}", team.name)),
-        Err(e) => Outcome::Failed(format!("{device} was added but didn't join: {e}")),
+        Err(e) => {
+            let _ = delete(&port);
+            restore(&snap, device, adapter.profile.as_deref());
+            Outcome::Failed(format!("{device} couldn't join {}: {e}", team.name))
+        }
     }
 }
 
 pub fn remove_member(uuid: &str, device: &str) -> Outcome {
-    let snap = match snapshot() {
+    let snap = match load() {
         Ok(s) => s,
-        Err(e) => return Outcome::Failed(e.message()),
+        Err(o) => return o,
     };
-    let Some(team) = snap.team(uuid).filter(|t| t.managed()).cloned() else {
-        return Outcome::Failed("Team not found. Refresh and try again.".into());
+    let team = match managed_team(&snap, uuid) {
+        Ok(t) => t,
+        Err(o) => return o,
     };
     let Some(port) = team
         .members
@@ -1162,40 +1298,65 @@ pub fn remove_member(uuid: &str, device: &str) -> Outcome {
     if let Err(e) = delete(&port) {
         return Outcome::Failed(format!("Could not remove {device}: {e}"));
     }
-    reconnect(device);
+    restore(&snap, device, None);
     Outcome::Done(format!("Removed {device} from {}", team.name))
 }
 
 pub fn remove(uuid: &str) -> Outcome {
-    let snap = match snapshot() {
+    let snap = match load() {
         Ok(s) => s,
-        Err(e) => return Outcome::Failed(e.message()),
+        Err(o) => return o,
     };
-    let Some(team) = snap.team(uuid).filter(|t| t.managed()).cloned() else {
-        return Outcome::Failed("Team not found. Refresh and try again.".into());
+    let team = match managed_team(&snap, uuid) {
+        Ok(t) => t,
+        Err(o) => return o,
     };
-    if let Err(e) = delete(uuid) {
-        return Outcome::Failed(format!("Could not delete {}: {e}", team.name));
-    }
+    let unique = snap
+        .teams
+        .iter()
+        .filter(|t| t.interface == team.interface)
+        .count()
+        == 1;
     let mut failed = Vec::new();
-    for m in &team.members {
+    for m in team.members.iter().filter(|m| m.by_uuid || unique) {
         if let Some(p) = &m.port
             && let Err(e) = delete(p)
         {
             failed.push(format!("{}: {e}", m.device));
         }
     }
-    for m in &team.members {
-        reconnect(&m.device);
-    }
-    if failed.is_empty() {
-        Outcome::Done(format!("Deleted {}", team.name))
-    } else {
-        Outcome::Failed(format!(
-            "Deleted {}, but some port profiles remain. {}",
+    if !failed.is_empty() {
+        return Outcome::Failed(format!(
+            "Could not delete {}. Some adapters couldn't be detached. {}",
             team.name,
             failed.join(" ")
-        ))
+        ));
+    }
+    if let Err(e) = delete(uuid) {
+        return Outcome::Failed(format!("Could not delete {}: {e}", team.name));
+    }
+    for m in &team.members {
+        restore(&snap, &m.device, None);
+    }
+    Outcome::Done(format!("Deleted {}", team.name))
+}
+
+pub fn delete_leftover(uuid: &str) -> Outcome {
+    let snap = match load() {
+        Ok(s) => s,
+        Err(o) => return o,
+    };
+    let Some(o) = snap.orphans.iter().find(|o| o.uuid == uuid).cloned() else {
+        return Outcome::Failed("That profile is gone. Refresh and try again.".into());
+    };
+    match delete(uuid) {
+        Ok(()) => {
+            if let Some(d) = &o.device {
+                restore(&snap, d, None);
+            }
+            Outcome::Done(format!("Deleted {}", o.name))
+        }
+        Err(e) => Outcome::Failed(format!("Could not delete {}: {e}", o.name)),
     }
 }
 
@@ -1246,7 +1407,7 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
         } else {
             continue;
         };
-        let text = nmcli(&[
+        if let Ok(text) = nmcli(&[
             "-t",
             "-e",
             "no",
@@ -1256,8 +1417,9 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
             "show",
             "uuid",
             &c.uuid,
-        ])?;
-        details.insert(c.uuid.clone(), parse_fields(&text));
+        ]) {
+            details.insert(c.uuid.clone(), parse_fields(&text));
+        }
     }
     let kernel_bonds: Vec<String> = read("/sys/class/net/bonding_masters")
         .map(|s| {

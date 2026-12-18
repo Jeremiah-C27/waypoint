@@ -131,7 +131,7 @@ fn raw() -> Raw {
             (
                 WIRED.to_owned(),
                 fields(&[
-                    ("connection.interface-name", "--"),
+                    ("connection.interface-name", "eth0"),
                     ("connection.master", "--"),
                 ]),
             ),
@@ -202,6 +202,7 @@ fn changing_mode_drops_options_that_belong_to_the_old_mode() {
     o.primary = Some("eth1".into());
     assert_eq!(o.to_nm(), "mode=active-backup,miimon=100,primary=eth1");
     o.mode = Mode::Alb;
+    o.primary = None;
     assert_eq!(o.to_nm(), "mode=balance-alb,miimon=100");
     o.mode = Mode::Tlb;
     assert_eq!(
@@ -419,9 +420,6 @@ fn validation_rejects_bad_specs() {
     sp.options = Options::new(Mode::ActiveBackup);
     sp.options.primary = Some("eth0".into());
     assert!(err(sp).contains("isn't in this team"));
-    let mut sp = spec(&["eth3"]);
-    sp.options.miimon = 0;
-    assert!(err(sp).contains("between 1 and 10000"));
 }
 
 #[test]
@@ -435,7 +433,7 @@ fn manual_addresses_are_validated() {
         manual(
             "192.168.1.20/24",
             Some("192.168.1.1"),
-            &["1.1.1.1", "2606:4700::1111"]
+            &["1.1.1.1", "9.9.9.9"]
         )
         .validate(),
         Ok(())
@@ -486,12 +484,22 @@ fn ipv4_settings_map_to_nmcli_arguments() {
             "",
             "ipv4.dns",
             "1.1.1.1,9.9.9.9",
-            "ipv6.method",
-            "auto",
         ]
     );
-    assert_eq!(Ipv4::Disabled.args()[1], "disabled");
-    assert_eq!(Ipv4::Disabled.args()[7], "disabled");
+    assert_eq!(
+        Ipv4::Disabled.args(),
+        [
+            "ipv4.method",
+            "disabled",
+            "ipv4.addresses",
+            "",
+            "ipv4.gateway",
+            "",
+            "ipv4.dns",
+            ""
+        ]
+    );
+    assert!(Ipv4::Auto.args().iter().all(|a| !a.starts_with("ipv6")));
     assert!(Ipv4::Other("shared".into()).args().is_empty());
 }
 
@@ -670,4 +678,127 @@ fn real_networkmanager_bond_lifecycle() {
         s.team("wpbond0").is_none() && devs.iter().all(|d| s.free().any(|a| &a.device == d))
     });
     assert!(s.teams.iter().all(|t| t.name != "Waypoint check"));
+}
+
+#[test]
+fn manual_addresses_reject_network_broadcast_and_off_subnet_gateways() {
+    let manual = |a: &str, g: Option<&str>| Ipv4::Manual {
+        address: a.into(),
+        gateway: g.map(Into::into),
+        dns: Vec::new(),
+    };
+    assert!(manual("192.168.1.0/24", None).validate().is_err());
+    assert!(manual("192.168.1.255/24", None).validate().is_err());
+    assert_eq!(manual("192.168.1.255/32", None).validate(), Ok(()));
+    assert_eq!(manual("10.0.0.1/31", None).validate(), Ok(()));
+    assert!(
+        manual("192.168.1.20/24", Some("192.168.2.1"))
+            .validate()
+            .unwrap_err()
+            .contains("isn't reachable")
+    );
+    assert!(
+        manual("192.168.1.20/24", Some("192.168.1.20"))
+            .validate()
+            .is_err()
+    );
+    let v6dns = Ipv4::Manual {
+        address: "10.1.0.2/24".into(),
+        gateway: None,
+        dns: vec!["2606:4700::1111".into()],
+    };
+    assert!(v6dns.validate().unwrap_err().contains("IPv4"));
+}
+
+#[test]
+fn unknown_hash_policy_and_arp_monitoring_survive_a_round_trip() {
+    let o = Options::parse("mode=802.3ad,xmit_hash_policy=encap3+4,lacp_rate=fast");
+    assert_eq!(
+        o.to_nm(),
+        "mode=802.3ad,miimon=100,lacp_rate=fast,xmit_hash_policy=encap3+4"
+    );
+    let mut changed = o.clone();
+    changed.hash = Hash::Layer34;
+    assert_eq!(
+        changed.to_nm(),
+        "mode=802.3ad,miimon=100,lacp_rate=fast,xmit_hash_policy=layer3+4"
+    );
+    let arp = Options::parse("mode=active-backup,arp_interval=1000,arp_ip_target=10.0.0.1");
+    assert_eq!(arp.miimon, 0);
+    assert_eq!(
+        arp.to_nm(),
+        "mode=active-backup,arp_interval=1000,arp_ip_target=10.0.0.1"
+    );
+    assert_eq!(validate_options(&arp, &[]), Ok(()));
+}
+
+#[test]
+fn primary_is_kept_for_load_balancing_modes() {
+    let o = Options::parse("mode=balance-alb,primary=eth1");
+    assert_eq!(o.primary.as_deref(), Some("eth1"));
+    assert_eq!(o.to_nm(), "mode=balance-alb,miimon=100,primary=eth1");
+    let x = Options::parse("mode=balance-xor,primary=eth1");
+    assert_eq!(
+        x.to_nm(),
+        "mode=balance-xor,miimon=100,xmit_hash_policy=layer2"
+    );
+}
+
+#[test]
+fn ports_by_interface_prefer_the_active_profile_and_orphans_are_listed() {
+    let mut r = raw();
+    let stale = "aaaaaaaa-0000-0000-0000-0000000000ff";
+    r.connections.insert(
+        0,
+        ConnRow {
+            uuid: stale.into(),
+            kind: "bond".into(),
+            active: false,
+            device: None,
+            name: "Old bond0".into(),
+        },
+    );
+    r.details.insert(
+        stale.into(),
+        fields(&[
+            ("connection.interface-name", "bond0"),
+            ("bond.options", "mode=1"),
+        ]),
+    );
+    let lost = "aaaaaaaa-0000-0000-0000-0000000000fe";
+    r.connections.push(ConnRow {
+        uuid: lost.into(),
+        kind: "802-3-ethernet".into(),
+        active: false,
+        device: None,
+        name: "Gone port eth3".into(),
+    });
+    r.details.insert(
+        lost.into(),
+        fields(&[
+            ("connection.interface-name", "eth3"),
+            ("connection.master", "aaaaaaaa-0000-0000-0000-00000000dead"),
+            ("connection.slave-type", "bond"),
+        ]),
+    );
+    let s = assemble(&r);
+    let old = s.team(stale).unwrap();
+    assert!(old.members.is_empty(), "{:?}", old.members);
+    let live = s.team(BOND).unwrap();
+    assert!(live.members[0].by_uuid);
+    assert!(!live.members[1].by_uuid);
+    assert_eq!(live.members.len(), 2);
+    assert_eq!(s.orphans.len(), 1);
+    assert_eq!(s.orphans[0].device.as_deref(), Some("eth3"));
+    assert!(s.restorable("eth0"));
+    assert!(!s.restorable("eth9"));
+}
+
+#[test]
+fn adapters_remember_their_active_profile() {
+    let s = assemble(&raw());
+    let eth0 = s.adapters.iter().find(|a| a.device == "eth0").unwrap();
+    assert_eq!(eth0.profile.as_deref(), Some(WIRED));
+    let eth3 = s.adapters.iter().find(|a| a.device == "eth3").unwrap();
+    assert_eq!(eth3.profile, None);
 }

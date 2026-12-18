@@ -459,6 +459,9 @@ impl Desktop {
             || self.import.is_some()
             || self.onboarding
             || self.teaming.overlay();
+        if self.teaming.overlay() {
+            return;
+        }
         let cmd = Modifiers::COMMAND;
         let consume = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
         if consume(shortcut(cmd, Key::K)) {
