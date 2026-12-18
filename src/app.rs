@@ -2351,7 +2351,7 @@ impl Desktop {
                         });
                     });
                     ui.add_space(10.);
-                    let groups: [(&str, &[(&str, &str)]); 3] = [
+                    let groups: [(&str, &[(&str, &str)]); 4] = [
                         (
                             "General",
                             &[
