@@ -179,20 +179,38 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
 }
 
 pub fn legend(ui: &mut Ui, latest: Option<&Sample>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.;
-        for (name, color, v) in [
-            ("Down", SERIES_DOWN, latest.map(|s| s.down_mbps)),
-            ("Up", SERIES_UP, latest.map(|s| s.up_mbps)),
-        ] {
-            let (r, _) = ui.allocate_exact_size(vec2(8., 16.), Sense::hover());
-            ui.painter().circle_filled(r.center(), 3.5, color);
-            crate::widgets::label(ui, crate::widgets::text(name, 12., Weight::Regular, TEXT_3));
-            crate::widgets::label(
-                ui,
-                crate::widgets::mono_text(v.map_or_else(|| "—".into(), format_rate), 12., TEXT),
-            );
-            ui.add_space(10.);
-        }
-    });
+    let items: Vec<_> = [
+        ("Down", SERIES_DOWN, latest.map(|s| s.down_mbps)),
+        ("Up", SERIES_UP, latest.map(|s| s.up_mbps)),
+    ]
+    .into_iter()
+    .map(|(name, color, v)| {
+        let n = ui
+            .painter()
+            .layout_no_wrap(name.into(), font(12., Weight::Regular), TEXT_3);
+        let val =
+            ui.painter()
+                .layout_no_wrap(v.map_or_else(|| "—".into(), format_rate), mono(12.), TEXT);
+        (color, n, val)
+    })
+    .collect();
+    let width: f32 = items
+        .iter()
+        .map(|(_, n, v)| 14. + n.size().x + 6. + v.size().x + 16.)
+        .sum::<f32>()
+        - 16.;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.), Sense::hover());
+    let mut x = rect.left();
+    let cy = rect.center().y;
+    for (color, n, v) in items {
+        ui.painter().circle_filled(pos2(x + 4., cy), 3.5, color);
+        x += 14.;
+        let nw = n.size().x;
+        ui.painter()
+            .galley(pos2(x, cy - n.size().y / 2.), n, TEXT_3);
+        x += nw + 6.;
+        let vw = v.size().x;
+        ui.painter().galley(pos2(x, cy - v.size().y / 2.), v, TEXT);
+        x += vw + 16.;
+    }
 }

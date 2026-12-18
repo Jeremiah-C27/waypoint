@@ -61,7 +61,7 @@ pub fn score(query: &str, text: &str) -> Option<i32> {
             qi += 1;
         }
     }
-    (qi == q.len()).then(|| score - t.len() as i32 / 4)
+    (qi == q.len()).then_some(score)
 }
 
 pub fn rank(query: &str, items: Vec<Item>) -> Vec<Item> {

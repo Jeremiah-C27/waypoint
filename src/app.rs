@@ -623,7 +623,7 @@ impl Desktop {
             p.text(
                 pos2(r.left() + 30., r.center().y),
                 Align2::LEFT_CENTER,
-                "Search or run a command",
+                "Search…",
                 font(13., Weight::Regular),
                 TEXT_3,
             );
@@ -2794,6 +2794,7 @@ fn ping_text(p: &Probe<crate::network::Ping>) -> String {
         Probe::Ok(p) if p.loss_pct > 0. => {
             format!("{:.1} ms · {} loss", p.avg_ms, format_pct(p.loss_pct))
         }
+        Probe::Ok(p) if p.avg_ms < 0.1 => "<0.1 ms".into(),
         Probe::Ok(p) => format!("{:.1} ms", p.avg_ms),
         Probe::Failed(e) => e.clone(),
     }
