@@ -866,6 +866,18 @@ fn real_networkmanager_profile_lifecycle() {
         "Waypoint idle port wpp1",
     ]);
     eprintln!("port fields:\n{raw_port}");
+    let raw_bond = nm(&[
+        "-t",
+        "-e",
+        "no",
+        "-f",
+        "bond",
+        "connection",
+        "show",
+        "uuid",
+        &uuid,
+    ]);
+    eprintln!("bond fields:\n{raw_bond}");
     let s = snapshot().expect("snapshot");
     let t = s.team(&uuid).cloned().expect("team listed");
     eprintln!("idle team: {t:#?}");
