@@ -22,8 +22,6 @@ cleanup() {
         [ -e "$f" ] && ! grep -qxF "$f" "$netplan_before" && rm -f "$f"
     done
     systemctl stop NetworkManager 2>/dev/null || true
-    modprobe -r bonding 2>/dev/null || true
-    modprobe -r tls 2>/dev/null || true
 }
 netplan_before=$(mktemp)
 ls /etc/netplan/90-NM-*.yaml >"$netplan_before" 2>/dev/null || true
@@ -43,11 +41,8 @@ cat "$conf"
 echo 'SUBSYSTEM=="net", ENV{INTERFACE}=="wpp*", ENV{NM_UNMANAGED}="0"' >"$rule"
 udevadm control --reload || true
 DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends network-manager
-if ! modprobe bonding; then
-    grep -rh '^install tls' /etc/modprobe.d/ || true
-    modprobe --ignore-install tls
-    modprobe bonding || { dmesg | tail -20; echo "The bonding module is unavailable on $(uname -r)" >&2; exit 1; }
-fi
+bonding=1
+modprobe bonding || bonding=0
 systemctl restart NetworkManager
 nmcli --version
 for i in 1 2 3; do
@@ -65,8 +60,17 @@ for i in 1 2 3; do
 done
 sleep 2
 nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status
-WAYPOINT_NM_TEAM_DEVICES=wpp1,wpp2,wpp3 cargo test --locked --bin waypoint real_networkmanager -- --ignored --nocapture
-leftover=$(nmcli -t -f NAME connection show | grep -c '^Waypoint check' || true)
+export WAYPOINT_NM_TEAM_DEVICES=wpp1,wpp2,wpp3
+run() { cargo test --locked --bin waypoint "$1" -- --ignored --exact --nocapture; }
+run network::teaming::tests::real_networkmanager_profile_lifecycle
+if [ "$bonding" = 1 ]; then
+    run network::teaming::tests::real_networkmanager_bond_lifecycle
+else
+    echo "Kernel bonding is unavailable on $(uname -r); checking create rollback instead."
+    echo "SKIPPED: real_networkmanager_bond_lifecycle (needs kernel bonding)"
+    run network::teaming::tests::real_networkmanager_create_rolls_back
+fi
+leftover=$(nmcli -t -f NAME connection show | grep -c "^Waypoint" || true)
 if [ "$leftover" != 0 ]; then
     echo "Teaming profiles were left behind" >&2
     nmcli connection show

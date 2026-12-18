@@ -592,12 +592,7 @@ fn done(o: Outcome) {
 #[test]
 #[ignore = "needs a disposable NetworkManager with spare adapters in WAYPOINT_NM_TEAM_DEVICES"]
 fn real_networkmanager_bond_lifecycle() {
-    let devs: Vec<String> = std::env::var("WAYPOINT_NM_TEAM_DEVICES")
-        .expect("WAYPOINT_NM_TEAM_DEVICES")
-        .split(',')
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(devs.len(), 3);
+    let devs = team_devices();
     let s = snapshot().expect("snapshot");
     for d in &devs {
         assert!(
@@ -801,4 +796,149 @@ fn adapters_remember_their_active_profile() {
     assert_eq!(eth0.profile.as_deref(), Some(WIRED));
     let eth3 = s.adapters.iter().find(|a| a.device == "eth3").unwrap();
     assert_eq!(eth3.profile, None);
+}
+
+fn team_devices() -> Vec<String> {
+    let devs: Vec<String> = std::env::var("WAYPOINT_NM_TEAM_DEVICES")
+        .expect("WAYPOINT_NM_TEAM_DEVICES")
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(devs.len(), 3);
+    devs
+}
+
+fn nm(args: &[&str]) -> String {
+    nmcli(args).unwrap_or_else(|e| panic!("nmcli {args:?}: {}", e.message()))
+}
+
+#[test]
+#[ignore = "needs a disposable NetworkManager with spare adapters in WAYPOINT_NM_TEAM_DEVICES"]
+fn real_networkmanager_profile_lifecycle() {
+    let devs = team_devices();
+    let out = nm(&[
+        "connection",
+        "add",
+        "type",
+        "bond",
+        "con-name",
+        "Waypoint idle",
+        "ifname",
+        "wpbond1",
+        "bond.options",
+        "mode=active-backup,miimon=100,primary=wpp1",
+        "connection.autoconnect",
+        "no",
+        "ipv4.method",
+        "disabled",
+        "ipv6.method",
+        "disabled",
+    ]);
+    let uuid = parse_added(&out).expect("bond uuid");
+    for d in &devs[..2] {
+        let name = format!("Waypoint idle port {d}");
+        nm(&[
+            "connection",
+            "add",
+            "type",
+            "ethernet",
+            "con-name",
+            &name,
+            "ifname",
+            d,
+            "master",
+            &uuid,
+            "slave-type",
+            "bond",
+            "connection.autoconnect",
+            "no",
+        ]);
+    }
+    let raw_port = nm(&[
+        "-t",
+        "-e",
+        "no",
+        "-f",
+        "connection",
+        "connection",
+        "show",
+        "id",
+        "Waypoint idle port wpp1",
+    ]);
+    eprintln!("port fields:\n{raw_port}");
+    let s = snapshot().expect("snapshot");
+    let t = s.team(&uuid).cloned().expect("team listed");
+    eprintln!("idle team: {t:#?}");
+    assert!(!t.active);
+    assert_eq!(t.interface, "wpbond1");
+    assert_eq!(t.health(), Health::Inactive);
+    assert_eq!(t.options.mode, Mode::ActiveBackup);
+    assert_eq!(t.options.primary.as_deref(), Some("wpp1"));
+    assert_eq!(t.ipv4, Ipv4::Disabled);
+    let members: Vec<&str> = t.members.iter().map(|m| m.device.as_str()).collect();
+    assert_eq!(members, [devs[0].as_str(), devs[1].as_str()]);
+    assert!(t.members.iter().all(|m| m.by_uuid && m.port.is_some()));
+    assert!(s.orphans.is_empty(), "{:?}", s.orphans);
+
+    let mut lacp = Options::new(Mode::Lacp);
+    lacp.lacp_rate = LacpRate::Fast;
+    let manual = Ipv4::Manual {
+        address: "10.231.1.1/24".into(),
+        gateway: Some("10.231.1.254".into()),
+        dns: vec!["10.231.1.53".into()],
+    };
+    done(update(&uuid, &lacp, Some(&manual)));
+    let t = snapshot().unwrap().team(&uuid).cloned().unwrap();
+    assert_eq!(t.options.mode, Mode::Lacp);
+    assert_eq!(t.options.lacp_rate, LacpRate::Fast);
+    assert_eq!(t.ipv4, manual);
+    let six = nm(&[
+        "-t",
+        "-e",
+        "no",
+        "-f",
+        "ipv6.method",
+        "connection",
+        "show",
+        "uuid",
+        &uuid,
+    ]);
+    assert_eq!(six.trim(), "ipv6.method:disabled");
+
+    done(remove_member(&uuid, &devs[1]));
+    let t = snapshot().unwrap().team(&uuid).cloned().unwrap();
+    assert_eq!(t.members.len(), 1);
+
+    done(remove(&uuid));
+    let s = snapshot().unwrap();
+    assert!(s.team(&uuid).is_none());
+    assert!(s.orphans.is_empty(), "{:?}", s.orphans);
+    let left = nm(&["-t", "-f", "NAME", "connection", "show"]);
+    assert!(!left.contains("Waypoint idle"), "{left}");
+}
+
+#[test]
+#[ignore = "needs a disposable NetworkManager without kernel bonding"]
+fn real_networkmanager_create_rolls_back() {
+    let devs = team_devices();
+    let o = create(&Spec {
+        name: "Waypoint rollback".into(),
+        interface: "wpbond2".into(),
+        options: Options::new(Mode::Alb),
+        ipv4: Ipv4::Disabled,
+        members: devs[..2].to_vec(),
+    });
+    eprintln!("create: {o:?}");
+    assert!(
+        matches!(&o, Outcome::Failed(m) if m.contains("removed")),
+        "{o:?}"
+    );
+    let s = snapshot().unwrap();
+    assert!(s.team("wpbond2").is_none());
+    assert!(s.orphans.is_empty(), "{:?}", s.orphans);
+    for d in &devs {
+        assert!(s.free().any(|a| &a.device == d), "{d}: {:#?}", s.adapters);
+    }
+    let left = nm(&["-t", "-f", "NAME", "connection", "show"]);
+    assert!(!left.contains("Waypoint rollback"), "{left}");
 }
