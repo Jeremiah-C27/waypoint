@@ -335,7 +335,11 @@ fn active_backup_capacity_is_the_active_member() {
 fn inactive_team_reports_inactive_without_warnings() {
     let mut r = raw();
     r.connections[0].active = false;
-    let t = assemble(&r).teams.remove(0);
+    r.kernel_bonds.clear();
+    r.kernel.clear();
+    let s = assemble(&r);
+    assert_eq!(s.teams.len(), 1);
+    let t = &s.teams[0];
     assert_eq!(t.health(), Health::Inactive);
     assert_eq!(t.capacity(), None);
     assert!(t.warnings().is_empty());
