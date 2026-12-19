@@ -13,6 +13,7 @@ import (
 )
 
 type forward struct {
+	path            binding
 	healthy         func() bool
 	done            <-chan struct{}
 	Local, Port     uint16
@@ -52,21 +53,25 @@ func open(node *tsnet.Server, addr netip.Addr, service string, port uint16) (*fo
 	}
 	f := &forward{Target: addr.String(), Service: service, Port: port}
 	ctx, cancel := context.WithCancel(context.Background())
-	f.stop = cancel
+	f.healthy = func() bool { return d.UseNetstackForIP(addr) }
+	f.done = ctx.Done()
+	supervise := func(socket io.Closer, serve func()) {
+		closeListener := sync.OnceFunc(func() { cancel(); socket.Close() })
+		f.stop = closeListener
+		go func() { defer closeListener(); serve() }()
+	}
 	if udp {
 		sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err == nil {
 			f.Local = uint16(sock.LocalAddr().(*net.UDPAddr).Port)
-			context.AfterFunc(ctx, func() { sock.Close() })
-			go serveUDP(ctx, sock, dial)
+			supervise(sock, func() { serveUDP(ctx, sock, dial) })
 			return f, nil
 		}
 	} else {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err == nil {
 			f.Local = uint16(ln.Addr().(*net.TCPAddr).Port)
-			context.AfterFunc(ctx, func() { ln.Close() })
-			go serveTCP(ctx, ln, dial)
+			supervise(ln, func() { serveTCP(ctx, ln, dial) })
 			return f, nil
 		}
 	}

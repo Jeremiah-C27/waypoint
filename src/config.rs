@@ -94,6 +94,7 @@ pub struct Settings {
     pub graph_history: History,
     pub close_to_tray: bool,
     pub notifications: bool,
+    pub review_day: u64,
     pub interval: Interval,
     pub public_ip: bool,
     pub onboarded: bool,
@@ -106,6 +107,7 @@ impl Default for Settings {
             graph_history: History::default(),
             close_to_tray: true,
             notifications: true,
+            review_day: 0,
             interval: Interval::Min1,
             public_ip: true,
             onboarded: false,
@@ -117,45 +119,8 @@ fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("com", "Astra", "Waypoint").map(|d| d.config_dir().to_owned())
 }
 
-pub fn load_inventory<T: serde::de::DeserializeOwned + Default>(file: &str) -> Result<T, String> {
-    let path = config_dir().ok_or("No configuration directory")?.join(file);
-    match fs::symlink_metadata(path) {
-        Ok(m) if !m.is_file() || m.len() > 24 * 1024 * 1024 => {
-            return Err("Invalid inventory cache".into());
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(e) => return Err(e.to_string()),
-        _ => {}
-    }
-    load_json(file)
-}
-pub fn remove_inventory(file: &str) -> Result<(), String> {
-    match fs::remove_file(config_dir().ok_or("No configuration directory")?.join(file)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-        _ => Ok(()),
-    }
-}
-
-pub fn load_json<T: serde::de::DeserializeOwned + Default>(file: &str) -> Result<T, String> {
-    let dir = config_dir().ok_or("No configuration directory")?;
-    let bytes = match fs::read(dir.join(file)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(e) => return Err(format!("Cannot read {file}. {e}")),
-    };
-    serde_json::from_slice(&bytes)
-        .map_err(|_| format!("Cannot read {file}. Check its format before saving changes."))
-}
-
-pub fn save_json<T: serde::Serialize + ?Sized>(file: &str, data: &T) -> Result<(), String> {
-    let dir = config_dir().ok_or("No configuration directory")?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&mut tmp, data).map_err(|e| e.to_string())?;
-    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
-    tmp.persist(dir.join(file)).map_err(|e| e.to_string())?;
-    Ok(())
-}
+pub mod privacy;
+pub use privacy::{load_json, load_json as load_inventory, remove_inventory, save_json};
 
 fn bool_of(v: &str) -> Option<bool> {
     match v {
@@ -174,6 +139,7 @@ impl Settings {
             };
             let (k, v) = (k.trim(), v.trim());
             match k {
+                "review_day" => s.review_day = v.parse().unwrap_or(0),
                 "sample_ms" => s.sample_rate = SampleRate::parse(v).unwrap_or(s.sample_rate),
                 "graph_seconds" => s.graph_history = History::parse(v).unwrap_or(s.graph_history),
                 "close_to_tray" => s.close_to_tray = bool_of(v).unwrap_or(s.close_to_tray),
@@ -189,14 +155,15 @@ impl Settings {
 
     pub fn render(&self) -> String {
         format!(
-            "close_to_tray={}\nnotifications={}\npublic_ip={}\nonboarded={}\ncheck_interval={}\nsample_ms={}\ngraph_seconds={}\n",
+            "close_to_tray={}\nnotifications={}\npublic_ip={}\nonboarded={}\ncheck_interval={}\nsample_ms={}\ngraph_seconds={}\nreview_day={}\n",
             self.close_to_tray,
             self.notifications,
             self.public_ip,
             self.onboarded,
             self.interval.key(),
             self.sample_rate.interval().as_millis(),
-            self.graph_history.seconds()
+            self.graph_history.seconds(),
+            self.review_day
         )
     }
 
@@ -374,6 +341,7 @@ mod tests {
             graph_history: History::Long,
             close_to_tray: false,
             notifications: false,
+            review_day: 20400,
             interval: Interval::Min5,
             public_ip: false,
             onboarded: true,

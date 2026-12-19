@@ -17,6 +17,11 @@ pub enum Cmd {
     UniFi,
     Ipmi,
     NewTeam,
+    SiteResult(String, String),
+    DeviceResult(String, Option<String>, String),
+    ProfileResult(String),
+    Wifi,
+    History,
     Diagnostics,
     Destination,
     Settings,
@@ -71,30 +76,41 @@ pub fn selection(items: &[Item], selected: &mut Option<Cmd>, movement: i32) -> O
 }
 
 pub fn score(query: &str, text: &str) -> Option<i32> {
-    let q: Vec<char> = query
+    score_chars(&normalize(query), text)
+}
+
+fn normalize(query: &str) -> Vec<char> {
+    query
         .to_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace())
-        .collect();
+        .collect()
+}
+
+fn score_chars(q: &[char], text: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut boundary = true;
     let mut qi = 0;
     let mut score = 0;
     let mut last: Option<usize> = None;
-    for (i, c) in t.iter().enumerate() {
-        if qi < q.len() && *c == q[qi] {
+    for (i, c) in text.chars().flat_map(char::to_lowercase).enumerate() {
+        if qi < q.len() && c == q[qi] {
             score += 10;
             if last.is_some_and(|l| l + 1 == i) {
                 score += 15;
             }
-            if i == 0 || !t[i - 1].is_alphanumeric() {
+            if boundary {
                 score += 20;
             }
             last = Some(i);
             qi += 1;
+            if qi == q.len() {
+                return Some(score);
+            }
         }
+        boundary = !c.is_alphanumeric();
     }
     (qi == q.len()).then_some(score)
 }
@@ -103,11 +119,12 @@ pub fn rank(query: &str, items: Vec<Item>) -> Vec<Item> {
     if query.trim().is_empty() {
         return items;
     }
+    let q = normalize(query);
     let mut scored: Vec<(i32, Item)> = items
         .into_iter()
         .filter_map(|it| {
-            let s =
-                score(query, &it.title).or_else(|| score(query, &it.subtitle).map(|s| s / 2))?;
+            let s = score_chars(&q, &it.title)
+                .or_else(|| score_chars(&q, &it.subtitle).map(|s| s / 2))?;
             Some((s, it))
         })
         .collect();
@@ -118,6 +135,15 @@ pub fn rank(query: &str, items: Vec<Item>) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_directory_search() {
+        let rows: Vec<_> = (0..10_000).map(|i| item(&format!("Site {i:05}"))).collect();
+        let start = std::time::Instant::now();
+        let results = rank("site09999", rows);
+        eprintln!("Rank 10k {:?}", start.elapsed());
+        assert_eq!(results[0].title, "Site 09999");
+    }
 
     fn item(title: &str) -> Item {
         Item {

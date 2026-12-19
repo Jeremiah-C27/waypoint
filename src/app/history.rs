@@ -1,0 +1,664 @@
+//! Bounded summaries of existing measurements. Never retain identities, raw
+//! probe errors, destinations or network configuration in the history file.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+const FILE: &str = "history-v1.json";
+const DAY: u64 = 1440;
+const MAX_EVENTS: usize = 256;
+
+fn seconds(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Minute {
+    at: u64,
+    down: Option<f32>,
+    up: Option<f32>,
+    latency: Option<f32>,
+    loss: Option<f32>,
+    tcp: Option<f32>,
+    checks: u32,
+    offline: u32,
+    attempts: u32,
+    failures: u32,
+}
+
+fn peak(slot: &mut Option<f32>, value: f32) {
+    if value.is_finite() && value >= 0. {
+        *slot = Some(slot.unwrap_or_default().max(value));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+enum Event {
+    Online,
+    Degraded,
+    Offline,
+    NetworkChanged,
+    SwitchIssue,
+    SwitchLoss(usize),
+    SwitchRecovered,
+    InterSiteDown,
+    InterSiteRecovered,
+    Benchmark(f32),
+    Relayed(usize),
+    Accounts(usize),
+    Slow,
+    Normal,
+}
+impl Event {
+    fn message(self) -> String {
+        match self {
+            Self::Online => "Internet online",
+            Self::Degraded => "Internet degraded",
+            Self::Offline => "Internet offline",
+            Self::NetworkChanged => "Network changed",
+            Self::SwitchIssue => "Switch monitor needs attention",
+            Self::SwitchLoss(count) => {
+                return format!("Switch errors or discards · {count} affected ports");
+            }
+            Self::SwitchRecovered => "Switch monitor recovered",
+            Self::InterSiteDown => "Inter-site TCP check failed",
+            Self::InterSiteRecovered => "Inter-site TCP check recovered",
+            Self::Benchmark(rate) => {
+                return format!("Inter-site throughput · {}", format_rate(rate));
+            }
+            Self::Relayed(count) => return format!("Relayed peers · {count}"),
+            Self::Accounts(count) => return format!("Parallel accounts connected · {count}"),
+            Self::Slow => "Internet latency ≥ 150 ms for two checks",
+            Self::Normal => "Internet latency below 120 ms",
+        }
+        .into()
+    }
+    fn warning(self) -> bool {
+        matches!(
+            self,
+            Self::Degraded
+                | Self::Offline
+                | Self::InterSiteDown
+                | Self::SwitchIssue
+                | Self::SwitchLoss(_)
+                | Self::Slow
+        )
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Log {
+    keep: bool,
+    minutes: VecDeque<Minute>,
+    events: VecDeque<(u64, Event)>,
+}
+impl Log {
+    fn minute(&mut self, at: u64) -> &mut Minute {
+        let at = at / 60;
+        let index = self
+            .minutes
+            .binary_search_by_key(&at, |m| m.at)
+            .unwrap_or_else(|i| {
+                self.minutes.insert(
+                    i,
+                    Minute {
+                        at,
+                        ..Default::default()
+                    },
+                );
+                i
+            });
+        &mut self.minutes[index]
+    }
+    fn trim(&mut self, now: u64) {
+        let end = now / 60;
+        self.minutes.retain(|m| m.at <= end && end - m.at < DAY);
+        self.minutes.truncate(DAY as usize);
+        self.events
+            .retain(|(at, _)| *at <= now && now - at < DAY * 60);
+        self.events.truncate(MAX_EVENTS);
+    }
+    fn push(&mut self, now: u64, event: Event) {
+        self.events.push_front((now, event));
+        self.events.truncate(MAX_EVENTS);
+    }
+}
+
+#[derive(Default)]
+struct Latency {
+    high: bool,
+    alert: bool,
+}
+impl Latency {
+    fn observe(&mut self, ms: f32) -> Option<Event> {
+        let high = ms >= 150.;
+        let previous = std::mem::replace(&mut self.high, high);
+        if high && previous && !self.alert {
+            self.alert = true;
+            Some(Event::Slow)
+        } else if ms < 120. && self.alert {
+            self.alert = false;
+            Some(Event::Normal)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    log: Log,
+    loading: Job<Result<Log, String>>,
+    saving: Job<Result<(), String>>,
+    ready: bool,
+    storage_error: bool,
+    flush: bool,
+    saved: Option<Instant>,
+    checked: Option<Instant>,
+    sampled: Option<Instant>,
+    tick: Option<Instant>,
+    revision: Option<u64>,
+    verdict: Option<Event>,
+    latency: Latency,
+    switch: Option<switches::Health>,
+    accounts: usize,
+    relays: usize,
+    range: u64,
+    confirm: bool,
+    more: usize,
+    alert: Option<Event>,
+}
+
+impl Desktop {
+    pub(super) fn record_history(&mut self, ctx: &Context, v: &View) {
+        let panel = &mut self.history;
+        let now = seconds(SystemTime::now());
+        if !panel.storage(ctx, now) {
+            return;
+        }
+        self.intersite.tick(ctx, panel);
+        if let Some(event) = panel.alert.take()
+            && v.settings.notifications
+        {
+            self.m.info(event.message(), Tone::Error);
+        }
+        let instant = Instant::now();
+        let interval = Duration::from_secs(5);
+        if let Some(last) = panel.tick
+            && instant.duration_since(last) < interval
+        {
+            ctx.request_repaint_after(interval - instant.duration_since(last));
+            return;
+        }
+        ctx.request_repaint_after(interval);
+        panel.tick = Some(instant);
+        if panel
+            .revision
+            .replace(v.revision)
+            .is_some_and(|r| r != v.revision)
+        {
+            panel.log.push(now, Event::NetworkChanged);
+            panel.latency = Latency::default();
+            panel.verdict = None;
+        }
+        {
+            let state = self.m.lock();
+            let samples = state.traffic.series();
+            let start = samples.partition_point(|s| panel.sampled.is_some_and(|at| s.at <= at));
+            for s in samples.range(start..) {
+                let m = panel
+                    .log
+                    .minute(now.saturating_sub(instant.saturating_duration_since(s.at).as_secs()));
+                peak(&mut m.down, s.down_mbps);
+                peak(&mut m.up, s.up_mbps);
+                panel.sampled = Some(s.at);
+            }
+        }
+        for check in v.history.iter().rev() {
+            if panel.checked.is_none_or(|at| check.checks.at > at) {
+                panel.check(check);
+            }
+        }
+        let accounts = self.tailnets.connected();
+        if accounts != panel.accounts {
+            panel.accounts = accounts;
+            panel.log.push(now, Event::Accounts(accounts));
+        }
+        let relays = self.tailnets.relayed_peers();
+        if relays != panel.relays {
+            panel.relays = relays;
+            panel.log.push(now, Event::Relayed(relays));
+        }
+        use switches::Health::{Attention, Healthy, Loss};
+        let switch = self.switches.health();
+        match (panel.switch, switch) {
+            (None | Some(Healthy), Some(Attention)) => panel.event(now, Event::SwitchIssue),
+            (None | Some(Healthy | Attention), Some(Loss(count))) => {
+                panel.event(now, Event::SwitchLoss(count))
+            }
+            (Some(Attention | Loss(_)), Some(Healthy)) => panel.event(now, Event::SwitchRecovered),
+            _ => {}
+        }
+        panel.switch = switch;
+        panel.log.trim(now);
+    }
+}
+
+impl Panel {
+    fn clear(&mut self, instant: Instant) {
+        self.sampled = Some(instant);
+        self.checked = Some(instant);
+        self.latency = Latency::default();
+        self.log.minutes.clear();
+        self.log.events.clear();
+        self.alert = None;
+        self.more = 0;
+        self.confirm = false;
+        self.flush = true;
+    }
+    fn event(&mut self, at: u64, event: Event) {
+        self.log.push(at, event);
+        if matches!(
+            event,
+            Event::Slow | Event::InterSiteDown | Event::SwitchIssue | Event::SwitchLoss(_)
+        ) {
+            self.alert = Some(event);
+        }
+    }
+    fn check(&mut self, record: &CheckRecord) {
+        self.checked = Some(record.checks.at);
+        let at = seconds(record.at);
+        let event = match record.verdict {
+            Verdict::Online => Event::Online,
+            Verdict::Offline(_) => Event::Offline,
+            Verdict::Degraded(_) => Event::Degraded,
+        };
+        let bucket = self.log.minute(at);
+        bucket.checks = bucket.checks.saturating_add(1);
+        if event == Event::Offline {
+            bucket.offline = bucket.offline.saturating_add(1);
+        }
+        if let Probe::Ok(ping) = &record.checks.gateway {
+            peak(&mut bucket.loss, ping.loss_pct);
+        }
+        if let Probe::Ok(ms) = record.checks.internet_ms {
+            peak(&mut bucket.latency, ms);
+            if let Some(event) = self.latency.observe(ms) {
+                self.event(at, event);
+            }
+        } else {
+            self.latency.high = false;
+        }
+        if self.verdict.replace(event) != Some(event) {
+            self.event(at, event);
+        }
+    }
+    pub(super) fn inter_site(
+        &mut self,
+        at: SystemTime,
+        result: Option<Duration>,
+        previous: Option<bool>,
+    ) {
+        let at = seconds(at);
+        let bucket = self.log.minute(at);
+        bucket.attempts = bucket.attempts.saturating_add(1);
+        if let Some(duration) = result {
+            peak(&mut bucket.tcp, duration.as_secs_f32() * 1000.);
+            if previous == Some(false) {
+                self.event(at, Event::InterSiteRecovered);
+            }
+        } else {
+            bucket.failures = bucket.failures.saturating_add(1);
+            if previous != Some(false) {
+                self.event(at, Event::InterSiteDown);
+            }
+        }
+    }
+    pub(super) fn benchmark(&mut self, rate: f32) {
+        self.event(seconds(SystemTime::now()), Event::Benchmark(rate));
+    }
+    fn storage(&mut self, ctx: &Context, now: u64) -> bool {
+        if !self.ready {
+            if let Some(result) = self.loading.poll() {
+                self.ready = true;
+                match result {
+                    Ok(mut data) if data.keep => {
+                        data.trim(now);
+                        let rows = data.minutes.make_contiguous();
+                        rows.sort_unstable_by_key(|m| m.at);
+                        data.minutes.shrink_to_fit();
+                        data.events.shrink_to_fit();
+                        self.log = data;
+                        self.saved = Some(Instant::now());
+                    }
+                    Ok(_) => {}
+                    Err(_) => self.storage_error = true,
+                }
+            } else {
+                if !self.loading.busy() {
+                    self.loading.start(|| config::load_inventory::<Log>(FILE));
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return false;
+            }
+        }
+        if let Some(result) = self.saving.poll() {
+            self.storage_error = result.is_err();
+        }
+        let due = self.log.keep
+            && self
+                .saved
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if !self.saving.busy() && (self.flush || due) {
+            self.flush = false;
+            self.saved = Some(Instant::now());
+            let data = self.log.keep.then(|| self.log.clone());
+            self.saving.start(move || match data {
+                Some(data) => config::save_json(FILE, &data),
+                None => config::remove_inventory(FILE),
+            });
+        }
+        if self.saving.busy() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        true
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        if !self.ready {
+            description(ui, "Loading history…");
+            return;
+        }
+        if self.range == 0 {
+            self.range = 60;
+        }
+        const STORAGE_HINT: &str = "Saves numeric measurements and events once a minute for up to 24 hours. Turning this off deletes the file.";
+        ui.horizontal_wrapped(|ui| {
+            if widgets::segmented(
+                ui,
+                &mut self.range,
+                &[(60, "1 hour"), (360, "6 hours"), (DAY, "24 hours")],
+            ) {
+                self.more = 0;
+            }
+            ui.add_space(12.);
+            ui.add_enabled_ui(!self.saving.busy(), |ui| {
+                if widgets::toggle(ui, &mut self.log.keep, "Save history locally").changed() {
+                    self.flush = true;
+                    ui.ctx().request_repaint();
+                }
+                description(ui, "Save locally");
+            })
+            .response
+            .on_hover_text(STORAGE_HINT);
+            if self.confirm {
+                if Button::danger("Clear history").show(ui).clicked() {
+                    self.clear(Instant::now());
+                    ui.ctx().request_repaint();
+                }
+                if Button::ghost("Cancel").show(ui).clicked() {
+                    self.confirm = false;
+                }
+            } else if Button::ghost("Clear…").show(ui).clicked() {
+                self.confirm = true;
+            }
+            if self.saving.busy() || self.flush {
+                description(ui, "Saving…");
+            }
+        });
+        if self.storage_error {
+            banner(
+                ui,
+                WARNING,
+                "History storage failed. Local changes may be unsaved or previous data may remain on disk.",
+            );
+        }
+        let now = seconds(SystemTime::now());
+        let first = (now / 60 + 1).saturating_sub(self.range);
+        let start = self.log.minutes.partition_point(|m| m.at < first);
+        let rows = self.log.minutes.range(start..);
+        let mut checks = 0u64;
+        let mut offline = 0u64;
+        let mut attempts = 0u64;
+        let mut failed = 0u64;
+        let mut loss: Option<f32> = None;
+        let mut down = None;
+        let mut up = None;
+        let mut latency = None;
+        let mut tcp = None;
+        for m in rows {
+            checks += u64::from(m.checks);
+            offline += u64::from(m.offline);
+            attempts += u64::from(m.attempts);
+            failed += u64::from(m.failures);
+            for (value, slot) in [
+                (m.loss, &mut loss),
+                (m.down, &mut down),
+                (m.up, &mut up),
+                (m.latency, &mut latency),
+                (m.tcp, &mut tcp),
+            ] {
+                if let Some(v) = value {
+                    peak(slot, v);
+                }
+            }
+        }
+        ui.add_space(10.);
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                label(ui, text("Minute peaks", 15., Weight::Semibold, TEXT));
+                description(ui, &format!("{offline} offline / {checks} internet checks"));
+                if let Some(loss) = loss {
+                    description(ui, &format!("Gateway loss up to {loss:.0}%"));
+                }
+                if attempts > 0 {
+                    description(
+                        ui,
+                        &format!("{failed} failed / {attempts} inter-site checks"),
+                    );
+                }
+            });
+            if down.is_some() || up.is_some() {
+                self.chart(
+                    ui,
+                    first,
+                    "Download",
+                    down,
+                    SERIES_DOWN,
+                    |m| m.down,
+                    format_rate,
+                );
+                self.chart(ui, first, "Upload", up, SERIES_UP, |m| m.up, format_rate);
+            }
+            let ms = |v: f32| format!("{v:.1} ms");
+            if latency.is_some() {
+                self.chart(ui, first, "Internet", latency, SUCCESS, |m| m.latency, ms);
+            }
+            if tcp.is_some() {
+                self.chart(ui, first, "Inter-site TCP", tcp, WARNING, |m| m.tcp, ms);
+            }
+            if down.is_none() && latency.is_none() && tcp.is_none() {
+                description(ui, "Waiting for traffic or latency samples.");
+            } else {
+                description(ui, "Gaps indicate missing samples. Hover for UTC times.");
+            }
+        });
+        ui.add_space(12.);
+        label(ui, text("Events · UTC", 15., Weight::Semibold, TEXT));
+        let mut rendered = 0;
+        for &(at, event) in &self.log.events {
+            if at / 60 < first {
+                continue;
+            }
+            if rendered == 25 + self.more {
+                if Button::ghost("Show more events").show(ui).clicked() {
+                    self.more += 25;
+                }
+                break;
+            }
+            rendered += 1;
+            ui.horizontal_wrapped(|ui| {
+                label(
+                    ui,
+                    mono_text(
+                        format!("{:02}:{:02}:{:02}", at / 3600 % 24, at / 60 % 60, at % 60),
+                        12.,
+                        TEXT_3,
+                    ),
+                );
+                label(
+                    ui,
+                    text(
+                        event.message(),
+                        13.,
+                        Weight::Medium,
+                        if event.warning() { WARNING } else { TEXT },
+                    ),
+                );
+                description(ui, &format_ago(Duration::from_secs(now.saturating_sub(at))));
+            });
+        }
+        if rendered == 0 {
+            description(ui, "No events in this period.");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chart(
+        &self,
+        ui: &mut Ui,
+        first: u64,
+        name: &str,
+        max: Option<f32>,
+        color: Color32,
+        get: fn(&Minute) -> Option<f32>,
+        format: fn(f32) -> String,
+    ) {
+        let Some(max) = max else {
+            return;
+        };
+        label(
+            ui,
+            text(
+                format!("{name}   {}", format(max)),
+                13.,
+                Weight::Medium,
+                color,
+            ),
+        );
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(1.), 46.), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let paint = ui.painter_at(rect);
+        paint.rect_filled(rect, 4., INPUT);
+        let width = rect.width() / self.range as f32;
+        let mut bars = egui::Mesh::default();
+        for m in self.log.minutes.iter().rev().take_while(|m| m.at >= first) {
+            if let Some(v) = get(m) {
+                let x = rect.left() + width * (m.at - first) as f32;
+                let h = (v / max.max(f32::EPSILON) * 42.).max(2.);
+                bars.add_colored_rect(
+                    Rect::from_min_size(pos2(x, rect.bottom() - h), vec2((width - 1.).max(1.), h)),
+                    color,
+                );
+            }
+        }
+        paint.add(bars);
+        if let Some(p) = response.hover_pos() {
+            let at = first + (((p.x - rect.left()) / width) as u64).min(self.range - 1);
+            let value = self
+                .log
+                .minutes
+                .binary_search_by_key(&at, |m| m.at)
+                .ok()
+                .and_then(|i| get(&self.log.minutes[i]))
+                .map(format)
+                .unwrap_or_else(|| "No sample".into());
+            response.on_hover_text(format!("{:02}:{:02} UTC · {value}", at / 60 % 24, at % 60));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_errors_and_targets_do_not_enter_the_saved_log() {
+        let mut panel = Panel::default();
+        let err = "private-site.invalid";
+        let record = CheckRecord {
+            at: SystemTime::now(),
+            verdict: Verdict::Offline(err.into()),
+            checks: Checks {
+                gateway: Probe::Failed(err.into()),
+                dns_ms: Probe::Failed(err.into()),
+                internet_ms: Probe::Failed(err.into()),
+                internet_target: Some("192.0.2.10:443".parse().unwrap()),
+                public_ip: Some(Probe::Ok("192.0.2.11".into())),
+                at: Instant::now(),
+            },
+        };
+        panel.check(&record);
+        let saved = serde_json::to_string(&panel.log).unwrap();
+        assert!(!saved.contains(err) && !saved.contains("192.0.2."));
+        assert_eq!(panel.log.minutes[0].offline, 1);
+        let now = Instant::now();
+        panel.clear(now);
+        assert!(panel.log.minutes.is_empty() && panel.log.events.is_empty());
+        assert!(panel.checked.unwrap() >= record.checks.at);
+        assert_eq!(panel.sampled, Some(now));
+        assert!(panel.flush);
+    }
+    #[test]
+    fn retains_only_bounded_recent_measurements() {
+        let mut log = Log::default();
+        for i in 0..3000 {
+            log.minute(i * 60);
+            log.push(i * 60, Event::Online);
+        }
+        log.trim(2999 * 60);
+        assert_eq!(log.minutes.len(), 1440);
+        assert_eq!(log.events.len(), MAX_EVENTS);
+        log.trim(310);
+        assert!(log.minutes.is_empty() && log.events.is_empty());
+    }
+    #[test]
+    fn late_measurements_preserve_peaks_and_gaps() {
+        let mut log = Log::default();
+        peak(&mut log.minute(180).down, 23.);
+        peak(&mut log.minute(64).down, 5.);
+        peak(&mut log.minute(70).down, 2.);
+        assert_eq!(log.minutes.len(), 2);
+        assert_eq!(log.minutes[0].down, Some(5.));
+        assert_eq!(log.minutes[0].up, None);
+        assert_eq!(log.minutes[1].down, Some(23.));
+    }
+    #[test]
+    fn two_checks_and_hysteresis_prevent_flapping() {
+        let mut latency = Latency::default();
+        assert_eq!(latency.observe(181.), None);
+        assert_eq!(latency.observe(154.), Some(Event::Slow));
+        assert_eq!(latency.observe(130.), None);
+        assert_eq!(latency.observe(170.), None);
+        assert_eq!(latency.observe(111.), Some(Event::Normal));
+    }
+    #[test]
+    fn intersite_counts_all_attempts_but_only_records_transitions() {
+        let mut panel = Panel::default();
+        let at = SystemTime::UNIX_EPOCH;
+        panel.inter_site(at, None, None);
+        panel.inter_site(at, None, Some(false));
+        panel.inter_site(at, Some(Duration::from_millis(20)), Some(false));
+        let log: Log = serde_json::from_slice(&serde_json::to_vec(&panel.log).unwrap()).unwrap();
+        let bucket = &log.minutes[0];
+        assert_eq!(
+            (bucket.attempts, bucket.failures, bucket.tcp),
+            (3, 2, Some(20.))
+        );
+        assert_eq!(log.events.len(), 2);
+        assert_eq!(log.events[0].1, Event::InterSiteRecovered);
+    }
+}

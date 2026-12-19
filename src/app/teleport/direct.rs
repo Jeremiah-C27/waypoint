@@ -78,6 +78,7 @@ pub(super) struct Direct {
     #[cfg(windows)]
     page_attempted: bool,
     filter: String,
+    site_page: usize,
     selected: Option<String>,
     pub(super) routes: Vec<String>,
     problem: Option<&'static str>,
@@ -199,6 +200,15 @@ impl Direct {
 
     pub(super) fn directory_data(&self) -> Option<(&Inventory, &[Console])> {
         self.refreshable().then_some((&self.inventory, &self.sites))
+    }
+
+    pub(super) fn search_sites(&mut self, name: String) {
+        if matches!(self.screen, Screen::Sites) && !self.busy() {
+            self.selected = None;
+            self.site_page = 0;
+            self.filter = name;
+            self.more = false;
+        }
     }
 
     pub(super) fn open_sync(&mut self) {
@@ -588,9 +598,11 @@ impl Direct {
                 if op == Action::Reload && error.is_none() {
                     self.more = false;
                     self.filter.clear();
+                    self.site_page = 0;
                 }
                 if op == Action::DeleteSite && error.is_none() {
                     self.filter.clear();
+                    self.site_page = 0;
                     m.info(
                         "Deleted from Waypoint. Resync restores sites your account returns.",
                         Tone::Success,
@@ -599,6 +611,7 @@ impl Direct {
                 if matches!(op, Action::Import | Action::Restore(_)) && error.is_none() {
                     self.more = false;
                     self.filter.clear();
+                    self.site_page = 0;
                     if let Some(host) = reviewed_host
                         && let Some(site) = self
                             .sites

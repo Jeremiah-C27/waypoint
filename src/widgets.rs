@@ -418,8 +418,7 @@ impl<'a> Button<'a> {
             Sense::hover()
         };
         let (rect, mut resp) = ui.allocate_exact_size(vec2(width, h), sense);
-        let label = self.label.to_owned();
-        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &label));
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, self.label));
         if ui.is_rect_visible(rect) {
             let hot = enabled && resp.hovered();
             let down = enabled && resp.is_pointer_button_down_on();
@@ -598,6 +597,63 @@ pub fn mono_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
 
 pub fn label(ui: &mut Ui, rt: RichText) -> Response {
     ui.add(egui::Label::new(rt).truncate().selectable(false))
+}
+
+/// Reserve a stable column in a wrapping row. Keep the full value available on hover.
+pub fn name_cell(ui: &mut Ui, name: &str, width: f32) {
+    ui.allocate_ui_with_layout(
+        vec2(width, 24.),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(width);
+            label(ui, text(name, 14., Weight::Semibold, TEXT)).on_hover_text(name);
+        },
+    );
+}
+
+/// Bound layout work independently of inventory size. Navigate before slicing so a
+/// click cannot leave the previous page's actions visible under the new range.
+pub fn pagination(
+    ui: &mut Ui,
+    page: &mut usize,
+    total: usize,
+    size: usize,
+) -> std::ops::Range<usize> {
+    let last = total.saturating_sub(1) / size;
+    *page = (*page).min(last);
+    if last > 0 {
+        ui.horizontal_wrapped(|ui| {
+            if Button::new("Previous")
+                .size(Size::Small)
+                .enabled(*page > 0)
+                .show(ui)
+                .clicked()
+            {
+                *page -= 1;
+            }
+            if Button::new("Next")
+                .size(Size::Small)
+                .enabled(*page < last)
+                .show(ui)
+                .clicked()
+            {
+                *page += 1;
+            }
+            let first = *page * size;
+            let end = first.saturating_add(size).min(total);
+            label(
+                ui,
+                text(
+                    format!("{}–{end} of {total}", first + 1),
+                    13.,
+                    Weight::Regular,
+                    TEXT_2,
+                ),
+            );
+        });
+    }
+    let first = *page * size;
+    first..first.saturating_add(size).min(total)
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -946,6 +1002,31 @@ pub fn move_selection<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_controls_fit_narrow_windows_and_clamp_after_deletes() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 600.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let width = ui.available_width();
+                let mut page = usize::MAX;
+                assert_eq!(pagination(ui, &mut page, 10001, 25), 10000..10001);
+                assert_eq!(pagination(ui, &mut page, 10000, 25), 9975..10000);
+                assert_eq!(pagination(ui, &mut page, 0, 25), 0..0);
+                assert_eq!(page, 0);
+                ui.horizontal_wrapped(|ui| {
+                    name_cell(ui, &"Long name ".repeat(32), 150.);
+                    Button::new("Use in SNMP").size(Size::Small).show(ui);
+                });
+                assert!(ui.min_rect().width() <= width + 1.);
+            });
+        });
+    }
 
     #[test]
     fn navigation_follows_the_selected_identity_when_rows_move() {

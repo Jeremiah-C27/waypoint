@@ -609,37 +609,55 @@ impl Direct {
                     action = Some(Action::Logout)
                 }
             });
-            description(ui, &self.email);
             ui.horizontal_wrapped(|ui| {
-                description(ui, &self.inventory.summary());
-                let copied = self.copied_at.is_some_and(|t| t.elapsed().as_secs() < 2);
-                if Button::ghost(if copied {
-                    "Counts copied"
-                } else {
-                    "Copy counts"
-                })
-                .icon(Icon::Copy)
-                .size(Size::Small)
-                .tooltip(COPY_HINT)
-                .show(ui)
-                .clicked()
-                {
-                    ui.ctx().copy_text(self.inventory.diagnostics(&self.sites));
-                    self.copied_at = Some(Instant::now());
-                    ui.ctx().request_repaint_after(Duration::from_secs(2));
+                label(ui, text(&self.email, 13., Weight::Regular, TEXT_2));
+                let cache = &self.inventory.cache;
+                if cache.refreshing {
+                    description(ui, "Refreshing inventory…");
+                } else if let Some(at) = cache.checked {
+                    description(
+                        ui,
+                        &format!("Checked {}", format_ago(direct::background::Cache::age(at))),
+                    );
                 }
             });
-            description(ui, &self.inventory.directory_status());
-            let cache = &mut self.inventory.cache;
-            ui.horizontal_wrapped(|ui|{
-               if cache.refreshing {ui.spinner();description(ui,"Refreshing inventory…");}
-               else if let Some(at)=cache.checked {description(ui,&format!("Inventory checked {} · refreshes every 5 min",format_ago(direct::background::Cache::age(at))));}
-               let mut disk=cache.enabled();
-               if ui.checkbox(&mut disk,"Keep inventory on this PC").on_hover_text("Save subnet, VLAN and switch labels locally for up to 24 hours of reuse after sign-in. Turn off to remove this account’s file.").changed(){cache.persist(disk);}
+            egui::CollapsingHeader::new("Sync details and preferences").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    description(ui, &self.inventory.summary());
+                    let copied = self.copied_at.is_some_and(|t| t.elapsed().as_secs() < 2);
+                    if Button::ghost(if copied {
+                        "Counts copied"
+                    } else {
+                        "Copy counts"
+                    })
+                    .icon(Icon::Copy)
+                    .size(Size::Small)
+                    .tooltip(COPY_HINT)
+                    .show(ui)
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(self.inventory.diagnostics(&self.sites));
+                        self.copied_at = Some(Instant::now());
+                        ui.ctx().request_repaint_after(Duration::from_secs(2));
+                    }
+                });
+                description(ui, &self.inventory.directory_status());
+                let cache = &mut self.inventory.cache;
+                let mut disk = cache.enabled();
+                if ui.checkbox(&mut disk, "Keep inventory on this PC")
+                    .on_hover_text("Refresh every 5 minutes. Reuse saved inventory for up to 24 hours after sign-in. Turning this off removes the local file for this account.")
+                    .changed()
+                {
+                    cache.persist(disk);
+                }
+                #[cfg(windows)]
+                ui.checkbox(&mut self.auto_network_page, "Open and read Networks on Review when subnets are missing")
+                    .on_hover_text("For this sign-in, open the selected site’s Networks tab and read visible private subnets in Chrome, Edge or Brave. You still choose the routes.");
+                if let Some(detail) = self.inventory.account_detail() {
+                    description(ui, &detail);
+                }
             });
-            #[cfg(windows)]
-            ui.checkbox(&mut self.auto_network_page,"Open and read Networks on Review when subnets are missing")
-              .on_hover_text("For this sign-in, open the selected site’s Networks tab and read visible private subnets in Chrome, Edge or Brave. You still choose the routes.");
+            let cache = &self.inventory.cache;
             if cache.storage_error {
                 description(
                     ui,
@@ -650,9 +668,6 @@ impl Direct {
                 description(ui, error);
             }
 
-            if let Some(detail) = self.inventory.account_detail() {
-                description(ui, &detail);
-            }
             if let Some(message) = self.inventory.notice() {
                 description(ui, message);
             }
@@ -719,8 +734,11 @@ impl Direct {
                     "UniFi didn’t return the remote console list. Resync sites retries with this login. Copy counts includes the read status.",
                 );
             }
-            let visible: std::collections::HashSet<_> =
-                self.sites.iter().map(|s| s.id.as_str()).collect();
+            let visible: std::collections::HashSet<_> = if self.inventory.links.is_empty() {
+                Default::default()
+            } else {
+                self.sites.iter().map(|s| s.id.as_str()).collect()
+            };
             // A blocked console can still have a local bookmark to remove.
             for link in self
                 .inventory
@@ -763,14 +781,43 @@ impl Direct {
                 return;
             }
             ui.add_space(5.);
-            if self.sites.len() > 4 || !self.filter.is_empty() {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter by site or network")
-                        .desired_width(ui.available_width().min(340.)),
-                );
+            if (self.sites.len() > 4 || !self.filter.is_empty())
+                && ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .hint_text("Filter by site or network")
+                            .desired_width(ui.available_width().min(340.)),
+                    )
+                    .changed()
+            {
+                self.site_page = 0;
             }
             let query = self.filter.trim().to_lowercase();
+            let sites: Vec<_> = if query.is_empty() {
+                let page = widgets::pagination(ui, &mut self.site_page, self.sites.len(), 25);
+                self.sites[page].iter().collect()
+            } else {
+                let matches: Vec<_> = self
+                    .sites
+                    .iter()
+                    .filter(|s| {
+                        s.name.to_lowercase().contains(&query)
+                            || s.reference.to_lowercase().contains(&query)
+                            || s.host.to_lowercase().contains(&query)
+                            || s.routes.iter().any(|cidr| cidr.contains(&query))
+                    })
+                    .collect();
+                let page = widgets::pagination(ui, &mut self.site_page, matches.len(), 25);
+                matches
+                    .into_iter()
+                    .skip(page.start)
+                    .take(page.len())
+                    .collect()
+            };
+            if sites.is_empty() {
+                description(ui, "No sites match this filter.");
+                return;
+            }
             let mut switch_counts = HashMap::new();
             for device in &self.inventory.switches {
                 if let Some(id) = &device.site {
@@ -787,17 +834,12 @@ impl Direct {
             for s in &self.sites {
                 *names.entry(&s.name).or_insert(0usize) += 1;
             }
-            let mut any = false;
-            for s in self.sites.iter().filter(|s| {
-                s.name.to_lowercase().contains(&query)
-                    || s.reference.to_lowercase().contains(&query)
-                    || s.host.to_lowercase().contains(&query)
-                    || s.routes.iter().any(|cidr| cidr.contains(&query))
-            }) {
-                any = true;
+            let name_width = (ui.available_width() * 0.28).clamp(130., 310.);
+            for s in sites {
                 widgets::divider(ui);
                 ui.push_id(&s.id, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        widgets::name_cell(ui, &site_title(s), name_width);
                         if s.source == Source::Unresolved && !s.can_match {
                             if Button::new("Add site link")
                                 .size(Size::Small)
@@ -818,7 +860,6 @@ impl Direct {
                         {
                             clicked = Some(s.id.clone())
                         }
-                        label(ui, text(site_title(s), 14., Weight::Medium, TEXT));
                         if s.can_match {
                             pill(ui, "Suggested default", ACCENT_TEXT, false);
                             if Button::ghost("Open in UniFi").size(Size::Small).show(ui).clicked() {
@@ -961,9 +1002,6 @@ impl Direct {
                     action=action.or_else(||confirm_removal(ui,&s.id,(&s.host,&s.reference,s.network_server),links.get(s.id.as_str()).is_some_and(|l|l.saved),allowed,&mut self.delete_site));
                 });
             }
-            if !any {
-                description(ui, "No sites match this filter.")
-            }
         });
         if show_sync_options {
             if !self.more {
@@ -983,7 +1021,7 @@ impl Direct {
         }
         description(
             ui,
-            "Online shows VPN directory status. An account or Site Manager entry can be offline. Each gateway must approve its own connection.",
+            "Online reflects VPN directory status. Each gateway approves its own connection.",
         );
         action
     }
@@ -1507,6 +1545,39 @@ pub(in crate::app) fn site_inventory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_bounds_layout_work_and_searches_beyond_the_current_page() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut form = Direct::default();
+        let mut site: Console = serde_json::from_str(r#"{"id":"a","host":"a","reference":"default","source":"account","name":"Branch","online":false,"routes":[]}"#).unwrap();
+        for i in 0..1000 {
+            site.id = format!("console-{i}");
+            site.name = format!("Branch {i} {}", "long name ".repeat(12));
+            form.sites.push(site.clone());
+        }
+        for (filter, expected_page) in [("", 39), ("branch 999", 0)] {
+            form.site_page = usize::MAX;
+            form.filter = filter.into();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(680., 900.),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let width = ui.available_width();
+                    assert!(form.directory(ui, true).is_none());
+                    assert_eq!(form.site_page, expected_page);
+                    assert!(ui.min_rect().width() <= width + 1.);
+                    assert!(ui.min_rect().height() < 5000.);
+                });
+            });
+        }
+    }
+
     #[test]
     fn default_proposals_require_account_eligibility_and_exact_host() {
         let mut s: Console = serde_json::from_str(r#"{"id":"hashed-id","host":"console:77","reference":"","source":"unresolved","name":"console:77","online":false,"can_match":true,"routes":[]}"#).unwrap();

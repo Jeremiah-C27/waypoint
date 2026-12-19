@@ -7,6 +7,13 @@ use crate::{
     teaming::speed,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Health {
+    Healthy,
+    Attention,
+    Loss(usize),
+}
+
 #[derive(Default)]
 pub(super) struct Switches {
     last: Option<Instant>,
@@ -44,8 +51,16 @@ impl Switches {
         self.account_present = dir.is_some();
     }
 
+    pub(super) fn search_inventory(&mut self, site: Option<String>, name: String) {
+        self.picker.select(site);
+        self.picker.search = name;
+    }
     pub(super) fn open_inventory(&mut self, site: Option<String>) {
         self.picker.select(site);
+    }
+
+    pub(super) fn health(&self) -> Option<Health> {
+        self.panel.health()
     }
 
     pub(super) fn summary(&self) -> Option<(&'static str, Color32)> {

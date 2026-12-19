@@ -1,13 +1,17 @@
 mod accounts;
 mod destination;
 mod graph;
+mod history;
 mod input;
 mod intersite;
 mod ipmi;
+pub(crate) mod lock;
+mod routes;
 mod switches;
 mod tailnets;
 mod teleport;
 mod updates;
+mod wifi;
 #[cfg(windows)]
 mod windows;
 
@@ -51,6 +55,8 @@ pub enum Page {
     Adapters,
     Switches,
     Ipmi,
+    Wifi,
+    History,
     Diagnostics,
     Destination,
     InterSite,
@@ -105,6 +111,10 @@ struct ImportDialog {
 }
 
 pub struct Desktop {
+    app_lock: lock::Panel,
+    wifi: wifi::Panel,
+    history: history::Panel,
+    repair_pending: bool,
     #[cfg(windows)]
     native_tray: Option<tray::NativeTray>,
     m: Arc<Monitor>,
@@ -156,6 +166,7 @@ fn shortcut(m: Modifiers, k: Key) -> KeyboardShortcut {
 impl Desktop {
     pub fn new(cc: &eframe::CreationContext<'_>, _dev_vault: bool, start_hidden: bool) -> Self {
         install(&cc.egui_ctx);
+        let app_lock = lock::Panel::default();
         let settings = Settings::load();
         let onboarding = !settings.onboarded;
         let m = Monitor::spawn(cc.egui_ctx.clone(), settings);
@@ -172,6 +183,10 @@ impl Desktop {
         #[cfg(windows)]
         let native_tray = tray::NativeTray::start(cc, &m);
         Self {
+            app_lock,
+            wifi: Default::default(),
+            history: Default::default(),
+            repair_pending: false,
             m,
             #[cfg(windows)]
             native_tray,
@@ -293,6 +308,18 @@ impl Desktop {
         self.recent.insert(0, cmd.clone());
         self.recent.truncate(4);
         match cmd {
+            Cmd::ProfileResult(id) => {
+                self.go(Page::Tailscale);
+                self.tailnets.open_profile(&id);
+            }
+            Cmd::SiteResult(_, name) => {
+                self.go(Page::Teleport);
+                self.teleport.search_sites(name);
+            }
+            Cmd::DeviceResult(_, site, name) => {
+                self.go(Page::Switches);
+                self.switches.search_inventory(site, name);
+            }
             Cmd::Home => self.go(Page::Home),
             Cmd::Vpns => self.go(Page::Vpns),
             Cmd::Tailscale => self.go(Page::Tailscale),
@@ -328,6 +355,8 @@ impl Desktop {
                     self.teaming.open_new();
                 }
             }
+            Cmd::Wifi => self.go(Page::Wifi),
+            Cmd::History => self.go(Page::History),
             Cmd::Diagnostics => self.go(Page::Diagnostics),
             Cmd::Destination => {
                 self.destination.focus = true;
@@ -641,6 +670,8 @@ impl Desktop {
             Cmd::SwitchVlans,
         );
         nav(Icon::Server, "IPMI servers", Some("Ctrl 9"), Cmd::Ipmi);
+        nav(Icon::Wifi, "Wi-Fi", None, Cmd::Wifi);
+        nav(Icon::Pulse, "Monitoring", None, Cmd::History);
         nav(Icon::Pulse, "Diagnostics", Some("G D"), Cmd::Diagnostics);
         nav(
             Icon::Globe,
@@ -997,91 +1028,102 @@ impl Desktop {
                 self.switches.summary(),
             ),
             (Icon::Server, "IPMI", Page::Ipmi, self.ipmi.badge()),
+            (Icon::Wifi, "Wi-Fi", Page::Wifi, None),
+            (Icon::Pulse, "Monitoring", Page::History, None),
             (Icon::Pulse, "Diagnostics", Page::Diagnostics, None),
         ];
-        for (icon, title, page, trailing) in nav {
-            let selected = self.page == page
-                || (page == Page::Diagnostics
-                    && matches!(self.page, Page::Destination | Page::InterSite))
-                || (page == Page::Vpns && matches!(self.page, Page::Vpn(_)));
-            if nav_row(ui, Some(icon), title, selected, trailing, None)
-                .response
-                .clicked()
-            {
-                self.go(page);
-            }
-        }
-        #[cfg(windows)]
-        self.windows_shortcuts(ui, v);
-        if !cfg!(windows) {
-            widgets::sidebar_heading(ui, "Saved VPNs", None);
-            let list_h = (ui.available_height() - 110.).max(60.);
-            ScrollArea::vertical()
-                .id_salt("side-vpns")
-                .max_height(list_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.;
-                    match &v.inventory {
-                        Inventory::Loading if v.sites.is_empty() => {
-                            ui.horizontal(|ui| {
-                                ui.add_space(8.);
-                                label(ui, text("Loading…", 12., Weight::Regular, TEXT_3));
-                            });
-                        }
-                        Inventory::Failed(e) => {
-                            ui.horizontal(|ui| {
-                                ui.add_space(8.);
-                                label(ui, text(e.message(), 12., Weight::Regular, TEXT_3));
-                            });
-                        }
-                        _ if v.sites.is_empty() => {
-                            ui.horizontal(|ui| {
-                                ui.add_space(8.);
-                                label(ui, text("No saved VPNs", 12., Weight::Regular, TEXT_3));
-                            });
-                        }
-                        _ => {}
+        ScrollArea::vertical()
+            .id_salt("navigation")
+            .max_height((ui.available_height() - 48.).max(90.))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (icon, title, page, trailing) in nav {
+                    let selected = self.page == page
+                        || (page == Page::Diagnostics
+                            && matches!(self.page, Page::Destination | Page::InterSite))
+                        || (page == Page::Vpns && matches!(self.page, Page::Vpn(_)));
+                    if nav_row(ui, Some(icon), title, selected, trailing, None)
+                        .response
+                        .clicked()
+                    {
+                        self.go(page);
                     }
-                    for s in &v.sites {
-                        let selected = self.page == Page::Vpn(s.uuid.clone());
-                        let busy = v.busy.contains(&s.uuid);
-                        let row = nav_row(
-                            ui,
-                            None,
-                            &s.name,
-                            selected,
-                            busy.then_some(("…", TEXT_3)),
-                            Some(if s.active { SUCCESS } else { white(40) }),
-                        );
-                        if row.response.clicked() {
-                            self.go(Page::Vpn(s.uuid.clone()));
-                        }
+                }
+                #[cfg(windows)]
+                self.windows_shortcuts(ui, v);
+                if !cfg!(windows) {
+                    widgets::sidebar_heading(ui, "Saved VPNs", None);
+                    let list_h = (ui.available_height() - 110.).max(60.);
+                    ScrollArea::vertical()
+                        .id_salt("side-vpns")
+                        .max_height(list_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.;
+                            match &v.inventory {
+                                Inventory::Loading if v.sites.is_empty() => {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.);
+                                        label(ui, text("Loading…", 12., Weight::Regular, TEXT_3));
+                                    });
+                                }
+                                Inventory::Failed(e) => {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.);
+                                        label(ui, text(e.message(), 12., Weight::Regular, TEXT_3));
+                                    });
+                                }
+                                _ if v.sites.is_empty() => {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(8.);
+                                        label(
+                                            ui,
+                                            text("No saved VPNs", 12., Weight::Regular, TEXT_3),
+                                        );
+                                    });
+                                }
+                                _ => {}
+                            }
+                            for s in &v.sites {
+                                let selected = self.page == Page::Vpn(s.uuid.clone());
+                                let busy = v.busy.contains(&s.uuid);
+                                let row = nav_row(
+                                    ui,
+                                    None,
+                                    &s.name,
+                                    selected,
+                                    busy.then_some(("…", TEXT_3)),
+                                    Some(if s.active { SUCCESS } else { white(40) }),
+                                );
+                                if row.response.clicked() {
+                                    self.go(Page::Vpn(s.uuid.clone()));
+                                }
+                            }
+                        });
+                    if let Inventory::Stale(_) = &v.inventory {
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.);
+                            widgets::icon(
+                                ui,
+                                Rect::from_min_size(ui.cursor().min + vec2(0., 2.), vec2(12., 12.)),
+                                Icon::Alert,
+                                WARNING,
+                            );
+                            ui.add_space(16.);
+                            label(
+                                ui,
+                                text("List may be out of date", 11., Weight::Regular, WARNING),
+                            );
+                        });
                     }
-                });
-            if let Inventory::Stale(_) = &v.inventory {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.);
-                    widgets::icon(
-                        ui,
-                        Rect::from_min_size(ui.cursor().min + vec2(0., 2.), vec2(12., 12.)),
-                        Icon::Alert,
-                        WARNING,
-                    );
-                    ui.add_space(16.);
-                    label(
-                        ui,
-                        text("List may be out of date", 11., Weight::Regular, WARNING),
-                    );
-                });
-            }
-            if nav_row(ui, Some(Icon::Plus), "Add VPN", false, None, None)
-                .response
-                .clicked()
-            {
-                self.exec(&ctx, v, Cmd::AddVpn);
-            }
-        }
+                    if nav_row(ui, Some(Icon::Plus), "Add VPN", false, None, None)
+                        .response
+                        .clicked()
+                    {
+                        self.exec(&ctx, v, Cmd::AddVpn);
+                    }
+                }
+            });
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 1.;
             if nav_row(
@@ -1131,6 +1173,8 @@ impl Desktop {
                 v.site(u)
                     .map_or_else(|| "Unavailable".into(), |s| s.name.clone()),
             ],
+            Page::Wifi => vec!["Wi-Fi".into()],
+            Page::History => vec!["Monitoring".into()],
             Page::Diagnostics => vec!["Diagnostics".into()],
             Page::Destination => vec!["Diagnostics".into(), "Destination".into()],
             Page::InterSite => vec!["Diagnostics".into(), "Inter-site".into()],
@@ -1452,6 +1496,8 @@ impl Desktop {
                     _ => self.diagnostics(ui, v),
                 }
             }
+            Page::Wifi => self.wifi.show(ui),
+            Page::History => self.history.show(ui),
             Page::Settings => self.settings(ui, v),
             #[cfg(feature = "dev-vault")]
             Page::Vault => {
@@ -1462,7 +1508,23 @@ impl Desktop {
         }
     }
 
+    fn today() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / 86400
+    }
+
     fn home(&mut self, ui: &mut Ui, v: &View) {
+        if v.settings.review_day != 0 && v.settings.review_day <= Self::today() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(WARNING, "Saved credential review due");
+                if ui.button("Review reminder").clicked() {
+                    self.go(Page::Settings);
+                }
+            });
+        }
         let ctx = ui.ctx().clone();
         if self.start_at_login == config::Login::Different {
             ui.horizontal_wrapped(|ui| {
@@ -2488,8 +2550,24 @@ impl Desktop {
 
     fn settings(&mut self, ui: &mut Ui, v: &View) {
         self.updates.settings(ui);
+        self.app_lock.settings(ui);
+        config::privacy::settings(ui);
+        self.repair_settings(ui, v);
         let mut s = v.settings.clone();
         let mut changed = false;
+        ui.collapsing("Credential review reminder",|ui|{
+            let left=s.review_day.saturating_sub(Self::today());
+            ui.label(if s.review_day==0 {"Off".into()} else if left==0 {"Review due".into()}else{format!("Due in {left} days")});
+            ui.weak("Review saved logins in Switches, IPMI and VPN accounts. This local reminder never changes or expires a password.");
+            ui.horizontal_wrapped(|ui|{
+                for days in [30,60,90,0]{
+                    if ui.button(if days==0 {"Off".into()}else{format!("In {days} days")}).clicked(){
+                        s.review_day=if days==0 {0}else{Self::today()+days};
+                        changed=true;
+                    }
+                }
+            });
+        });
         card(ui, |ui| {
             label(ui, text("General", 14., Weight::Semibold, TEXT));
             ui.add_space(6.);
@@ -2754,7 +2832,53 @@ impl Desktop {
                                 }
                             });
                         });
-                    let items = palette::rank(&p.query, self.palette_items(v));
+                    let mut items = self.palette_items(v);
+                    let q = p.query.trim();
+                    if !q.is_empty() {
+                        for (id, name) in self.tailnets.searchable() {
+                            items.push(Item {
+                                title: name.into(),
+                                subtitle: "Parallel account".into(),
+                                group: "Tailscale",
+                                hint: None,
+                                icon: Icon::Account,
+                                cmd: Cmd::ProfileResult(id.into()),
+                            });
+                        }
+                        if let Some(dir) = self.teleport.directory() {
+                            for s in dir.sites {
+                                items.push(Item {
+                                    title: s.name.clone(),
+                                    subtitle: s.routes.join(" · "),
+                                    group: "UniFi sites",
+                                    hint: None,
+                                    icon: Icon::Globe,
+                                    cmd: Cmd::SiteResult(s.id.clone(), s.name.clone()),
+                                });
+                            }
+                            for d in &dir.data.switches {
+                                let addr = d.address.map(|ip| ip.to_string()).unwrap_or_default();
+                                let title = if d.name.is_empty() {
+                                    d.model.clone()
+                                } else {
+                                    d.name.clone()
+                                };
+                                items.push(Item {
+                                    subtitle: format!("{} · {} · {}", d.console, d.model, addr),
+                                    group: "UniFi devices",
+                                    hint: None,
+                                    icon: Icon::Ethernet,
+                                    cmd: Cmd::DeviceResult(
+                                        d.id.clone(),
+                                        d.site.clone(),
+                                        if addr.is_empty() { title.clone() } else { addr },
+                                    ),
+                                    title,
+                                });
+                            }
+                        }
+                    }
+                    let items = palette::rank(q, items);
                     let selected = palette::selection(&items, &mut p.selected, movement);
                     if enter && let Some(index) = selected {
                         run = Some(items[index].cmd.clone());
@@ -3382,6 +3506,22 @@ impl eframe::App for Desktop {
             matches!(self.page, Page::Switches | Page::Teaming),
         );
         self.switches.signed_in(self.teleport.directory());
+        self.record_history(ctx, &v);
+        if self.app_lock.enabled()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::L))
+        {
+            self.app_lock.lock();
+            ctx.request_repaint();
+        }
+        let was_enabled = self.app_lock.enabled();
+        let locked = self.app_lock.blocked(ctx);
+        if was_enabled != self.app_lock.enabled() {
+            self.m.publish();
+        }
+        if locked {
+            return;
+        }
+        self.wifi.tick(ctx, self.page == Page::Wifi && !self.hidden);
         self.keys(ctx, &v);
         egui::SidePanel::left("sidebar")
             .exact_width(SIDEBAR_W)

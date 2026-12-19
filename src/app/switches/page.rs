@@ -212,17 +212,15 @@ impl Devices {
             .collect()
     }
 
-    pub(super) fn link(&mut self, data: &[Switch], id: &str, ip: Ipv4Addr) {
-        let Some(row) = self
-            .rows
-            .iter_mut()
-            .find(|r| r.address == Some(ip) && r.id.starts_with("table-") && r.mac.is_none())
-        else {
-            return;
-        };
-        if let Some(device) = data
-            .iter()
-            .find(|d| same_site(d, row) && d.address.is_none() && d.id == id)
+    pub(super) fn link(&mut self, device: &Switch, ip: Ipv4Addr) {
+        // Different consoles can use identical management subnets and device IDs.
+        if device.address.is_none()
+            && let Some(row) = self.rows.iter_mut().find(|r| {
+                same_site(device, r)
+                    && r.address == Some(ip)
+                    && r.id.starts_with("table-")
+                    && r.mac.is_none()
+            })
         {
             assign(row, device);
         }
@@ -235,10 +233,19 @@ impl Devices {
     pub(super) fn reconcile(&mut self, dir: &teleport::Directory<'_>) {
         // A background read may replace a manually imported address.
         // Keep unrelated imports until the user reloads the directory.
-        if !self.rows.is_empty() {
+        if let Some(first) = self.rows.first() {
+            // An import normally covers one site. Avoid indexing the full account
+            // on every frame when only that site's addresses can replace rows.
+            let single_site = self
+                .rows
+                .iter()
+                .all(|r| r.host == first.host && r.site == first.site);
             let mut live = HashSet::new();
             let mut records = HashMap::new();
             for d in &dir.data.switches {
+                if single_site && (d.host != first.host || d.site != first.site) {
+                    continue;
+                }
                 live.insert((&d.host, &d.site, d.address));
                 records.insert((&d.host, &d.site, &d.id), d);
             }
@@ -375,11 +382,13 @@ impl Devices {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, dir: &teleport::Directory<'_>) {
-        self.reconcile(dir);
+        // Switches::signed_in reconciles imports before rendering, including
+        // when the device picker is closed.
         if dir.active.is_none() {
             let mut next = self.selected.clone();
             egui::ComboBox::from_id_salt("device-import-site")
                 .width(260.)
+                .truncate()
                 .selected_text(
                     dir.sites
                         .iter()
@@ -587,6 +596,20 @@ mod tests {
     }
 
     #[test]
+    fn match_ip_uses_the_requested_site_even_when_addresses_repeat() {
+        let mut panel = Devices::default();
+        panel.import(&site(), &[], "USW Pro 48 PoE 10.1.1.7");
+        let mut first = panel.rows[0].clone();
+        first.host = "other".into();
+        first.site = Some("other".into());
+        panel.rows.insert(0, first);
+        let selected = device("001122334401", "North");
+        panel.link(&selected, Ipv4Addr::new(10, 1, 1, 7));
+        assert!(panel.rows[0].id.starts_with("table-"));
+        assert_eq!(panel.rows[1].id, selected.id);
+    }
+
+    #[test]
     fn identical_models_join_only_by_identity_and_keep_the_snmp_destination() {
         let mut panel = Devices::default();
         let data = [
@@ -612,7 +635,7 @@ mod tests {
             "USW Pro 48 PoE 10.1.1.3\nUSW Pro 48 PoE 10.1.1.7",
         );
         assert_eq!(panel.visible(&data).len(), 4);
-        panel.link(&data, &data[0].id, Ipv4Addr::new(10, 1, 1, 7));
+        panel.link(&data[0], Ipv4Addr::new(10, 1, 1, 7));
         assert_eq!(panel.visible(&data).len(), 3);
         assert_eq!(panel.rows[1].id, data[0].id);
         panel.rows.clear();

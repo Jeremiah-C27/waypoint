@@ -1,6 +1,7 @@
 #[cfg(not(windows))]
 use crate::monitor::Op;
 use crate::{
+    app::lock::ui_locked,
     monitor::{Inventory, Monitor, State},
     network::{Verdict, tailscale},
     theme,
@@ -40,6 +41,7 @@ pub fn verdict_text(v: Option<&Verdict>) -> &'static str {
 
 #[derive(Clone, Default, PartialEq)]
 struct Snapshot {
+    restricted: bool,
     status: String,
     color: [u8; 3],
     sites: Vec<(String, String, bool, bool)>,
@@ -51,6 +53,14 @@ struct Snapshot {
 
 impl Snapshot {
     fn of(s: &State) -> Self {
+        if ui_locked() {
+            return Self {
+                restricted: true,
+                status: "App lock enabled".into(),
+                color: crate::icon::CHECKING,
+                ..Default::default()
+            };
+        }
         let mut status = verdict_text(s.verdict.as_ref()).to_owned();
         if let Some(Verdict::Degraded(why) | Verdict::Offline(why)) = &s.verdict {
             status = format!("{status} · {why}");
@@ -76,6 +86,7 @@ impl Snapshot {
         }
         let c = verdict_color(s.verdict.as_ref());
         Self {
+            restricted: false,
             status,
             parallel: s.tailnet_menu.clone(),
             accounts,
@@ -167,7 +178,7 @@ impl ksni::Tray for Tray {
             .into(),
             MenuItem::Separator,
         ];
-        if self.snap.sites.is_empty() {
+        if !self.snap.restricted && self.snap.sites.is_empty() {
             items.push(
                 StandardItem {
                     label: "No saved VPNs".into(),
@@ -254,7 +265,9 @@ impl ksni::Tray for Tray {
                             name.replace('_', "__")
                         ),
                         activate: Box::new(move |t: &mut Self| {
-                            if let Some(m) = t.monitor.upgrade() {
+                            if !ui_locked()
+                                && let Some(m) = t.monitor.upgrade()
+                            {
                                 m.lock().tailnet_request = Some(request.clone());
                                 show_window(&t.ctx);
                             }
@@ -303,14 +316,18 @@ impl ksni::Tray for Tray {
                 .into(),
             );
         }
+        if !self.snap.restricted {
+            items.push(
+                StandardItem {
+                    label: "Run checks".into(),
+                    activate: Box::new(|t: &mut Self| detach(&t.monitor, |m| m.run_checks())),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         items.extend([
             MenuItem::Separator,
-            StandardItem {
-                label: "Run checks".into(),
-                activate: Box::new(|t: &mut Self| detach(&t.monitor, |m| m.run_checks())),
-                ..Default::default()
-            }
-            .into(),
             StandardItem {
                 label: "Open Waypoint".into(),
                 activate: Box::new(|t: &mut Self| show_window(&t.ctx)),
@@ -321,7 +338,9 @@ impl ksni::Tray for Tray {
                 label: "Quit Waypoint".into(),
                 activate: Box::new(|t: &mut Self| {
                     let ctx = t.ctx.clone();
-                    detach(&t.monitor, move |m| quit(&ctx, m));
+                    if let Some(m) = t.monitor.upgrade() {
+                        std::thread::spawn(move || quit(&ctx, &m));
+                    }
                 }),
                 ..Default::default()
             }
@@ -334,7 +353,11 @@ impl ksni::Tray for Tray {
 #[cfg(not(windows))]
 fn detach(monitor: &Weak<Monitor>, f: impl FnOnce(&Arc<Monitor>) + Send + 'static) {
     if let Some(m) = monitor.upgrade() {
-        std::thread::spawn(move || f(&m));
+        std::thread::spawn(move || {
+            if !ui_locked() {
+                f(&m);
+            }
+        });
     }
 }
 

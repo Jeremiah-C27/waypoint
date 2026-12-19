@@ -1,0 +1,91 @@
+name: Desktop checks
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo bash distribution/setup-vm.sh
+      - name: Windows build tools
+        if: runner.os == 'Windows'
+        run: |
+          choco install nsis nasm -y --no-progress
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+      - name: Packaging tests
+        shell: bash
+        run: |
+          command -v makensis
+          python distribution/windows/test_build.py
+          python distribution/tests/test_release.py
+      - name: Native helper tests
+        shell: bash
+        run: |
+          for dir in tools/waypoint-{ipmi,lbfo,tailnets,teleport}; do
+            (
+              cd "$dir"
+              go test -mod=readonly ./...
+              go vet -mod=readonly ./...
+              go mod verify
+            )
+          done
+      - name: Desktop tests
+        shell: bash
+        run: |
+          cargo fmt --check -p waypoint
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo test --locked --no-default-features --bin waypoint
+          git diff --exit-code -- Cargo.lock 'tools/*/go.*'
+      - name: Linux package and repository tests
+        if: runner.os == 'Linux'
+        run: |
+          distribution/tests/installer.sh
+          sudo bash packaging/test.sh
+          sudo bash distribution/repository/test.sh
+          distribution/build.sh . target/ci-build
+          distribution/stage-local.sh target/ci-build target/ci-site
+          (cd target/ci-site && sha256sum -c SHA256SUMS)
+      - name: Windows setup and uninstall
+        if: runner.os == 'Windows'
+        env:
+          WAYPOINT_RUNNER: ${{ runner.environment }}
+        run: |
+          python scripts/build-desktop.py windows --out target/ci-build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          python distribution/windows/build.py "target/ci-build/Waypoint-$version-windows-x64.zip" "distribution/notes/$version.txt" target/windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./distribution/tests/windows.ps1 -Version $version

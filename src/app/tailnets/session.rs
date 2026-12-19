@@ -49,6 +49,8 @@ pub struct Link {
 #[derive(Deserialize)]
 #[serde(untagged, rename_all_fields = "PascalCase")]
 pub enum Event {
+    #[serde(skip)]
+    Crashed,
     Inventory {
         inventory: String,
         router: String,
@@ -328,9 +330,12 @@ fn run(
     if !matches!(child.try_wait(), Ok(Some(_))) {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    let exited_badly = child.wait().is_ok_and(|status| !status.success());
     let _ = reader.join();
     if requested {
+        Ok(())
+    } else if exited_badly {
+        let _ = tx.send(Event::Crashed);
         Ok(())
     } else {
         Err("The Tailscale helper stopped. Reconnect this account.")

@@ -2,9 +2,27 @@
 
 Waypoint is a desktop app for Windows and Linux. Check the route to a server, switch Tailscale accounts, find the switch port for a cable, watch port traffic and manage servers over IPMI.
 
+## 0.3.0 preview
+
+I recommend keeping Waypoint in a private personal repository while the desktop app has its own releases. Move it to AstraRMM when the team owns support, signing and distribution. Keep credentials, device inventories and customer-specific test data out of Git.
+
+- **Wi-Fi** follows the first connected radio. Leave the page to pause sampling. Windows uses English netsh output. Linux uses iw or cached NetworkManager data. Missing driver readings remain blank.
+- **Monitoring** uses existing checks, traffic, switch and relay data. Optional history stores 24 hours of minute summaries and up to 256 events. The last minute can be lost on exit.
+- **Ctrl+K** finds UniFi sites, devices and parallel accounts. **Diagnostics → Destination** shows VPN matches alongside the system route. An account advertising a subnet does not guarantee an OS route.
+- **Settings → Repair Waypoint networking** stops temporary links across parallel accounts. It leaves other VPNs alone. An opted-in account can restart once after a helper crash. Temporary links require explicit reopening.
+- **Settings → Encrypt with OS keyring** migrates supported JSON profiles and inventory one way. Close other copies and back up data securely before enabling. Older builds cannot read migrated files. Keep the original OS keyring. General preferences and Go-managed bookmarks are outside this migration.
+- **Ctrl+Shift+L** locks an enabled privacy screen. See the [lock setup guide](src/app/lock/README.md). Use the OS lock when leaving your desk. Monitoring and tunnels continue while Waypoint is locked.
+- **Settings** offers a local credential review reminder and a copyable diagnostic summary with aggregate counts. The reminder does not rotate credentials.
+
+### Release criteria
+
+Keep 1.0 gated on native Windows and Linux install, upgrade, rollback and uninstall tests, real interface changes and sleep recovery, physical radio and switch validation, live route isolation between overlapping accounts, signing with release keys and independent review. Test a previous build only with a compatible pre-migration configuration. Schedule the 72-hour soak separately.
+
+On a disposable Linux X11 session use scripts/measure-desktop.sh with WAYPOINT_DISPOSABLE_VM=1 and the extracted executable path. It measures window visibility and 10 seconds of idle application process CPU and memory with automatic checks disabled. Record renderer, hardware, and helper load separately. Goals are under 300 ms to visible, 16 ms interaction, 50 ms navigation and 10k search, 100 MiB idle RSS and 1% of one core. Track cold launches separately from repeated starts.
+
 ## Get started
 
-- **Windows x64** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.2.25.exe`. Keep all four helper executables and `wintun.dll` alongside it.
+- **Windows x64** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.3.0.exe`. Keep all four helper executables and `wintun.dll` alongside it.
 - **Linux x64** — Extract the tar.gz or tar.xz archive. Open `waypoint` in the versioned folder and keep `waypoint-tailnets`, `waypoint-ipmi` and `waypoint-teleport` alongside it.
 - **Check which copy is running.** The version is beside Waypoint in the sidebar. Settings shows the full path. If another startup command is saved, choose **Use this copy** to start this build at sign-in. Existing startup settings stay unchanged until you choose to update them.
 - **Find the new tools.** Home opens **UniFi port map** and **VLANs & LACP** directly. Use **Teaming & VLANs** for local interfaces and **UniFi Teleport** to sign in and manage sites.

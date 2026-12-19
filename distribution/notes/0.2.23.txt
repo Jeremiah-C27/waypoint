@@ -1,0 +1,5 @@
+Install Waypoint and its companion tools together. Linux packages include a desktop launcher and Windows Setup installs for the current user.
+
+Review changes before upgrading. Builds connected to a release site show new versions under Settings and let you defer the reminder. Waypoint does not install updates on its own.
+
+Quit Waypoint with Ctrl+Q before upgrading. When moving from a portable copy, check the sign-in shortcut in Settings.

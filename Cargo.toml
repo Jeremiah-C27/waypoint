@@ -1,6 +1,6 @@
 [package]
 name = "waypoint"
-version = "0.2.25"
+version = "0.3.0"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -10,6 +10,7 @@ default = ["dev-vault"]
 dev-vault = ["dep:astra-kms-core", "dep:astra-kms-streaming", "dep:rusqlite"]
 
 [dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 astra-kms-core = { optional = true, path = "vendor/crates/astra-kms-core" }
 astra-kms-streaming = { optional = true, path = "vendor/crates/astra-kms-streaming" }
 eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }

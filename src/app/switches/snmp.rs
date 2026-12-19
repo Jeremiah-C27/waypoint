@@ -240,6 +240,25 @@ impl Panel {
         }
     }
 
+    pub(super) fn health(&self) -> Option<super::Health> {
+        let state = self.watch.as_ref()?.status();
+        if state.stopped || state.last_poll.is_none() {
+            return None;
+        }
+        let affected = state
+            .ports
+            .iter()
+            .filter(|port| port.delta.as_ref().is_some_and(|delta| delta.has_loss()))
+            .count();
+        Some(if affected > 0 {
+            super::Health::Loss(affected)
+        } else if state.needs_attention() {
+            super::Health::Attention
+        } else {
+            super::Health::Healthy
+        })
+    }
+
     pub(super) fn summary(&self) -> Option<(&'static str, Color32)> {
         let watch = self.watch.as_ref()?;
         let state = watch.status();

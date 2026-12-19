@@ -1,0 +1,5 @@
+Waypoint 0.3.0 adds Wi-Fi analytics and background monitoring. Review network status before changing VPN connections or applying private routes.
+
+Quit Waypoint with Ctrl+Q before upgrading. Extract a portable build into a new directory and keep all companion files together. Check your sign-in shortcut in Settings if you moved Waypoint.
+
+Release packages check all helper fingerprints. Waypoint never installs application updates automatically.

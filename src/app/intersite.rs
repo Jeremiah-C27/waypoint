@@ -27,7 +27,7 @@ struct Run {
 }
 enum Event {
     Sample(Reading),
-    Test(String),
+    Test(String, Option<f32>),
     Done(&'static str),
 }
 
@@ -156,8 +156,10 @@ impl Panel {
                 };
                 if test {
                     let measured = intersite::benchmark(addr, reverse, limit, current);
+                    let mut mbps = None;
                     let msg = match measured {
                         Ok(rate) if current() => {
+                            mbps = Some(rate.mbps as f32);
                             let retries = rate
                                 .retries
                                 .map(|n| format!(" · {n} retransmits"))
@@ -168,10 +170,13 @@ impl Panel {
                         Err(problem) if current() => problem.to_owned(),
                         _ => "Stopped or network changed.".into(),
                     };
-                    let _ = send.send(Event::Test(format!(
-                        "{} · {addr} · {direction} · {limit} Mb/s target · {msg}",
-                        stamp(SystemTime::now())
-                    )));
+                    let _ = send.send(Event::Test(
+                        format!(
+                            "{} · {addr} · {direction} · {limit} Mb/s target · {msg}",
+                            stamp(SystemTime::now())
+                        ),
+                        mbps,
+                    ));
                     return;
                 }
                 let until = Instant::now() + Duration::from_secs(u64::from(minutes) * 60);
@@ -219,13 +224,23 @@ impl Panel {
         Ok(())
     }
 
-    fn tick(&mut self, ui: &Ui) {
+    pub(super) fn tick(&mut self, ctx: &Context, history: &mut history::Panel) {
         if let Some(run) = &self.running {
-            ui.ctx().request_repaint_after(Duration::from_millis(350));
+            ctx.request_repaint_after(Duration::from_millis(350));
             loop {
                 match run.updates.try_recv() {
-                    Ok(Event::Sample(r)) => self.samples.push(r),
-                    Ok(Event::Test(msg)) => {
+                    Ok(Event::Sample(r)) => {
+                        history.inter_site(
+                            r.at,
+                            r.result.ok(),
+                            self.samples.last().map(|last| last.result.is_ok()),
+                        );
+                        self.samples.push(r);
+                    }
+                    Ok(Event::Test(msg, rate)) => {
+                        if let Some(rate) = rate {
+                            history.benchmark(rate);
+                        }
                         self.results.push_front(msg);
                         self.results.truncate(10);
                         self.running = None;
@@ -248,7 +263,6 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, m: &Arc<Monitor>, enabled: bool) {
-        self.tick(ui);
         if self.minutes == 0 {
             self.minutes = 15;
             self.service = "443".into();

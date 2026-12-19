@@ -91,7 +91,7 @@ func TestConcurrentTailnets(t *testing.T) {
 			if !id.accept(st) {
 				t.Fatal("running test account has no usable identity")
 			}
-			if a, e := resolve(st, target.String()); e == nil && client.Sys().Dialer.Get().UseNetstackForIP(a) {
+			if a, e := resolve(st, target.String()); e == nil && client.Sys().Dialer.Get().UseNetstackForIP(a.addr) {
 				break
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -243,7 +243,9 @@ func TestShortcutWithdrawal(t *testing.T) {
 	peer := &ipnstate.PeerStatus{TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}, PrimaryRoutes: &routes}
 	st := &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}
 	for _, service := range []string{"Proxmox", "SNMP", "Windows"} {
+		st.BackendState = "Running"
 		f := forward{Target: "10.2.1.2", Service: service}
+		f.path, _ = resolve(st, f.Target)
 		peer.PrimaryRoutes = &routes
 		if !f.available(st) {
 			t.Fatal(service)
@@ -256,6 +258,104 @@ func TestShortcutWithdrawal(t *testing.T) {
 		f.healthy = func() bool { return false }
 		if f.available(st) {
 			t.Fatal("conflicting", service)
+		}
+	}
+}
+
+// Two independent accounts can advertise the same subnet. Exercise interrupted
+// setup, failover, withdrawal, repeat repair and replacement without touching a
+// system routing table, network or real account.
+func TestRouteLifecycle1000Cycles(t *testing.T) {
+	ip := netip.MustParseAddr("10.2.1.4")
+	makeRoutes := func(cidrs ...string) *views.Slice[netip.Prefix] {
+		var values []netip.Prefix
+		for _, cidr := range cidrs {
+			values = append(values, netip.MustParsePrefix(cidr))
+		}
+		view := views.SliceOf(values)
+		return &view
+	}
+	original := makeRoutes("10.0.0.0/8", "10.2.1.0/24")
+	broad := makeRoutes("10.0.0.0/8")
+	narrow := makeRoutes("10.2.1.4/32", "10.2.1.0/24")
+	first := &ipnstate.PeerStatus{ID: "first", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}
+	backup := &ipnstate.PeerStatus{ID: "backup", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2")}}
+	st := &ipnstate.Status{
+		BackendState:   "Running",
+		Self:           &ipnstate.PeerStatus{ID: "self"},
+		CurrentTailnet: &ipnstate.TailnetStatus{StableID: "one"},
+		Peer:           map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): first, key.NewNode().Public(): backup},
+	}
+	for cycle := 0; cycle < 1000; cycle++ {
+		first.PrimaryRoutes = original
+		backup.PrimaryRoutes = nil
+		var pin identity
+		if !pin.accept(st) {
+			t.Fatal("pin")
+		}
+		path, err := resolve(st, ip.String())
+		if err != nil || path.subnet.Bits() != 24 {
+			t.Fatal("incorrect initial route", cycle)
+		}
+		stopped, closed := 0, 0
+		links := map[uint16]*forward{}
+		for index, service := range []string{"Windows", "Proxmox", "SNMP"} {
+			ctx, cancel := context.WithCancel(context.Background())
+			links[uint16(index+1)] = &forward{path: path, Service: service, Target: ip.String(), done: ctx.Done(), stop: func() { stopped++; cancel() }}
+		}
+		route := links[1]
+		first.PrimaryRoutes = broad
+		backup.PrimaryRoutes = original
+		if !route.available(st) {
+			t.Fatal("equal prefix failover", cycle)
+		}
+		backup.PrimaryRoutes = nil
+		if route.available(st) {
+			t.Fatal("broader fallback", cycle)
+		}
+		backup.PrimaryRoutes = narrow
+		if route.available(st) {
+			t.Fatal("more specific replacement", cycle)
+		}
+		backup.PrimaryRoutes = original
+		st.BackendState = "Stopped"
+		if route.available(st) || route.available(nil) {
+			t.Fatal("interruption", cycle)
+		}
+		st.BackendState = "Running"
+		st.CurrentTailnet.StableID = "two"
+		if pin.accept(st) {
+			t.Fatal("wrong account", cycle)
+		}
+		st.CurrentTailnet.StableID = "one"
+		notify := func(_ uint16) {
+			if stopped != 3 {
+				t.Fatal("reported before cleanup", cycle)
+			}
+			closed++
+		}
+		closeLinks(links, notify)
+		closeLinks(links, notify)
+		if len(links) != 0 || route.available(st) || stopped != 3 || closed != 3 {
+			t.Fatal("leaked or repeated cleanup", cycle)
+		}
+	}
+}
+
+func TestPeerReplacementAndPrivateRouteBounds(t *testing.T) {
+	peer := &ipnstate.PeerStatus{ID: "old", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}
+	st := &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}
+	path, err := resolve(st, "100.64.0.1")
+	if err != nil || !path.valid(st) {
+		t.Fatal("peer rejected")
+	}
+	peer.ID = "new"
+	if path.valid(st) {
+		t.Fatal("different device acquired old peer IP")
+	}
+	for _, cidr := range []string{"10.0.0.0/7", "192.168.0.0/15", "172.16.0.0/11", "0.0.0.0/0", "10.1.2.3/16"} {
+		if privateRoute(netip.MustParsePrefix(cidr)) {
+			t.Fatal("invalid route", cidr)
 		}
 	}
 }

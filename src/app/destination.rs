@@ -431,6 +431,13 @@ impl Desktop {
         let mut previous = d.history.iter().filter(|item| item.target == target);
         if let Some(observation) = previous.next() {
             render(ui, observation, previous.find(|p| p.success()), v.revision);
+            if observation.revision == v.revision
+                && let Ok(report) = &observation.result
+            {
+                for path in &report.paths {
+                    Self::route_context(ui, path.address, &self.tailnets, &self.teleport);
+                }
+            }
         }
         if !d.history.is_empty()
             && Button::ghost("Clear destination history")

@@ -55,6 +55,7 @@ if [[ -n $helpers ]]; then
 else
     install -Dm755 "$binary" "pkg/usr/bin/$name"
 fi
+install -Dm644 "$assets/../src/app/lock/com.astra.waypoint.unlock.policy" "pkg/usr/share/polkit-1/actions/com.astra.waypoint.unlock.policy"
 install -Dm644 "$assets/$name.desktop" "pkg/usr/share/applications/$name.desktop"
 install -Dm644 "$assets/$name.svg" "pkg/usr/share/icons/hicolor/scalable/apps/$name.svg"
 mkdir -p "pkg/usr/share/doc/$name"
@@ -102,6 +103,7 @@ $(sed 's/%/%%/g' "$notes")
 cp -a "%{_topdir}/pkg/usr" "%{buildroot}/"
 
 %files
+/usr/share/polkit-1/actions/com.astra.waypoint.unlock.policy
 /usr/bin/$name
 $rpm_helpers
 /usr/share/applications/$name.desktop

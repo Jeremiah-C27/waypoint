@@ -22,6 +22,8 @@ struct Profile {
 #[derive(Default)]
 struct Node {
     session: Option<Session>,
+    crashed: bool,
+    retried: bool,
     status: Status,
     links: Vec<Link>,
     problem: String,
@@ -96,17 +98,33 @@ impl Node {
             false
         }
     }
-    fn tick(&mut self) {
+    fn can_restart(&self, auto: bool) -> bool {
+        self.crashed && self.running() && auto && !self.retried
+    }
+    fn tick(&mut self, profile: &Profile, ctx: &Context) {
         while let Some(s) = &self.session {
             match s.events.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(_) => {
+                    // Retry only a crashed, previously running, opted-in helper once.
+                    // Never replay temporary routes or commands into the new process.
+                    let recover = self.can_restart(profile.auto);
                     self.disconnect();
                     self.session = None;
                     self.links.clear();
+                    if recover {
+                        self.connect(&profile.id, ctx);
+                        self.retried = true;
+                        self.problem =
+                            "Restarting account. Reopen temporary links once connected.".into();
+                    }
                     break;
                 }
                 Ok(_) if s.writer.is_none() => continue,
+                Ok(Event::Crashed) => {
+                    self.crashed = true;
+                    self.problem = "The Tailscale helper stopped. Reconnect this account.".into();
+                }
                 Ok(Event::Error { error }) => {
                     if self.problem.is_empty() {
                         self.problem = error
@@ -130,6 +148,13 @@ impl Node {
                     }
                     if st.state == "Running" && self.status.state != "Running" {
                         self.problem.clear();
+                    }
+                    if self.inventory.as_ref().is_some_and(|snapshot| {
+                        !st.peers.iter().any(|peer| {
+                            peer.ip == snapshot.router && peer.routes.contains(&snapshot.network)
+                        })
+                    }) {
+                        self.inventory = None;
                     }
                     self.status = st;
                 }
@@ -185,7 +210,7 @@ pub(super) struct Panel {
     service: usize,
     port: u16,
     confirm: String,
-    route_confirm: Option<(String, std::net::Ipv4Addr)>,
+    route_confirm: Option<(String, std::net::Ipv4Addr, String)>,
     error: String,
     invalid: bool,
     removing: Job<(String, Result<(), &'static str>)>,
@@ -208,6 +233,62 @@ fn valid(profiles: &[Profile]) -> bool {
 }
 
 impl Panel {
+    pub(super) fn stop_links(&mut self) {
+        for node in self.nodes.values_mut().filter(|node| node.running()) {
+            node.send(json!({"op":"close_all"}));
+        }
+        self.route_confirm = None;
+    }
+
+    fn running_profiles(&self) -> impl Iterator<Item = (&Profile, &Node)> {
+        self.profiles.iter().filter_map(|profile| {
+            self.nodes
+                .get(&profile.id)
+                .filter(|node| node.running())
+                .map(|node| (profile, node))
+        })
+    }
+
+    pub(super) fn route_views(&self) -> Vec<(String, String, String, bool)> {
+        let mut rows = Vec::new();
+        for (profile, node) in self.running_profiles() {
+            for peer in &node.status.peers {
+                let router = if peer.name.is_empty() {
+                    &peer.ip
+                } else {
+                    &peer.name
+                };
+                for route in &peer.routes {
+                    rows.push((
+                        profile.name.clone(),
+                        router.clone(),
+                        route.clone(),
+                        peer.online,
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    pub(super) fn relayed_peers(&self) -> usize {
+        self.running_profiles()
+            .flat_map(|(_, node)| &node.status.peers)
+            .filter(|peer| peer.path.contains("DERP") || peer.path.contains("relay"))
+            .count()
+    }
+
+    pub(super) fn windows_routes(&self) -> impl Iterator<Item = (&str, std::net::IpAddr)> {
+        self.profiles.iter().flat_map(|profile| {
+            self.nodes
+                .get(&profile.id)
+                .into_iter()
+                .flat_map(|node| &node.links)
+                .filter(|link| link.service == "Windows")
+                .map(move |link| (profile.name.as_str(), link.target))
+        })
+    }
+
     pub fn new(ctx: &Context) -> Self {
         let mut panel = Self {
             port: 8006,
@@ -264,6 +345,19 @@ impl Panel {
         self.error.clear();
         true
     }
+    pub(super) fn searchable(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.profiles
+            .iter()
+            .map(|p| (p.id.as_str(), p.name.as_str()))
+    }
+
+    pub(super) fn open_profile(&mut self, id: &str) {
+        if self.profiles.iter().any(|p| p.id == id) {
+            self.parallel = true;
+            self.select(id);
+        }
+    }
+
     fn select(&mut self, id: &str) {
         if let Some(n) = self.nodes.get_mut(&self.selected) {
             n.inventory = None;
@@ -337,8 +431,10 @@ impl Panel {
         if self.removing.busy() || self.migration.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        for n in self.nodes.values_mut() {
-            n.tick()
+        for profile in &self.profiles {
+            if let Some(node) = self.nodes.get_mut(&profile.id) {
+                node.tick(profile, ctx);
+            }
         }
         if !self.nodes.get(&self.selected).is_some_and(Node::running) {
             self.target.clear();
@@ -815,8 +911,9 @@ impl Panel {
                     {
                         let service = SERVICES[self.service].0;
                         let target = self.target.trim();
+                        let subnet = target.parse().ok().and_then(|ip| hosts::route(&n.status,ip)).map(|(cidr,_)|cidr);
                         n.send(
-                            json!({"op":"open","target":target,"service":service,"port":self.port}),
+                            json!({"op":"open","target":target,"service":service,"port":self.port,"subnet":subnet}),
                         );
                     }
                 });
@@ -847,11 +944,11 @@ impl Panel {
                 } else if !can_open && !self.target.trim().is_empty() {
                     description(ui, "No matching route in the selected subnet.");
                 }
-                if self
-                    .route_confirm
-                    .as_ref()
-                    .is_some_and(|(id, a)| id != &p.id || Some(*a) != host)
-                {
+                if self.route_confirm.as_ref().is_some_and(|(id, a, subnet)| {
+                    id != &p.id
+                        || Some(*a) != host
+                        || hosts::route(&n.status, *a).is_none_or(|(route, _)| route != subnet)
+                }) {
                     self.route_confirm = None;
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -867,8 +964,9 @@ impl Panel {
                         .clicked()
                         && let Some(ip) = host
                     {
+                        let subnet = hosts::route(&n.status, ip).map(|(cidr, _)| cidr);
                         let ip = ip.to_string();
-                        if n.send(json!({"op":"icmp","target":ip})) {
+                        if n.send(json!({"op":"icmp","target":ip,"subnet":subnet})) {
                             self.mode = ViewMode::Traffic;
                             n.watch = ip;
                             n.latency.clear();
@@ -881,11 +979,12 @@ impl Panel {
                             .show(ui)
                             .clicked()
                         && let Some(ip) = host
+                        && let Some((subnet, _)) = hosts::route(&n.status, ip)
                     {
-                        self.route_confirm = Some((p.id.clone(), ip));
+                        self.route_confirm = Some((p.id.clone(), ip, subnet.to_owned()));
                     }
                 });
-                if let Some((_, ip)) = self.route_confirm.clone() {
+                if let Some((_, ip, subnet)) = self.route_confirm.clone() {
                     let warning = format!(
                         "Route {ip}/32 through {} for all programs on this PC? Requires administrator access. TCP and ping only. Other protocols to this IP will be unavailable until you remove the route.",
                         p.name
@@ -893,7 +992,7 @@ impl Panel {
                     banner(ui, WARNING, &warning);
                     ui.horizontal(|ui| {
                         if Button::primary("Add host route").show(ui).clicked() {
-                            n.send(json!({"op":"open","service":"Windows","target":ip}));
+                            n.send(json!({"op":"open","service":"Windows","target":ip,"subnet":subnet}));
                             self.route_confirm = None;
                         }
                         if Button::ghost("Cancel").show(ui).clicked() {
@@ -1193,6 +1292,68 @@ mod tests {
         p.id = "../test".into();
         assert!(!valid(&[p]));
     }
+    #[test]
+    fn helper_restart_requires_opt_in_and_stops_after_one_try() {
+        let mut n = Node {
+            session: Some(Session::fixture()),
+            status: Status {
+                state: "Running".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!n.can_restart(true));
+        n.crashed = true;
+        assert!(!n.can_restart(false));
+        assert!(n.can_restart(true));
+        n.retried = true;
+        assert!(!n.can_restart(true));
+        n.retried = false;
+        n.disconnect();
+        assert!(!n.can_restart(true));
+    }
+
+    #[test]
+    fn repair_sends_one_command_and_waits_for_link_acknowledgement() {
+        let mut panel = Panel::default();
+        let mut session = Session::fixture();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        session.writer = Some(tx);
+        let profile = Profile {
+            id: "a".repeat(32),
+            name: "office".into(),
+            auto: false,
+            hosts: vec![],
+        };
+        let ip = "10.20.0.2".parse::<std::net::IpAddr>().unwrap();
+        panel.nodes.insert(
+            profile.id.clone(),
+            Node {
+                session: Some(session),
+                status: Status {
+                    state: "Running".into(),
+                    ..Default::default()
+                },
+                links: vec![Link {
+                    service: "Windows".into(),
+                    local: 1,
+                    target: ip,
+                    port: 8006,
+                }],
+                ..Default::default()
+            },
+        );
+        panel.profiles.push(profile);
+        panel.stop_links();
+        assert_eq!(panel.windows_routes().next(), Some(("office", ip)));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rx.try_recv().unwrap()).unwrap(),
+            json!({"op":"close_all"})
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(panel.connected(), 1);
+    }
+
     #[test]
     fn disconnect_resets_charts() {
         let mut n = Node {

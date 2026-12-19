@@ -1,0 +1,451 @@
+//! Encrypt the local JSON profiles and inventory with a per-user OS keyring key.
+//! A durable pending marker makes migration resumable after a crash. Once marked,
+//! all writers require the verified key, including other running Waypoint copies.
+use super::config_dir;
+use aes_gcm::{
+    Aes256Gcm, KeyInit,
+    aead::{Aead, Payload},
+};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::Path,
+    sync::{Mutex, OnceLock, mpsc},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+type Bytes = Zeroizing<Vec<u8>>;
+const MARKER: &str = ".inventory-encryption-v1";
+const HEADER: &[u8] = b"WPMETA01";
+const MAX: usize = 24 * 1024 * 1024;
+const OVERHEAD: usize = 8 + 12 + 16;
+const LOCKED: &str =
+    "Cannot unlock protected profiles. Unlock your system keyring and restart Waypoint.";
+const INVALID: &str =
+    "Cannot verify local inventory. Check the file and its original keyring before retrying.";
+const BUSY: &str = "Another inventory update is in progress. Try saving again.";
+
+static KEY: OnceLock<Result<Bytes, String>> = OnceLock::new();
+static STARTUP: Mutex<Option<mpsc::Receiver<Result<Bytes, String>>>> = Mutex::new(None);
+static STATUS: Mutex<State> = Mutex::new(State::Off);
+enum State {
+    Off,
+    Busy,
+    Enabled,
+    Error(String),
+}
+
+fn managed(file: &str) -> bool {
+    matches!(
+        file,
+        "ipmi-servers.json"
+            | "destinations.json"
+            | "tailnets.json"
+            | "wifiman-app.json"
+            | "history-v1.json"
+    ) || file
+        .strip_suffix(".json")
+        .and_then(|s| {
+            s.strip_prefix("unifi-inventory-")
+                .or_else(|| s.strip_prefix("unifi-"))
+        })
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn seal(key: &[u8], file: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| LOCKED)?;
+    let mut nonce = [0_u8; 12];
+    getrandom::fill(&mut nonce).map_err(|_| "Cannot obtain secure randomness.")?;
+    let ciphertext = cipher
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg: raw,
+                aad: file.as_bytes(),
+            },
+        )
+        .map_err(|_| INVALID)?;
+    Ok([HEADER, &nonce, &ciphertext].concat())
+}
+
+fn open(key: &[u8], file: &str, data: &[u8]) -> Result<Bytes, String> {
+    let body = data.strip_prefix(HEADER).ok_or(INVALID)?;
+    let (nonce, ciphertext) = body.split_at_checked(12).ok_or(INVALID)?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| LOCKED)?;
+    let nonce: [u8; 12] = nonce.try_into().map_err(|_| INVALID)?;
+    cipher
+        .decrypt(
+            &nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad: file.as_bytes(),
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| INVALID.into())
+}
+
+fn read(path: &Path, max: usize) -> Result<Option<Bytes>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) => m,
+    };
+    if !meta.is_file() || meta.len() > max as u64 {
+        return Err(INVALID.into());
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    File::open(path)
+        .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut buf))
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max {
+        return Err(INVALID.into());
+    }
+    Ok(Some(buf))
+}
+
+fn write(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    tmp.persist(dir.join(file)).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn lock(dir: &Path, name: &str) -> Result<File, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|_| BUSY)?;
+    Ok(lock)
+}
+
+fn pending(marker: &[u8], key: &[u8]) -> Result<bool, String> {
+    match open(key, MARKER, marker)?.as_slice() {
+        b"pending" => Ok(true),
+        b"complete" => Ok(false),
+        _ => Err(INVALID.into()),
+    }
+}
+
+fn migrate(dir: &Path, key: &[u8]) -> Result<(), String> {
+    let _guard = lock(dir, ".inventory.lock")?;
+    match read(&dir.join(MARKER), 64)? {
+        None => write(dir, MARKER, &seal(key, MARKER, b"pending")?)?,
+        Some(marker) if !pending(&marker, key)? => return Ok(()),
+        _ => {}
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let Some(file) = name.to_str().filter(|s| managed(s)) else {
+            continue;
+        };
+        let bytes = read(&dir.join(file), MAX + OVERHEAD)?.ok_or(INVALID)?;
+        if bytes.starts_with(HEADER) {
+            open(key, file, &bytes)?;
+        } else {
+            if bytes.len() > MAX {
+                return Err(INVALID.into());
+            }
+            write(dir, file, &seal(key, file, &bytes)?)?;
+        }
+    }
+    write(dir, MARKER, &seal(key, MARKER, b"complete")?)
+}
+
+fn keyring_key(create: bool) -> Result<Bytes, String> {
+    let entry =
+        keyring::Entry::new("com.astra.waypoint.metadata.v1", "local").map_err(|_| LOCKED)?;
+    match entry.get_secret() {
+        Ok(value) => {
+            let key = Zeroizing::new(value);
+            if key.len() != 32 {
+                return Err(LOCKED.into());
+            }
+            Ok(key)
+        }
+        Err(keyring::Error::NoEntry) if create => {
+            let mut key = Zeroizing::new(vec![0u8; 32]);
+            getrandom::fill(&mut key).map_err(|_| LOCKED)?;
+            entry.set_secret(&key).map_err(|_| LOCKED)?;
+            let check = Zeroizing::new(entry.get_secret().map_err(|_| LOCKED)?);
+            if check != key {
+                return Err(LOCKED.into());
+            }
+            Ok(key)
+        }
+        _ => Err(LOCKED.into()),
+    }
+}
+
+fn set_result(result: Result<(), String>) {
+    *STATUS.lock().unwrap() = match result {
+        Ok(()) => State::Enabled,
+        Err(e) => State::Error(e),
+    };
+}
+
+// Prewarm before window creation. Only the first protected startup read can
+// wait, bounded even when a Linux keyring prompt is left unanswered.
+pub fn prepare() {
+    let Some(dir) = config_dir() else { return };
+    let marker = match read(&dir.join(MARKER), 64) {
+        Ok(None) => return,
+        Err(e) => return set_result(Err(e)),
+        Ok(Some(marker)) => marker,
+    };
+    let (tx, rx) = mpsc::channel();
+    *STARTUP.lock().unwrap() = Some(rx);
+    *STATUS.lock().unwrap() = State::Busy;
+    std::thread::spawn(move || {
+        let result = keyring_key(false).and_then(|k| pending(&marker, &k).map(|_| k));
+        let _ = tx.send(result);
+        set_result(active_key().and_then(|k| {
+            if pending(&marker, k)? {
+                migrate(&dir, k)?
+            }
+            Ok(())
+        }));
+    });
+}
+
+fn active_key() -> Result<&'static [u8], String> {
+    KEY.get_or_init(|| {
+        STARTUP
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(LOCKED)?
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| LOCKED)?
+    })
+    .as_ref()
+    .map(|v| v.as_slice())
+    .map_err(Clone::clone)
+}
+
+fn enable() -> Result<(), String> {
+    let dir = config_dir().ok_or("No configuration directory")?;
+    let _guard = lock(&dir, ".inventory-enable.lock")?;
+    let key = keyring_key(read(&dir.join(MARKER), 64)?.is_none())?;
+    KEY.set(Ok(key)).map_err(|_| LOCKED)?;
+    migrate(&dir, active_key()?)
+}
+
+pub fn settings(ui: &mut eframe::egui::Ui) {
+    let mut status = STATUS.lock().unwrap();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Local inventory").on_hover_text(
+            "IPMI profiles, destinations, Tailscale profiles, WiFiman path, monitoring history and UniFi inventory"
+        );
+        match &*status {
+            State::Off => {
+                if crate::widgets::Button::new("Encrypt with OS keyring").show(ui).clicked() {
+                    *status = State::Busy;
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        set_result(enable());
+                        ctx.request_repaint();
+                    });
+                }
+            }
+            State::Busy => { ui.spinner(); ui.label("Preparing local inventory…"); }
+            State::Enabled => { ui.label("Encrypted with AES-256-GCM"); }
+            State::Error(e) => {
+                ui.colored_label(crate::theme::WARNING, format!("Protection incomplete. Some files may remain unencrypted. {e} Restart to retry."));
+            }
+        }
+    });
+    if matches!(*status, State::Off) {
+        ui.colored_label(crate::theme::TEXT_2,
+            "One-way migration. Older builds cannot read these files. Losing your keyring means losing access to encrypted data.");
+    }
+}
+
+fn protection(dir: &Path) -> Result<Option<(&'static [u8], bool)>, String> {
+    match read(&dir.join(MARKER), 64)? {
+        None if KEY.get().is_some() => Err(INVALID.into()),
+        None => Ok(None),
+        Some(marker) => {
+            let key = active_key()?;
+            Ok(Some((key, pending(&marker, key)?)))
+        }
+    }
+}
+
+fn decode(file: &str, bytes: Bytes, mode: Option<(&[u8], bool)>) -> Result<Bytes, String> {
+    match mode {
+        Some((key, _)) if bytes.starts_with(HEADER) => open(key, file, &bytes),
+        Some((_, false)) => Err(INVALID.into()),
+        _ if bytes.starts_with(HEADER) || bytes.len() > MAX => Err(INVALID.into()),
+        _ => Ok(bytes),
+    }
+}
+
+pub fn load_json<T: serde::de::DeserializeOwned + Default>(file: &str) -> Result<T, String> {
+    let dir = config_dir().ok_or("No configuration directory")?;
+    let mode = protection(&dir)?;
+    let Some(bytes) = read(&dir.join(file), MAX + OVERHEAD)? else {
+        return Ok(T::default());
+    };
+    let raw = decode(file, bytes, mode)?;
+    serde_json::from_slice(&raw)
+        .map_err(|_| format!("Cannot read {file}. Check its format before saving changes."))
+}
+
+pub fn save_json<T: serde::Serialize + ?Sized>(file: &str, data: &T) -> Result<(), String> {
+    let dir = config_dir().ok_or("No configuration directory")?;
+    let raw = Zeroizing::new(serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?);
+    if raw.len() > MAX {
+        return Err(INVALID.into());
+    }
+    let _guard = lock(&dir, ".inventory.lock")?;
+    if let Some((key, _)) = protection(&dir)? {
+        return write(&dir, file, &seal(key, file, &raw)?);
+    }
+    // A missing marker must never turn an encrypted file into a plaintext save.
+    let path = dir.join(file);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err(INVALID.into()),
+        Ok(meta) if meta.len() >= HEADER.len() as u64 => {
+            let mut prefix = [0; 8];
+            File::open(path)
+                .and_then(|mut f| f.read_exact(&mut prefix))
+                .map_err(|e| e.to_string())?;
+            if prefix == HEADER {
+                return Err(INVALID.into());
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    write(&dir, file, &raw)
+}
+
+pub fn remove_inventory(file: &str) -> Result<(), String> {
+    let dir = config_dir().ok_or("No configuration directory")?;
+    let _guard = lock(&dir, ".inventory.lock")?;
+    protection(&dir)?;
+    match fs::remove_file(dir.join(file)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const KEY_BYTES: [u8; 32] = [91; 32];
+    const FILE: &str = "tailnets.json";
+    const RAW: &[u8] = br#"[{"name":"lab-site-private"}]"#;
+
+    #[test]
+    fn committed_protection_rejects_plaintext_and_missing_keys() {
+        let plain = Zeroizing::new(RAW.to_vec());
+        assert!(decode(FILE, plain.clone(), Some((&KEY_BYTES, false))).is_err());
+        assert_eq!(
+            decode(FILE, plain.clone(), Some((&KEY_BYTES, true))).unwrap(),
+            plain
+        );
+        let sealed = Zeroizing::new(seal(&KEY_BYTES, FILE, RAW).unwrap());
+        assert!(decode(FILE, sealed.clone(), None).is_err());
+        assert_eq!(
+            decode(FILE, sealed, Some((&KEY_BYTES, false))).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn authenticated_payload_is_bound_to_key_name_and_contents() {
+        let mut sealed = seal(&KEY_BYTES, FILE, RAW).unwrap();
+        assert_eq!(sealed.len(), RAW.len() + OVERHEAD);
+        assert_ne!(sealed, seal(&KEY_BYTES, FILE, RAW).unwrap());
+        assert!(!sealed.windows(RAW.len()).any(|w| w == RAW));
+        assert_eq!(open(&KEY_BYTES, FILE, &sealed).unwrap().as_slice(), RAW);
+        assert!(open(&KEY_BYTES, "destinations.json", &sealed).is_err());
+        assert!(open(&[0; 32], FILE, &sealed).is_err());
+        for n in 0..sealed.len() {
+            assert!(open(&KEY_BYTES, FILE, &sealed[..n]).is_err());
+        }
+        sealed[OVERHEAD - 1] ^= 1;
+        assert!(open(&KEY_BYTES, FILE, &sealed).is_err());
+    }
+
+    #[test]
+    fn migration_only_seals_owned_profiles_and_resumes_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let subject = "f".repeat(64);
+        let files = [
+            FILE,
+            "ipmi-servers.json",
+            "destinations.json",
+            "wifiman-app.json",
+            "history-v1.json",
+            &format!("unifi-{subject}.json"),
+            &format!("unifi-inventory-{subject}.json"),
+        ];
+        for name in files {
+            fs::write(path.join(name), RAW).unwrap();
+        }
+        fs::write(path.join("unifi-personal.json"), RAW).unwrap();
+        let first = seal(&KEY_BYTES, FILE, RAW).unwrap();
+        write(path, FILE, &first).unwrap();
+        write(path, MARKER, &seal(&KEY_BYTES, MARKER, b"pending").unwrap()).unwrap();
+        assert!(migrate(path, &[1; 32]).is_err());
+        assert_eq!(fs::read(path.join(files[1])).unwrap(), RAW);
+        migrate(path, &KEY_BYTES).unwrap();
+        assert!(!pending(&fs::read(path.join(MARKER)).unwrap(), &KEY_BYTES).unwrap());
+        for name in files {
+            let bytes = fs::read(path.join(name)).unwrap();
+            assert_eq!(open(&KEY_BYTES, name, &bytes).unwrap().as_slice(), RAW);
+        }
+        assert_eq!(fs::read(path.join("unifi-personal.json")).unwrap(), RAW);
+        migrate(path, &KEY_BYTES).unwrap();
+        assert_eq!(fs::read(path.join(FILE)).unwrap(), first);
+    }
+
+    #[test]
+    fn migration_does_not_claim_success_after_unreadable_file_or_busy_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let guard = lock(path, ".inventory.lock").unwrap();
+        assert!(migrate(path, &KEY_BYTES).is_err());
+        assert!(!path.join(MARKER).exists());
+        drop(guard);
+        fs::create_dir(path.join(FILE)).unwrap();
+        assert!(migrate(path, &KEY_BYTES).is_err());
+        assert!(pending(&fs::read(path.join(MARKER)).unwrap(), &KEY_BYTES).unwrap());
+        fs::remove_dir(path.join(FILE)).unwrap();
+        fs::write(path.join(FILE), RAW).unwrap();
+        migrate(path, &KEY_BYTES).unwrap();
+        assert_eq!(
+            open(&KEY_BYTES, FILE, &fs::read(path.join(FILE)).unwrap())
+                .unwrap()
+                .as_slice(),
+            RAW
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("other"), RAW).unwrap();
+        std::os::unix::fs::symlink(path.join("other"), path.join(FILE)).unwrap();
+        assert!(migrate(path, &KEY_BYTES).is_err());
+        assert!(path.join(FILE).is_symlink());
+        assert_eq!(fs::read(path.join("other")).unwrap(), RAW);
+    }
+}

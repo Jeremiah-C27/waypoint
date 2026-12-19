@@ -72,7 +72,7 @@ func show(st *ipnstate.Status) status {
 		}
 		if p.PrimaryRoutes != nil {
 			for _, r := range p.PrimaryRoutes.All() {
-				if r.Bits() > 0 && r.Addr().IsPrivate() {
+				if privateRoute(r) {
 					row.Routes = append(row.Routes, r.String())
 				}
 			}
@@ -91,41 +91,73 @@ func show(st *ipnstate.Status) status {
 	return s
 }
 
-// Resolve only this node's peers or a private address on a primary route.
-// Never pass user names to the operating system resolver.
-func resolve(st *ipnstate.Status, target string) (netip.Addr, error) {
+// A subnet may fail over to a second router advertising the same prefix.
+// A broader fallback, a new more-specific route, or a reassigned peer IP
+// instead requires the user to reopen the connection.
+type binding struct {
+	addr   netip.Addr
+	subnet netip.Prefix
+	peer   tailcfg.StableNodeID
+}
+
+func privateRoute(r netip.Prefix) bool {
+	if !r.IsValid() || r.Masked() != r || !r.Addr().IsPrivate() {
+		return false
+	}
+	if r.Addr().Is4() {
+		return subnetLast(r).IsPrivate()
+	}
+	return r.Bits() >= 7
+}
+
+// Never pass names to the operating system resolver.
+func resolve(st *ipnstate.Status, target string) (binding, error) {
 	target = strings.TrimSuffix(strings.TrimSpace(target), ".")
 	addr, _ := netip.ParseAddr(target)
-	var found netip.Addr
+	var found binding
 	for _, p := range st.Peer {
 		if len(p.TailscaleIPs) == 0 {
 			continue
 		}
-		for _, a := range p.TailscaleIPs {
-			if addr == a {
-				return a, nil
-			}
-		}
-		if addr.IsPrivate() && p.PrimaryRoutes != nil {
-			for _, r := range p.PrimaryRoutes.All() {
-				if r.Bits() > 0 && r.Addr().IsPrivate() && r.Contains(addr) {
-					return addr, nil
+		if addr.IsValid() {
+			for _, a := range p.TailscaleIPs {
+				if addr == a {
+					return binding{addr: a, peer: p.ID}, nil
 				}
 			}
+			if addr.IsPrivate() && p.PrimaryRoutes != nil {
+				for _, r := range p.PrimaryRoutes.All() {
+					if r.Bits() > found.subnet.Bits() && r.Contains(addr) && privateRoute(r) {
+						found = binding{addr: addr, subnet: r}
+					}
+				}
+			}
+			continue
 		}
 		fqdn := strings.TrimSuffix(p.DNSName, ".")
 		short, _, _ := strings.Cut(fqdn, ".")
-		if !addr.IsValid() && target != "" && (strings.EqualFold(target, fqdn) || strings.EqualFold(target, short)) {
-			if found.IsValid() {
-				return netip.Addr{}, errors.New("Ambiguous name. Choose a device by IP.")
+		if target != "" && (strings.EqualFold(target, fqdn) || strings.EqualFold(target, short)) {
+			if found.addr.IsValid() {
+				return binding{}, errors.New("Ambiguous name. Choose a device by IP.")
 			}
-			found = p.TailscaleIPs[0]
+			found = binding{addr: p.TailscaleIPs[0], peer: p.ID}
 		}
 	}
-	if found.IsValid() {
+	if found.addr.IsValid() {
+		if r := found.subnet; addr.Is4() && r.IsValid() && r.Bits() < 31 && (addr == r.Addr() || addr == subnetLast(r)) {
+			return binding{}, errors.New("Choose a host address on the subnet.")
+		}
 		return found, nil
 	}
-	return found, errors.New("Choose a peer or an IP on a private subnet routed by this tailnet.")
+	return binding{}, errors.New("Choose a peer or an IP on a private subnet routed by this tailnet.")
+}
+
+func (b binding) valid(st *ipnstate.Status) bool {
+	if st == nil || st.BackendState != "Running" || !b.addr.IsValid() {
+		return false
+	}
+	other, err := resolve(st, b.addr.String())
+	return err == nil && other == b
 }
 
 func main() {
@@ -182,12 +214,19 @@ func main() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	links := map[uint16]*forward{}
-	defer func() {
-		for _, f := range links {
-			f.stop()
-		}
-	}()
+	defer closeLinks(links, nil)
 	var pinned identity
+	// Recheck immediately around slow operations such as Wintun setup,
+	// without waiting for the next periodic status snapshot.
+	current := func() *ipnstate.Status {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		latest, err := lc.Status(ctx)
+		if err != nil || latest.BackendState != "Running" || !pinned.accept(latest) {
+			return nil
+		}
+		return latest
+	}
 	configured := false
 	var generation uint64
 	var cancelPing context.CancelFunc
@@ -196,11 +235,12 @@ func main() {
 			cancelPing()
 		}
 	}()
-	var watch netip.Addr
+	var watch binding
 	mode := tailcfg.PingDisco
 	var pending bool
 	pings := make(chan sample, 1)
 	var inventory <-chan inventoryResult
+	var inventoryEpoch, connectionEpoch uint64
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		st, e := lc.Status(ctx)
@@ -221,15 +261,13 @@ func main() {
 		cancel()
 		if e != nil || st.BackendState != "Running" {
 			configured = false
+			connectionEpoch++
 			generation++
 			if cancelPing != nil {
 				cancelPing()
 			}
-			for port, f := range links {
-				f.stop()
-				delete(links, port)
-			}
-			watch = netip.Addr{}
+			closeLinks(links, nil)
+			watch = binding{}
 		}
 		if e != nil {
 			st = &ipnstate.Status{BackendState: "Unavailable"}
@@ -242,9 +280,9 @@ func main() {
 				fail("Closed access to " + f.Target + " because the route disappeared or conflicts with another connection.")
 			}
 		}
-		if watch.IsValid() {
-			if _, err := resolve(st, watch.String()); err != nil {
-				watch = netip.Addr{}
+		if watch.addr.IsValid() {
+			if !watch.valid(st) {
+				watch = binding{}
 				generation++
 				if cancelPing != nil {
 					cancelPing()
@@ -256,7 +294,7 @@ func main() {
 		if out.Encode(show(st)) != nil {
 			return
 		}
-		if watch.IsValid() && !pending {
+		if watch.addr.IsValid() && !pending {
 			pending = true
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			cancelPing = cancel
@@ -278,7 +316,7 @@ func main() {
 					}
 				}
 				pings <- s
-			}(watch, mode, generation)
+			}(watch.addr, mode, generation)
 		}
 	wait:
 		for {
@@ -289,19 +327,23 @@ func main() {
 				inventory = nil
 				addr, _ := netip.ParseAddr(result.Router)
 				subnet, _ := netip.ParsePrefix(result.Inventory)
-				if st.BackendState != "Running" || !ownsSubnet(st, addr, subnet) {
+				if latest := current(); inventoryEpoch != connectionEpoch || latest == nil || !ownsSubnet(latest, addr, subnet) {
 					result.Hosts = nil
 					result.Problem = "The selected route changed. Refresh the inventory."
 				}
 				out.Encode(result)
 			case s := <-pings:
 				pending = false
-				if generation == s.epoch && watch.String() == s.Ping {
+				if generation == s.epoch && watch.addr.String() == s.Ping {
 					out.Encode(s)
 				}
 			case c, ok := <-commands:
 				if !ok {
 					return
+				}
+				if c.Op == "close_all" {
+					closeLinks(links, func(port uint16) { out.Encode(map[string]uint16{"Closed": port}) })
+					continue
 				}
 				if c.Op == "close" {
 					if f := links[c.Port]; f != nil {
@@ -316,10 +358,10 @@ func main() {
 					if cancelPing != nil {
 						cancelPing()
 					}
-					watch = netip.Addr{}
+					watch = binding{}
 				}
 				if c.Op == "unwatch" {
-					watch = netip.Addr{}
+					watch = binding{}
 					continue
 				}
 				if st.BackendState != "Running" {
@@ -329,16 +371,20 @@ func main() {
 				if c.Op == "inventory" {
 					router, _ := netip.ParseAddr(c.Target)
 					subnet, _ := netip.ParsePrefix(c.Subnet)
-					if inventory != nil || !ownsSubnet(st, router, subnet) {
+					if latest := current(); inventory != nil || latest == nil || !ownsSubnet(latest, router, subnet) {
 						out.Encode(inventoryResult{Inventory: c.Subnet, Router: c.Target, Problem: "Check the selected router and retry."})
 						continue
 					}
 					ch := make(chan inventoryResult, 1)
+					inventoryEpoch = connectionEpoch
 					inventory = ch
 					go func() { ch <- fetchInventory(node, router, subnet) }()
 					continue
 				}
-				addr, e := resolve(st, c.Target)
+				path, e := resolve(st, c.Target)
+				if e == nil && c.Subnet != "" && path.subnet.String() != c.Subnet {
+					e = errors.New("The selected subnet changed. Review the route and retry.")
+				}
 				if e != nil {
 					if c.Op == "watch" || c.Op == "icmp" {
 						out.Encode(map[string]bool{"WatchStopped": true})
@@ -351,13 +397,18 @@ func main() {
 					if c.Op == "icmp" {
 						mode = tailcfg.PingICMP
 					}
-					watch = addr
+					watch = path
 					break wait
 				}
 				if c.Op != "open" || len(links) >= 32 {
 					fail("Close an unused shortcut first.")
 					continue
 				}
+				if latest := current(); !path.valid(latest) {
+					fail("The selected route changed. Review the route and retry.")
+					break wait
+				}
+				addr := path.addr
 				var f *forward
 				if c.Service == "Windows" {
 					f, e = hostRoute(node, addr)
@@ -375,6 +426,12 @@ func main() {
 				if e != nil {
 					fail(e.Error())
 					continue
+				}
+				f.path = path
+				if !f.available(current()) {
+					f.stop()
+					fail("The route changed during setup. Review the route and retry.")
+					break wait
 				}
 				if links[f.Local] != nil {
 					f.stop()
@@ -417,6 +474,19 @@ func (f *forward) available(st *ipnstate.Status) bool {
 		return false
 	default:
 	}
-	_, err := resolve(st, f.Target)
-	return err == nil && (f.healthy == nil || f.healthy())
+	return f.path.valid(st) && (f.healthy == nil || f.healthy())
+}
+
+// Tear down every listener and host route before waiting for the UI to
+// consume acknowledgements. A slow or suspended parent must not delay cleanup.
+func closeLinks(links map[uint16]*forward, notify func(uint16)) {
+	for _, f := range links {
+		f.stop()
+	}
+	for port := range links {
+		delete(links, port)
+		if notify != nil {
+			notify(port)
+		}
+	}
 }

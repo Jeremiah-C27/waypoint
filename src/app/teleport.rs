@@ -89,6 +89,11 @@ impl Panel {
         self.direct.open_switches.take()
     }
 
+    pub(super) fn search_sites(&mut self, name: String) {
+        self.wifiman = false;
+        self.direct.search_sites(name);
+    }
+
     pub(super) fn open_directory(&mut self) {
         self.wifiman = false;
         self.direct.open_sync();

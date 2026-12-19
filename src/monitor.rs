@@ -161,6 +161,9 @@ pub struct Monitor {
 }
 
 fn notify(summary: &str, body: &str) {
+    if crate::app::lock::ui_locked() {
+        return;
+    }
     let (summary, body) = (summary.to_owned(), body.to_owned());
     std::thread::spawn(move || {
         let _ = notify_rust::Notification::new()
@@ -287,7 +290,7 @@ impl Monitor {
         self.ctx.request_repaint();
     }
 
-    fn publish(&self) {
+    pub(crate) fn publish(&self) {
         if let Some(f) = self
             .on_change
             .lock()

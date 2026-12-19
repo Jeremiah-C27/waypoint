@@ -47,6 +47,9 @@ fn menu(s: &Snapshot) -> MenuBuilder<Command> {
     let mut menu = MenuBuilder::new()
         .with(item(&s.status, true, Command::Show))
         .item("Open Waypoint", Command::Show);
+    if s.restricted {
+        return menu.item("Quit Waypoint", Command::Quit);
+    }
     if let Some(ts) = &s.accounts
         && !ts.accounts.is_empty()
     {
@@ -122,6 +125,9 @@ impl NativeTray {
             .on_click(Command::Show)
             .sender(move |command| {
                 let Some(m) = weak.upgrade() else { return };
+                if ui_locked() && !matches!(command, Command::Show | Command::Quit) {
+                    return;
+                }
                 if !matches!(command, Command::Check) {
                     wake_window(id);
                 }

@@ -13,7 +13,7 @@ pub(super) struct Picker {
     pub(super) imported: page::Devices,
     pub site: Option<String>,
     subject: String,
-    search: String,
+    pub(super) search: String,
     online: bool,
     kind: Option<DeviceKind>,
     page: usize,
@@ -171,6 +171,7 @@ impl Picker {
         self.open = true;
         self.search.clear();
         self.online = false;
+        self.kind = None;
         self.page = 0;
         self.site = site;
     }
@@ -205,7 +206,9 @@ impl Picker {
             if online != 0 {
                 pill(ui, &format!("{online} online"), SUCCESS, true);
             }
-            if let Some(at) = dir.data.cache.checked {
+            if dir.busy || dir.data.cache.refreshing {
+                description(ui, "Refreshing inventory…");
+            } else if let Some(at) = dir.data.cache.checked {
                 description(
                     ui,
                     &format!(
@@ -226,10 +229,12 @@ impl Picker {
                 action = Some(Action::Sync);
             }
         });
-        description(ui, &dir.data.summary());
-        if let Some(detail) = dir.data.account_detail() {
-            description(ui, &detail);
-        }
+        egui::CollapsingHeader::new("Inventory sources").show(ui, |ui| {
+            description(ui, &dir.data.summary());
+            if let Some(detail) = dir.data.account_detail() {
+                description(ui, &detail);
+            }
+        });
         if let Some(problem) = dir.problem {
             banner(ui, WARNING, problem)
         }
@@ -240,16 +245,13 @@ impl Picker {
             description(
                 ui,
                 &format!(
-                    "Connected to {}. Inventory continues to refresh. Only devices on the selected routes can be used with SNMP.",
+                    "Connected to {} · SNMP is limited to selected routes.",
                     active.name
                 ),
             );
         }
         if let Some(msg) = dir.data.cache.problem {
             banner(ui, WARNING, msg);
-        }
-        if dir.busy || dir.data.cache.refreshing {
-            description(ui, "Refreshing UniFi inventory…");
         }
         if dir.data.cache.checked.is_some() {
             egui::CollapsingHeader::new("Networks, VLANs and sync status by site").show(ui, |ui| {
@@ -352,19 +354,17 @@ impl Picker {
             description(ui, "Online only");
         });
         let search = self.search.trim().to_lowercase();
-        let mut shown: Vec<_> = devices
-            .into_iter()
-            .filter(|d| {
-                self.kind.is_none_or(|k| k == d.kind)
-                    && (!self.online || d.status == DeviceStatus::Online)
-                    && (self.site.is_none() || self.site == d.site)
-                    && matches(d, location(d, &sites), &search)
-            })
-            .collect();
+        let mut shown = devices;
+        shown.retain(|d| {
+            self.kind.is_none_or(|k| k == d.kind)
+                && (!self.online || d.status == DeviceStatus::Online)
+                && (self.site.is_none() || self.site == d.site)
+                && matches(d, location(d, &sites), &search)
+        });
         if changed {
             self.page = 0
         }
-        self.page = self.page.min(shown.len().saturating_sub(1) / PAGE_SIZE);
+        let page = widgets::pagination(ui, &mut self.page, shown.len(), PAGE_SIZE);
         if shown.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 description(ui, "No devices match this view.");
@@ -374,8 +374,7 @@ impl Picker {
             });
             return action;
         }
-        let from = self.page * PAGE_SIZE;
-        let to = shown.len().min(from + PAGE_SIZE);
+        let (from, to) = (page.start, page.end);
         // Partition to the requested page before sorting, even on the final page.
         let compare = |a: &&Switch, b: &&Switch| {
             location(a, &sites)
@@ -393,41 +392,18 @@ impl Picker {
             shown[from..].select_nth_unstable_by(to - from, compare);
         }
         shown[from..to].sort_unstable_by(compare);
-        if shown.len() > PAGE_SIZE {
-            ui.horizontal_wrapped(|ui| {
-                description(ui, &format!("{}–{to} of {}", from + 1, shown.len()));
-                if Button::new("Previous")
-                    .size(Size::Small)
-                    .enabled(from > 0)
-                    .show(ui)
-                    .clicked()
-                {
-                    self.page -= 1;
-                }
-                if Button::new("Next")
-                    .size(Size::Small)
-                    .enabled(to < shown.len())
-                    .show(ui)
-                    .clicked()
-                {
-                    self.page += 1;
-                }
-            });
-        }
-        description(
-            ui,
-            "Use in SNMP restores a saved login for the matching UniFi site. Review the address before starting a read.",
-        );
         ui.add_space(6.);
         let mut link = None;
         card(ui, |ui| {
+            let name_width = (ui.available_width() * 0.3).clamp(130., 340.);
             for (i, d) in shown[from..to].iter().enumerate() {
                 if i > 0 {
                     widgets::divider(ui);
                 }
-                ui.push_id((&d.host, &d.id), |ui| {
+                ui.push_id((&d.host, &d.site, &d.id), |ui| {
                     let shared = d.address.is_some_and(|ip| counts[&ip] > 1);
                     ui.horizontal_wrapped(|ui| {
+                        widgets::name_cell(ui, &d.name, name_width);
                         let available = can_target(dir.active, dir.routes, d);
                         let tip = if d.address.is_none() {
                             "UniFi didn’t supply a unique private IPv4 address."
@@ -436,7 +412,7 @@ impl Picker {
                         } else if !available {
                             "The device IP is outside the networks selected for this Teleport connection."
                         } else {
-                            "Prepare this device and check for its saved login."
+                            "Load this site’s saved login if available. Review the IP before reading."
                         };
                         if Button::new("Use in SNMP")
                             .size(Size::Small)
@@ -453,7 +429,6 @@ impl Picker {
                                 via_tunnel: dir.active.is_some(),
                             }));
                         }
-                        label(ui, text(&d.name, 14., Weight::Semibold, TEXT));
                         pill(ui,d.kind.label(),ACCENT_TEXT,false);
                         match d.status {
                             DeviceStatus::Online => pill(ui, "Online", SUCCESS, true),
@@ -469,7 +444,7 @@ impl Picker {
                                 egui::ComboBox::from_id_salt("match-ip").selected_text("Match IP").show_ui(ui, |ui|{
                                     for r in options() {
                                         if let Some(ip)=r.address && ui.selectable_label(false,format!("{ip} · {}",r.model)).clicked(){
-                                            link=Some((d.id.clone(),ip));
+                                            link=Some(((*d).clone(),ip));
                                         }
                                     }
                                 });
@@ -505,8 +480,8 @@ impl Picker {
                 });
             }
         });
-        if let Some((id, ip)) = link {
-            self.imported.link(&dir.data.switches, &id, ip);
+        if let Some((device, ip)) = link {
+            self.imported.link(&device, ip);
             ui.ctx().request_repaint();
         }
         action
@@ -516,6 +491,22 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_filters_also_resets_device_type_and_page() {
+        let mut picker = Picker {
+            kind: Some(DeviceKind::Ap),
+            page: 5,
+            online: true,
+            site: Some("north".into()),
+            search: "floor".into(),
+            ..Default::default()
+        };
+        picker.select(None);
+        assert!(picker.kind.is_none() && picker.site.is_none());
+        assert!(picker.search.is_empty() && !picker.online);
+        assert_eq!(picker.page, 0);
+    }
 
     #[test]
     fn switch_filter_and_tunnel_binding_use_the_selected_site() {

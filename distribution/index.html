@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waypoint @VERSION@ · Downloads</title>
+<style>
+:root {color-scheme:dark;background:#141518;color:#ebebf1;font:16px/1.6 system-ui}
+body {max-width:46rem;margin:8vh auto;padding:0 1.4rem}
+h1 {font-size:clamp(2.3rem,7vw,4rem);letter-spacing:-.055em;margin:0}
+h2 {font-size:1.35rem;margin-top:2rem}
+small,a {color:#bcb8ff}
+.button {display:inline-block;background:#5953c4;color:white;text-decoration:none;padding:.6rem 1rem;border-radius:.5rem;margin:.3rem .3rem .3rem 0}
+.button:hover {background:#7169e0}
+pre,.notes {white-space:pre-wrap;overflow-wrap:anywhere}
+pre {padding:1rem;background:#222329;border-radius:.5rem}
+.warning {color:#ffd990}
+footer {margin-top:2rem;padding-top:1rem;border-top:1px solid #363741;color:#bfc0cc;overflow-wrap:anywhere}
+</style>
+<main>
+<small>WAYPOINT &nbsp; / &nbsp; DESKTOP &nbsp; / &nbsp; X86-64</small>
+<h1>Waypoint @VERSION@</h1>
+<p>Monitor network traffic and manage VPN connections.</p>
+<h2>What changed</h2>
+<div class="notes">@NOTES@</div>
+<h2>Download</h2>
+@DOWNLOADS@
+@INSTALL@
+<p>Direct downloads do not add a package repository. Review the <a href="install.sh">Linux installer</a> before running it. Your system update settings still apply.</p>
+<footer>
+<a href="SHA256SUMS">Checksums</a> · <a href="SHA256SUMS.asc">Signature</a> · <a href="waypoint.asc">Public key</a> · <a href="LICENSE">MIT license</a>
+<p>Signing fingerprint<br><code>@KEY@</code></p>
+</footer></main></html>

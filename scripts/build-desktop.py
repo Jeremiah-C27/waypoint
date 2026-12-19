@@ -2,13 +2,16 @@
 """Build and verify a portable Waypoint desktop package, including its platform helpers."""
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
 import lzma
 import os
 from pathlib import Path
+import re
 import shutil
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -49,21 +52,26 @@ def host_target():
     return next(line[6:] for line in output("rustc", "-vV").splitlines() if line.startswith("host: "))
 
 
-def licenses(target, go_env):
+def licenses(target, go_env, inventory_path):
     data = json.loads(output("cargo", "metadata", "--format-version", "1",
                              "--locked", "--no-default-features", "--filter-platform", target))
     notices = []
+    inventory = []
     texts = set()
 
     def add(name, files):
         notices.append(name)
+        hashes = []
         for path in sorted(files):
             if not path.is_file():
                 continue
             contents = path.read_text(encoding="utf-8", errors="replace").strip()
+            if contents:
+                hashes.append(hashlib.sha256(contents.encode("utf-8")).hexdigest())
             if contents and contents not in texts:
                 notices.append(contents)
                 texts.add(contents)
+        inventory.append({"dependency": name, "notice_sha256": sorted(set(hashes))})
         notices.append("")
 
     add("Inter and JetBrains Mono", (ROOT / "assets" / "fonts").glob("*.txt"))
@@ -89,17 +97,42 @@ def licenses(target, go_env):
         files = [f for f in directory.iterdir()
                  if f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT"))]
         add(name, files)
+    locks = [ROOT / "Cargo.lock"]
+    for directory in [CLIENT, TELEPORT, TAILNETS] + ([LBFO] if go_env["GOOS"] == "windows" else []):
+        locks.extend([directory / "go.mod", directory / "go.sum"])
+    report = {"target": target, "dependencies": inventory,
+              "rustc": output("rustc", "--version").strip(),
+              "go": output("go", "version", cwd=TAILNETS).strip(),
+              "inputs": {p.relative_to(ROOT).as_posix(): sha256(p) for p in locks}}
+    if go_env["GOOS"] == "windows":
+        report["inputs"][WINTUN_URL] = WINTUN_SHA
+    inventory_path.write_bytes((json.dumps(report, sort_keys=True, indent=2) + "\n").encode())
     return "\n".join(notices)
 
 
 def sha256(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def version():
     metadata = json.loads(output("cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"))
     return next(p["version"] for p in metadata["packages"]
                 if Path(p["manifest_path"]).resolve() == ROOT / "Cargo.toml")
+
+
+def helper_digest(path, certificate):
+    if certificate:
+        from signing import sign
+        sign(path, certificate)
+    return sha256(path)
+
+
+def normalize_member(member):
+    member.uid = member.gid = member.mtime = 0
+    member.uname = member.gname = ""
+    member.mode = 0o755 if member.isdir() or member.mode & 0o111 else 0o644
+    return member
 
 
 def pack(folder, archive):
@@ -117,7 +150,12 @@ def pack(folder, archive):
     elif archive.suffix == ".zip":
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             for name, path in entries.items():
-                bundle.write(path, name)
+                info = zipfile.ZipInfo(name)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                with path.open("rb") as src, bundle.open(info, "w") as dest:
+                    shutil.copyfileobj(src, dest)
         with zipfile.ZipFile(archive) as bundle:
             if any(bundle.read(name) != path.read_bytes() for name, path in entries.items()):
                 raise SystemExit("ZIP integrity check failed.")
@@ -127,14 +165,15 @@ def pack(folder, archive):
                        {"id": lzma.FILTER_LZMA2, "preset": 9, "dict_size": 48 << 20}]
             with lzma.open(archive, "wb", filters=filters) as compressed:
                 with tarfile.open(fileobj=compressed, mode="w|") as bundle:
-                    bundle.add(folder, arcname=folder.name)
+                    bundle.add(folder, arcname=folder.name, filter=normalize_member)
         else:
-            with tarfile.open(archive, "w:gz") as bundle:
-                bundle.add(folder, arcname=folder.name)
+            with archive.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as compressed:
+                with tarfile.open(fileobj=compressed, mode="w|") as bundle:
+                    bundle.add(folder, arcname=folder.name, filter=normalize_member)
         with tarfile.open(archive, "r:*") as bundle:
             for name, path in entries.items():
                 member = bundle.getmember(name)
-                if (member.mode & 0o111 != path.stat().st_mode & 0o111 or
+                if (bool(member.mode & 0o111) != bool(path.stat().st_mode & 0o111) or
                         bundle.extractfile(member).read() != path.read_bytes()):
                     raise SystemExit("Tar integrity check failed.")
 
@@ -144,7 +183,13 @@ def main():
     parser.add_argument("system", choices=("linux", "windows"))
     parser.add_argument("--out", type=Path, default=ROOT / "target")
     parser.add_argument("--compact", action="store_true", help="Build a smaller .7z or .tar.xz archive")
+    parser.add_argument("--certificate", help="CurrentUser/My code signing certificate thumbprint (native Windows)")
     args = parser.parse_args()
+    if args.certificate is not None:
+        if (args.system != "windows" or os.name != "nt" or
+                not re.fullmatch("[0-9a-fA-F]{40}", args.certificate)):
+            parser.error("Signing requires native Windows and a 40-digit hex certificate thumbprint")
+        sys.path.insert(0, str(ROOT / "distribution/windows"))
     windows = args.system == "windows"
     native = host_target()
     target = native
@@ -174,17 +219,17 @@ def main():
         subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
                         "-ldflags=-s -w", "-o", str(helper), "."],
                        cwd=CLIENT, env=env, check=True)
-        cargo_env["WAYPOINT_IPMI_SHA256"] = sha256(helper)
+        cargo_env["WAYPOINT_IPMI_SHA256"] = helper_digest(helper, args.certificate)
         tailnets = folder / ("waypoint-tailnets" + suffix)
         subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
                         "-ldflags=-s -w" + (" -H windowsgui" if windows else ""), "-tags=ts_omit_logtail", "-o", str(tailnets), "."],
                        cwd=TAILNETS, env=env, check=True)
-        cargo_env["WAYPOINT_TAILNETS_SHA256"] = sha256(tailnets)
+        cargo_env["WAYPOINT_TAILNETS_SHA256"] = helper_digest(tailnets, args.certificate)
         teleport = folder / ("waypoint-teleport" + suffix)
         subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
                         "-ldflags=-s -w" + (" -H windowsgui" if windows else ""), "-o", str(teleport), "."],
                        cwd=TELEPORT, env=env, check=True)
-        cargo_env["WAYPOINT_TELEPORT_SHA256"] = sha256(teleport)
+        cargo_env["WAYPOINT_TELEPORT_SHA256"] = helper_digest(teleport, args.certificate)
         extra = ("Ctrl+3 opens Teaming. Choose VLANs to add a tagged interface on Ethernet or a bond.\n"
                  "New VLAN profiles use manual activation and keep the existing default route and DNS.\n")
         if windows:
@@ -193,7 +238,7 @@ def main():
             subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
                             "-ldflags=-s -w -H windowsgui", "-o", str(driver_tool), "."],
                            cwd=LBFO, env=env, check=True)
-            cargo_env["WAYPOINT_LBFO_SHA256"] = sha256(driver_tool)
+            cargo_env["WAYPOINT_LBFO_SHA256"] = helper_digest(driver_tool, args.certificate)
             extra = ("Keep wintun.dll and waypoint-lbfo.exe in this folder.\n"
                      "Ctrl+3 opens Windows Teaming. Existing teams appear automatically.\n"
                      "Add VLAN creates a tagged team interface. Set VLAN changes one standalone Ethernet tag.\n"
@@ -204,22 +249,30 @@ def main():
         messages = (json.loads(line) for line in output(*cargo, env=cargo_env).splitlines())
         app = next(Path(msg["executable"]) for msg in messages
                    if msg.get("executable") and msg["target"]["name"] == "waypoint")
-        if windows and sha256(driver_tool).encode() not in app.read_bytes():
-            raise SystemExit("Waypoint did not include the matching LBFO helper digest.")
-        if sha256(helper).encode() not in app.read_bytes():
-            raise SystemExit("Waypoint did not include the matching IPMI helper digest.")
-        if sha256(tailnets).encode() not in app.read_bytes():
-            raise SystemExit("Waypoint did not include the matching Tailscale helper digest.")
-        if sha256(teleport).encode() not in app.read_bytes():
-            raise SystemExit("Waypoint did not include the matching Teleport helper digest.")
-        if f"Waypoint {release}".encode() not in app.read_bytes():
+        helpers = [helper, tailnets, teleport] + ([driver_tool] if windows else [])
+        app_bytes = app.read_bytes()
+        for path in helpers:
+            if sha256(path).encode() not in app_bytes:
+                raise SystemExit(f"Waypoint did not include the matching {path.name} digest.")
+        if f"Waypoint {release}".encode() not in app_bytes:
             raise SystemExit("The program does not contain the expected Waypoint version.")
+        del app_bytes
         shutil.copy2(app, folder / executable)
-        if windows and any(path.read_bytes()[:2] != b"MZ" for path in (app, helper, driver_tool, teleport)):
-            raise SystemExit("All four Windows executables are required.")
+        if windows:
+            for binary in [app, *helpers]:
+                with binary.open("rb") as stream:
+                    if stream.read(2) != b"MZ":
+                        raise SystemExit(f"Invalid Windows executable: {binary.name}")
+            if args.certificate:
+                from signing import sign
+                sign(folder / executable, args.certificate)
+        else:
+            policy = ROOT / "src/app/lock/com.astra.waypoint.unlock.policy"
+            shutil.copy2(policy, folder / policy.name)
+            shutil.copy2(policy.with_name("README.md"), folder / "App lock.md")
         shutil.copy2(ROOT / "README.md", folder / "README.md")
         shutil.copy2(ROOT / "LICENSE", folder / "LICENSE")
-        (folder / "Third-party notices.txt").write_text(licenses(target, env), encoding="utf-8")
+        (folder / "Third-party notices.txt").write_text(licenses(target, env, folder / "dependencies.json"), encoding="utf-8")
         (folder / "Start here.txt").write_text(
             f"Waypoint {release} for {args.system.title()} x64\n\n"
             f"Quit any older copy with Ctrl+Q. Extract the whole archive and open {executable}.\n"

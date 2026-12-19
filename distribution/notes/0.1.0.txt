@@ -1,0 +1,3 @@
+Monitor network traffic and switch VPN profiles through NetworkManager.
+Open Software updates to review the package manager's cached release notes before upgrading.
+The developer vault is excluded from this build.

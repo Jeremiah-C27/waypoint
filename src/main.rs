@@ -24,6 +24,7 @@ fn main() -> eframe::Result<()> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let dev_vault = flag("--dev-vault") || std::env::var_os("WAYPOINT_DEV_VAULT").is_some();
     let hidden = flag("--hidden");
+    config::privacy::prepare();
     eframe::run_native(
         "Waypoint",
         eframe::NativeOptions {

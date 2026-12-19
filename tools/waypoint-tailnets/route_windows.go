@@ -94,7 +94,11 @@ func hostRoute(node *tsnet.Server, host netip.Addr) (*forward, error) {
 		dev.Close()
 		return nil, errors.New("Windows rejected the host adapter address.")
 	}
-	lc, _ := node.LocalClient()
+	lc, e := node.LocalClient()
+	if e != nil {
+		dev.Close()
+		return nil, errors.New("The Tailscale account stopped during setup.")
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	b := bridge{local: local, host: host, send: func(data []byte) { dev.Write([][]byte{data}, 0) },
 		ping: func(c context.Context) bool {
@@ -110,11 +114,15 @@ func hostRoute(node *tsnet.Server, host netip.Addr) (*forward, error) {
 			return d.NetstackDialTCP(c, netip.AddrPortFrom(host, port))
 		}}
 	feed := b.start(ctx)
-	if feed == nil || luid.AddRoute(netip.PrefixFrom(host, 32), netip.IPv4Unspecified(), 5) != nil {
+	route, nextHop := netip.PrefixFrom(host, 32), netip.IPv4Unspecified()
+	if feed == nil || luid.AddRoute(route, nextHop, 5) != nil {
 		stop()
 		dev.Close()
 		return nil, errors.New("Could not add the Windows host route.")
 	}
+	// Delete only our exact route on this adapter, including on a failed
+	// post-install check. Adapter teardown is the final fallback.
+	remove := func() { _ = luid.DeleteRoute(route, nextHop); dev.Close() }
 	healthy := func() bool {
 		if !d.UseNetstackForIP(host) {
 			return false
@@ -139,11 +147,11 @@ func hostRoute(node *tsnet.Server, host netip.Addr) (*forward, error) {
 	}
 	if !healthy() {
 		stop()
-		dev.Close()
+		remove()
 		return nil, errors.New("The Windows route changed during setup. Check other VPNs and local networks.")
 	}
 	closed := make(chan struct{})
-	context.AfterFunc(ctx, func() { dev.Close(); close(closed) })
+	context.AfterFunc(ctx, func() { remove(); close(closed) })
 	go func() {
 		defer stop()
 		slab := make([]byte, 65536+2*tun.ReadPacketSpacing)
