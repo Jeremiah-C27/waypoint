@@ -44,7 +44,6 @@ fn managed(file: &str) -> bool {
             | "tailnets.json"
             | "wifiman-app.json"
             | "history-v1.json"
-            | "pineapple.json"
     ) || file
         .strip_suffix(".json")
         .and_then(|s| {
