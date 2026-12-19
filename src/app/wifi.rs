@@ -1,6 +1,7 @@
 //! Read-only radio telemetry for the associated access point. No scans or persisted history.
 use super::*;
 
+mod insights;
 #[cfg(any(not(windows), test))]
 mod linux;
 #[cfg(any(windows, test))]
@@ -49,6 +50,8 @@ struct Point {
     at: Instant,
     value: Option<i32>,
     changed_ap: bool,
+    channel: Option<u32>,
+    band: String,
 }
 
 #[derive(Default)]
@@ -61,6 +64,9 @@ pub(super) struct Panel {
     points: VecDeque<Point>,
     busy: Option<f32>,
     long: bool,
+    channels: bool,
+    #[cfg(not(windows))]
+    cache: linux::Cache,
 }
 
 impl Panel {
@@ -71,6 +77,13 @@ impl Panel {
             return;
         }
         let now = Instant::now();
+        #[cfg(not(windows))]
+        if self.channels
+            && let Some(r) = &self.latest
+            && self.error.is_none()
+        {
+            self.cache.tick(ctx, r, now);
+        }
         if let Some(reading) = self.job.poll() {
             let interval = if reading.is_ok() { 2 } else { 10 };
             self.record(now, reading);
@@ -131,10 +144,20 @@ impl Panel {
             at,
             value,
             changed_ap,
+            channel: self
+                .latest
+                .as_ref()
+                .and_then(|r| r.channel)
+                .filter(|_| value.is_some()),
+            band: self
+                .latest
+                .as_ref()
+                .map(|r| r.band.clone())
+                .unwrap_or_default(),
         });
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    pub(super) fn show(&mut self, ui: &mut Ui, link: &Link, checks: Option<&Checks>) {
         if let Some(msg) = self.error {
             banner(ui, WARNING, msg);
             if Button::ghost("Retry").size(Size::Small).show(ui).clicked() {
@@ -189,8 +212,8 @@ impl Panel {
             let metrics = [
                 ("Signal", signal, ACCENT_TEXT),
                 ("Band · channel", channel, TEXT),
-                ("Receive", speed(r.rx), SERIES_DOWN),
-                ("Transmit", speed(r.tx), SERIES_UP),
+                ("Receive link", speed(r.rx), SERIES_DOWN),
+                ("Transmit link", speed(r.tx), SERIES_UP),
             ];
             let width = if ui.available_width() < 510. { 2 } else { 4 };
             for row in metrics.chunks(width) {
@@ -204,29 +227,31 @@ impl Panel {
             widgets::divider(ui);
             ui.add_space(6.);
             ui.horizontal(|ui| {
-                label(
+                widgets::segmented(
                     ui,
-                    text(
-                        if r.dbm.is_some() {
-                            "Signal strength"
-                        } else {
-                            "Signal quality"
-                        },
-                        13.,
-                        Weight::Medium,
-                        TEXT,
-                    ),
+                    &mut self.channels,
+                    &[(false, "Signal"), (true, "Channels")],
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     widgets::segmented(ui, &mut self.long, &[(false, "1 min"), (true, "5 min")]);
                 });
             });
-            history(
-                ui,
-                &self.points,
-                r.dbm.is_some(),
-                if self.long { 300. } else { 60. },
-            );
+            let span = if self.long { 300. } else { 60. };
+            if self.channels {
+                #[cfg(not(windows))]
+                let cache = self.cache.get(r);
+                #[cfg(windows)]
+                let cache: Option<&insights::Counts> = None;
+                if let Some(cached) = cache {
+                    insights::bars(ui, r, cached, "Cached access points by primary channel");
+                } else {
+                    let counts = insights::observed(&self.points, span, &r.band);
+                    insights::bars(ui, r, &counts, "Connected samples by channel");
+                }
+            } else {
+                history(ui, &self.points, r.dbm.is_some(), span);
+            }
+            insights::overview(ui, &self.points, r, span, link, checks, self.paused);
         });
         ui.add_space(10.);
         card(ui, |ui| {
@@ -254,10 +279,12 @@ impl Panel {
                     .unwrap_or_else(|| "—".into());
                 widgets::kv_row(ui, "Channel busy", &value, true);
             }
-            description(
-                ui,
-                "Receive and transmit are radio link rates. A gold marker indicates an access point change.",
-            );
+            let note = if self.channels {
+                "Teal marks the current channel."
+            } else {
+                "Gold marks a change of access point."
+            };
+            description(ui, note);
         });
     }
 }
@@ -402,6 +429,8 @@ mod tests {
                 let mut r = radio(&"A".repeat(32), "01:02:03:04:05:06");
                 r.survey = Some((i * 100, i * 20));
                 r.rx = Some(12345.6);
+                r.channel = Some(36);
+                panel.channels = i == 1;
                 panel.record(start + Duration::from_secs(2 * i), Ok(r));
                 let input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Default::default(), vec2(width, 1100.))),
@@ -411,7 +440,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(Frame::NONE)
                         .show(ctx, |ui| {
-                            panel.show(ui);
+                            panel.show(ui, &Link::default(), None);
                             assert!(ui.min_rect().width() <= width + 1.);
                             heights.push(ui.min_rect().height());
                         });

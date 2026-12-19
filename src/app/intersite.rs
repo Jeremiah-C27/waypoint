@@ -225,8 +225,14 @@ impl Panel {
     }
 
     pub(super) fn tick(&mut self, ctx: &Context, history: &mut history::Panel) {
-        if let Some(run) = &self.running {
+        if self.running.is_some() {
             ctx.request_repaint_after(Duration::from_millis(350));
+        }
+        self.drain_history(history);
+    }
+
+    pub(super) fn drain_history(&mut self, history: &mut history::Panel) {
+        if let Some(run) = &self.running {
             loop {
                 match run.updates.try_recv() {
                     Ok(Event::Sample(r)) => {

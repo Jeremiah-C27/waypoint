@@ -470,15 +470,15 @@ impl Panel {
         if changed {
             state.invalidate_checks();
         }
-        if state.tailnet_menu.len() != self.profiles.len()
+        let menu_changed = state.tailnet_menu.len() != self.profiles.len()
             || self
                 .profiles
                 .iter()
                 .zip(&state.tailnet_menu)
                 .any(|(p, (id, name, live))| {
                     p.id != *id || p.name != *name || self.nodes[&p.id].session.is_some() != *live
-                })
-        {
+                });
+        if menu_changed {
             state.tailnet_menu = self
                 .profiles
                 .iter()
@@ -493,6 +493,9 @@ impl Panel {
         }
         let request = state.tailnet_request.take();
         drop(state);
+        if menu_changed {
+            m.publish();
+        }
         if changed {
             m.run_checks();
         }

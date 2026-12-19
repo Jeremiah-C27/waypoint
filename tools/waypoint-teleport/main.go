@@ -14,17 +14,19 @@ import (
 )
 
 type command struct {
-	Remember bool     `json:"remember,omitempty"`
-	Op       string   `json:"op"`
-	User     string   `json:"user"`
-	Password string   `json:"password"`
-	Code     string   `json:"code"`
-	ID       string   `json:"id"`
-	Slot     int      `json:"slot,omitempty"`
-	Key      string   `json:"key,omitempty"`
-	Links    string   `json:"links,omitempty"`
-	Address  string   `json:"address,omitempty"`
-	Routes   []string `json:"routes"`
+	BookmarkOK bool       `json:"bookmark_ok,omitempty"`
+	Bookmarks  []bookmark `json:"bookmarks,omitempty"`
+	Remember   bool       `json:"remember,omitempty"`
+	Op         string     `json:"op"`
+	User       string     `json:"user"`
+	Password   string     `json:"password"`
+	Code       string     `json:"code"`
+	ID         string     `json:"id"`
+	Slot       int        `json:"slot,omitempty"`
+	Key        string     `json:"key,omitempty"`
+	Links      string     `json:"links,omitempty"`
+	Address    string     `json:"address,omitempty"`
+	Routes     []string   `json:"routes"`
 }
 type response struct {
 	Console   *consoleResult     `json:"console,omitempty"`
@@ -326,6 +328,9 @@ func (s *supervisor) handle(ctx context.Context, cmd command) response {
 }
 
 func serve(in, out *os.File, a *account) int {
+	return serveSession(in, out, a, false)
+}
+func serveSession(in, out *os.File, a *account, desktop bool) int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	enc := json.NewEncoder(out)
@@ -337,8 +342,54 @@ func serve(in, out *os.File, a *account) int {
 	defer session.logout()
 	var watch inventoryLoop
 	defer watch.stop()
-	commands := messages[command](ctx, cancel, in, 65536)
+	commands := messages[command](ctx, cancel, in, 512<<10)
+	var pending []command
+	if desktop {
+		a.bookmarkStore = func(op, subject string, rows []bookmark) ([]bookmark, error) {
+			request := struct {
+				Op      string     `json:"bookmark_op"`
+				Subject string     `json:"subject"`
+				Rows    []bookmark `json:"rows"`
+			}{op, subject, rows}
+			if enc.Encode(request) != nil {
+				cancel()
+				return nil, errBookmarks
+			}
+			timeout := time.NewTimer(10 * time.Second)
+			defer timeout.Stop()
+			for {
+				select {
+				case cmd, ok := <-commands:
+					if !ok {
+						return nil, errBookmarks
+					}
+					if cmd.Op == "bookmark_reply" {
+						if !cmd.BookmarkOK {
+							return nil, errBookmarks
+						}
+						return cmd.Bookmarks, nil
+					}
+					if len(pending) >= 8 {
+						cancel()
+						return nil, errBookmarks
+					}
+					pending = append(pending, cmd)
+				case <-ctx.Done():
+					return nil, errBookmarks
+				case <-timeout.C:
+					cancel()
+					return nil, errBookmarks
+				}
+			}
+		}
+	}
 	for {
+		next := commands
+		if len(pending) > 0 {
+			ready := make(chan command, 1)
+			ready <- pending[0]
+			next = ready
+		}
 		var expire <-chan time.Time
 		if a.pending != nil {
 			expire = time.After(time.Until(a.pending.until))
@@ -366,7 +417,11 @@ func serve(in, out *os.File, a *account) int {
 			if watch.result != nil && enc.Encode(response{State: "inventory_refreshing"}) != nil {
 				return 1
 			}
-		case cmd, ok := <-commands:
+		case cmd, ok := <-next:
+			if len(pending) > 0 {
+				pending[0] = command{}
+				pending = pending[1:]
+			}
 			if !ok {
 				return 0
 			}
@@ -403,7 +458,7 @@ func serve(in, out *os.File, a *account) int {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "session" {
-		os.Exit(serve(os.Stdin, os.Stdout, newAccount(nil)))
+		os.Exit(serveSession(os.Stdin, os.Stdout, newAccount(nil), true))
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "adapter" {
 		os.Exit(elevated(os.Args[2:]))

@@ -76,6 +76,8 @@ def assemble(build, site, key, previous):
         raise ValueError("Expected 1–10000 characters of release notes")
     if not re.fullmatch("[0-9A-F]{40}", key):
         raise ValueError("Expected the primary signing fingerprint")
+    if base and (build / "fingerprint").read_text().strip().upper() != key:
+        raise ValueError("Release signing key differs from the desktop publisher pin")
     deb = f"astra-waypoint_{version}-1_amd64.deb"
     rpm = f"astra-waypoint-{version}-1.x86_64.rpm"
     with tempfile.TemporaryDirectory(dir=site.parent) as tmp:
@@ -131,6 +133,8 @@ def assemble(build, site, key, previous):
     latest = site / "latest.json"
     run("gpg", "--batch", "--local-user", key, "--armor", "--detach-sign", latest)
     verify_signature(latest, key)
+    if (site / "waypoint.asc").stat().st_size > 65536 or (site / "latest.json.asc").stat().st_size > 65536:
+        raise ValueError("Release verification data exceeds the client limit")
     sums = site / "SHA256SUMS"
     sums.write_bytes(manifest(site).encode())
     run("gpg", "--batch", "--local-user", key, "--armor", "--detach-sign", sums)

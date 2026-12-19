@@ -245,26 +245,8 @@ fn run(program: &str, args: &[&str]) -> Result<String, RunError> {
     exec(COMMAND_SECS, program, args)?.success(program)
 }
 
-pub fn release_feed(base: &str) -> Option<String> {
-    exec(
-        12,
-        "curl",
-        &[
-            "-q",
-            "-fsS",
-            "--proto",
-            "=https",
-            "--max-time",
-            "10",
-            "--max-filesize",
-            "65536",
-            &format!("{base}/latest.json"),
-        ],
-    )
-    .ok()?
-    .success("curl")
-    .ok()
-}
+mod updates;
+pub use updates::release_feed;
 
 fn valid_uuid(id: &str) -> bool {
     id.len() == 36

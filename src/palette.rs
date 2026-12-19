@@ -1,4 +1,6 @@
+use crate::network::teleport::direct::{Console, inventory::Switch};
 use crate::widgets::Icon;
+use std::fmt::Write;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
@@ -71,7 +73,9 @@ pub fn selection(items: &[Item], selected: &mut Option<Cmd>, movement: i32) -> O
         std::cmp::Ordering::Less => index.map_or(n - 1, |i| (i + n - 1) % n),
         std::cmp::Ordering::Greater => index.map_or(0, |i| (i + 1) % n),
     };
-    *selected = Some(items[index].cmd.clone());
+    if selected.as_ref() != Some(&items[index].cmd) {
+        *selected = Some(items[index].cmd.clone());
+    }
     Some(index)
 }
 
@@ -91,12 +95,22 @@ fn score_chars(q: &[char], text: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
+    if text.is_ascii() {
+        if text.len() < q.len() {
+            return None;
+        }
+        return score_lowercase(q, text.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+    }
+    score_lowercase(q, text.chars().flat_map(char::to_lowercase))
+}
+
+fn score_lowercase(q: &[char], chars: impl Iterator<Item = char>) -> Option<i32> {
     let mut boundary = true;
     let mut qi = 0;
     let mut score = 0;
     let mut last: Option<usize> = None;
-    for (i, c) in text.chars().flat_map(char::to_lowercase).enumerate() {
-        if qi < q.len() && c == q[qi] {
+    for (i, c) in chars.enumerate() {
+        if c == q[qi] {
             score += 10;
             if last.is_some_and(|l| l + 1 == i) {
                 score += 15;
@@ -112,29 +126,180 @@ fn score_chars(q: &[char], text: &str) -> Option<i32> {
         }
         boundary = !c.is_alphanumeric();
     }
-    (qi == q.len()).then_some(score)
+    None
+}
+
+const RESULT_LIMIT: usize = 14;
+
+#[derive(Clone, Copy)]
+enum Candidate<'a> {
+    Command(&'a Item),
+    Site(&'a Console),
+    Device(&'a Switch),
+}
+
+impl<'a> Candidate<'a> {
+    fn title(self) -> &'a str {
+        match self {
+            Self::Command(item) => &item.title,
+            Self::Site(site) => &site.name,
+            Self::Device(device) if device.name.is_empty() => &device.model,
+            Self::Device(device) => &device.name,
+        }
+    }
+
+    fn subtitle<'s>(self, scratch: &'s mut String) -> &'s str
+    where
+        'a: 's,
+    {
+        scratch.clear();
+        match self {
+            Self::Command(item) => return &item.subtitle,
+            Self::Site(site) => {
+                for (i, route) in site.routes.iter().enumerate() {
+                    if i != 0 {
+                        scratch.push_str(" · ");
+                    }
+                    scratch.push_str(route);
+                }
+            }
+            Self::Device(device) => {
+                scratch.push_str(&device.console);
+                scratch.push_str(" · ");
+                scratch.push_str(&device.model);
+                if let Some(ip) = device.address {
+                    let _ = write!(scratch, " · {ip}");
+                }
+            }
+        }
+        scratch
+    }
+
+    fn materialize(self) -> Item {
+        let (group, icon, cmd) = match self {
+            Self::Command(item) => return item.clone(),
+            Self::Site(site) => (
+                "UniFi sites",
+                Icon::Globe,
+                Cmd::SiteResult(site.id.clone(), site.name.clone()),
+            ),
+            Self::Device(device) => (
+                "UniFi devices",
+                Icon::Ethernet,
+                Cmd::DeviceResult(
+                    device.id.clone(),
+                    device.site.clone(),
+                    device
+                        .address
+                        .map_or_else(|| self.title().to_owned(), |ip| ip.to_string()),
+                ),
+            ),
+        };
+        let mut subtitle = String::new();
+        self.subtitle(&mut subtitle);
+        Item {
+            title: self.title().to_owned(),
+            subtitle,
+            group,
+            hint: None,
+            icon,
+            cmd,
+        }
+    }
 }
 
 pub fn rank(query: &str, items: Vec<Item>) -> Vec<Item> {
+    rank_with_inventory(query, items, &[], &[])
+}
+
+/// Keep only the best borrowed rows. A tie always goes to the earlier row,
+/// including when a directory refresh adds more matches than the palette shows.
+pub fn rank_with_inventory(
+    query: &str,
+    items: Vec<Item>,
+    sites: &[Console],
+    devices: &[Switch],
+) -> Vec<Item> {
     if query.trim().is_empty() {
         return items;
     }
     let q = normalize(query);
-    let mut scored: Vec<(i32, Item)> = items
-        .into_iter()
-        .filter_map(|it| {
-            let s = score_chars(&q, &it.title)
-                .or_else(|| score_chars(&q, &it.subtitle).map(|s| s / 2))?;
-            Some((s, it))
-        })
-        .collect();
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-    scored.into_iter().map(|(_, i)| i).take(14).collect()
+    let mut best: Vec<(i32, Candidate<'_>)> = Vec::with_capacity(RESULT_LIMIT);
+    let mut scratch = String::new();
+    let candidates = items
+        .iter()
+        .map(Candidate::Command)
+        .chain(sites.iter().map(Candidate::Site))
+        .chain(devices.iter().map(Candidate::Device));
+    // At most 30 points on the first character, then 45 per character
+    // (base, consecutive and word boundary). Subtitles receive half credit.
+    let ceiling = 30usize.saturating_add(q.len().saturating_sub(1).saturating_mul(45));
+    for row in candidates {
+        let floor = (best.len() == RESULT_LIMIT).then(|| best[RESULT_LIMIT - 1].0 as usize);
+        if floor.is_some_and(|score| score >= ceiling) {
+            break;
+        }
+        let score = score_chars(&q, row.title()).or_else(|| {
+            if floor.is_some_and(|score| score >= ceiling / 2) {
+                return None;
+            }
+            score_chars(&q, row.subtitle(&mut scratch)).map(|s| s / 2)
+        });
+        let Some(score) = score else { continue };
+        if best.len() == RESULT_LIMIT {
+            if score <= best[RESULT_LIMIT - 1].0 {
+                continue;
+            }
+            best.pop();
+        }
+        let at = best.partition_point(|(value, _)| *value >= score);
+        best.insert(at, (score, row));
+    }
+    best.into_iter().map(|(_, row)| row.materialize()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_ranking_matches_stable_sort_even_at_cutoff() {
+        let mut rows: Vec<_> = (0..10_000).map(|i| item(&format!("Subnet {i}"))).collect();
+        rows.push(item("SN"));
+        let mut expected = rows
+            .iter()
+            .filter_map(|r| score("sn", &r.title).map(|s| (s, r.title.clone())))
+            .collect::<Vec<_>>();
+        expected.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        let actual = rank("sn", rows);
+        assert_eq!(actual.len(), RESULT_LIMIT);
+        assert_eq!(
+            actual.iter().map(|r| &r.title).collect::<Vec<_>>(),
+            expected
+                .iter()
+                .take(RESULT_LIMIT)
+                .map(|r| &r.1)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn directory_search_finds_routes_and_device_ips_without_changing_the_default_menu() {
+        let sites: Vec<Console> = serde_json::from_str(r#"[{"id":"west","host":"h","reference":"default","name":"West","online":true,"routes":["10.0.0.0/24","10.11.0.0/16"]}]"#).unwrap();
+        let devices: Vec<Switch> = serde_json::from_str(r#"[{"id":"sw","host":"h","site":"west","console":"West","name":"","model":"USW","address":"10.11.0.2","status":"online"}]"#).unwrap();
+        let search = |q| rank_with_inventory(q, vec![item("Home")], &sites, &devices);
+        assert_eq!(search(" ").len(), 1);
+        assert_eq!(
+            search("10.11.0.0/16")[0].cmd,
+            Cmd::SiteResult("west".into(), "West".into())
+        );
+        let hits = search("10.11.0.2");
+        assert_eq!(hits[0].title, "USW");
+        assert_eq!(
+            hits[0].cmd,
+            Cmd::DeviceResult("sw".into(), Some("west".into()), "10.11.0.2".into())
+        );
+    }
 
     #[test]
     fn large_directory_search() {

@@ -647,12 +647,13 @@ fn run(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| MISSING)?;
-    let mut input = child.stdin.take().ok_or(CLOSED)?;
+    let input = Arc::new(std::sync::Mutex::new(child.stdin.take().ok_or(CLOSED)?));
+    let store_input = Arc::downgrade(&input);
     let output = child.stdout.take().ok_or(CLOSED)?;
     let stop = cancelled.clone();
     thread::spawn(move || {
         for buf in requests {
-            if stop.load(Ordering::Acquire) || input.write_all(&buf).is_err() {
+            if stop.load(Ordering::Acquire) || input.lock().unwrap().write_all(&buf).is_err() {
                 break;
             }
         }
@@ -669,6 +670,16 @@ fn run(
                 || line.last() != Some(&b'\n')
             {
                 break;
+            }
+            if line.starts_with(br#"{"bookmark_op":"#) {
+                let reply = crate::config::privacy::bookmark_reply(&line);
+                let Some(pipe) = store_input.upgrade() else {
+                    break;
+                };
+                if pipe.lock().unwrap().write_all(&reply).is_err() {
+                    break;
+                }
+                continue;
             }
             let result = parse(&line);
             let bad = result.is_err();

@@ -1,0 +1,9 @@
+Waypoint checks the signature on release announcements and remembers the newest verified version on this computer. It rejects older versions and continues to leave installation to you.
+
+Signed update channels require curl and GnuPG. Builds without a configured release server skip update checks. Quit Waypoint with Ctrl+Q before upgrading.
+
+Wi-Fi includes channel history, roaming changes and gateway health. Monitoring groups outages with recovery information and saves pending measurements on normal exit. Search ranks inventory matches without copying every device.
+
+Parallel account links close on router replacement or stale account status. Reopen affected links after recovery. Protection applies only to Waypoint connections.
+
+Back up settings before upgrading. Protected 0.3.0 profiles migrate saved UniFi links on launch. Older versions require a compatible pre-migration backup.

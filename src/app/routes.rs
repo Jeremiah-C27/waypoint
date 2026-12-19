@@ -92,7 +92,7 @@ impl Desktop {
                 }
             });
             if ui.button("Copy diagnostic summary").clicked() {
-                ui.ctx().copy_text(format!("{} · {}\nRevision {} · changing {} · active VPNs {} · parallel accounts {} · temporary Windows routes {} · relay peers {} · checks {}",crate::DISPLAY_NAME,std::env::consts::OS,v.revision,v.changing,v.active().count(),self.tailnets.connected(),self.tailnets.windows_routes().count(),self.tailnets.relayed_peers(),v.history.len()));
+                ui.ctx().copy_text(format!("{} · {}\nRevision {} · changing {} · active VPNs {} · parallel accounts {} · temporary Windows routes {} · relay peers {} · checks {}",crate::DISPLAY_NAME,std::env::consts::OS,v.revision,v.changing,v.active().count(),self.tailnets.connected(),self.tailnets.windows_routes().count(),self.tailnets.relayed_peers(),v.check_count));
             }
         });
     }

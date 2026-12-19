@@ -23,6 +23,8 @@ struct Minute {
     tcp: Option<f32>,
     checks: u32,
     offline: u32,
+    #[serde(default)]
+    degraded: u32,
     attempts: u32,
     failures: u32,
 }
@@ -38,6 +40,10 @@ enum Event {
     Online,
     Degraded,
     Offline,
+    Recovery { checks: u32, elapsed: u64 },
+    DnsIssue,
+    GatewayLoss,
+    GatewaySlow,
     NetworkChanged,
     SwitchIssue,
     SwitchLoss(usize),
@@ -56,6 +62,14 @@ impl Event {
             Self::Online => "Internet online",
             Self::Degraded => "Internet degraded",
             Self::Offline => "Internet offline",
+            Self::Recovery { checks, elapsed } => {
+                return format!(
+                    "Internet reachable · {checks} failed checks · {elapsed}s since first failure"
+                );
+            }
+            Self::DnsIssue => "Internet degraded · DNS lookup failed",
+            Self::GatewayLoss => "Internet degraded · gateway loss ≥ 20%",
+            Self::GatewaySlow => "Internet degraded · gateway latency above 100 ms",
             Self::NetworkChanged => "Network changed",
             Self::SwitchIssue => "Switch monitor needs attention",
             Self::SwitchLoss(count) => {
@@ -78,6 +92,9 @@ impl Event {
         matches!(
             self,
             Self::Degraded
+                | Self::DnsIssue
+                | Self::GatewayLoss
+                | Self::GatewaySlow
                 | Self::Offline
                 | Self::InterSiteDown
                 | Self::SwitchIssue
@@ -89,13 +106,21 @@ impl Event {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Log {
+    #[serde(skip)]
+    dirty: bool,
     keep: bool,
     minutes: VecDeque<Minute>,
     events: VecDeque<(u64, Event)>,
 }
 impl Log {
     fn minute(&mut self, at: u64) -> &mut Minute {
+        self.dirty = true;
         let at = at / 60;
+        if let Some(last) = self.minutes.back()
+            && last.at == at
+        {
+            return self.minutes.back_mut().expect("last minute is present");
+        }
         let index = self
             .minutes
             .binary_search_by_key(&at, |m| m.at)
@@ -112,14 +137,17 @@ impl Log {
         &mut self.minutes[index]
     }
     fn trim(&mut self, now: u64) {
+        let before = (self.minutes.len(), self.events.len());
         let end = now / 60;
         self.minutes.retain(|m| m.at <= end && end - m.at < DAY);
         self.minutes.truncate(DAY as usize);
         self.events
             .retain(|(at, _)| *at <= now && now - at < DAY * 60);
         self.events.truncate(MAX_EVENTS);
+        self.dirty |= before != (self.minutes.len(), self.events.len());
     }
     fn push(&mut self, now: u64, event: Event) {
+        self.dirty = true;
         self.events.push_front((now, event));
         self.events.truncate(MAX_EVENTS);
     }
@@ -150,7 +178,10 @@ impl Latency {
 pub(super) struct Panel {
     log: Log,
     loading: Job<Result<Log, String>>,
-    saving: Job<Result<(), String>>,
+    saving: Option<std::thread::JoinHandle<Result<(), String>>>,
+    removal_pending: bool,
+    last_trim: Option<u64>,
+    outage: Option<(u64, u32)>,
     ready: bool,
     storage_error: bool,
     flush: bool,
@@ -184,11 +215,22 @@ impl Desktop {
             self.m.info(event.message(), Tone::Error);
         }
         let instant = Instant::now();
-        let interval = Duration::from_secs(5);
-        if let Some(last) = panel.tick
+        let idle = v.link.device.is_empty()
+            && self.page != Page::History
+            && panel.accounts == 0
+            && panel.switch.is_none();
+        let interval = Duration::from_secs(if idle { 30 } else { 5 });
+        if panel.revision == Some(v.revision)
+            && !v
+                .checks
+                .as_ref()
+                .is_some_and(|c| panel.checked != Some(c.at))
+            && let Some(last) = panel.tick
             && instant.duration_since(last) < interval
         {
-            ctx.request_repaint_after(interval - instant.duration_since(last));
+            ctx.request_repaint_after(
+                (interval - instant.duration_since(last)).max(Duration::from_millis(50)),
+            );
             return;
         }
         ctx.request_repaint_after(interval);
@@ -201,25 +243,9 @@ impl Desktop {
             panel.log.push(now, Event::NetworkChanged);
             panel.latency = Latency::default();
             panel.verdict = None;
+            panel.outage = None;
         }
-        {
-            let state = self.m.lock();
-            let samples = state.traffic.series();
-            let start = samples.partition_point(|s| panel.sampled.is_some_and(|at| s.at <= at));
-            for s in samples.range(start..) {
-                let m = panel
-                    .log
-                    .minute(now.saturating_sub(instant.saturating_duration_since(s.at).as_secs()));
-                peak(&mut m.down, s.down_mbps);
-                peak(&mut m.up, s.up_mbps);
-                panel.sampled = Some(s.at);
-            }
-        }
-        for check in v.history.iter().rev() {
-            if panel.checked.is_none_or(|at| check.checks.at > at) {
-                panel.check(check);
-            }
-        }
+        panel.capture(&self.m, instant, now);
         let accounts = self.tailnets.connected();
         if accounts != panel.accounts {
             panel.accounts = accounts;
@@ -241,14 +267,78 @@ impl Desktop {
             _ => {}
         }
         panel.switch = switch;
-        panel.log.trim(now);
+        if panel.last_trim != Some(now / 60) {
+            panel.log.trim(now);
+            panel.last_trim = Some(now / 60);
+        }
     }
 }
 
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        let panel = &mut self.history;
+        if !panel.ready {
+            return;
+        }
+        panel.finish_write();
+        if panel.log.keep {
+            self.intersite.drain_history(panel);
+            let now = seconds(SystemTime::now());
+            panel.capture(&self.m, Instant::now(), now);
+            panel.log.trim(now);
+        }
+        if (panel.log.keep || panel.removal_pending || panel.flush)
+            && persist(panel.log.keep.then_some(&panel.log)).is_err()
+        {
+            eprintln!("Could not save the final Waypoint monitoring history change.");
+        }
+    }
+}
+
+fn persist(data: Option<&Log>) -> Result<(), String> {
+    match data {
+        Some(data) => config::save_json(FILE, data),
+        None => config::remove_inventory(FILE),
+    }
+}
+
+fn availability(checks: u64, offline: u64) -> Option<f64> {
+    (checks > 0).then(|| checks.saturating_sub(offline) as f64 * 100. / checks as f64)
+}
+
 impl Panel {
+    fn capture(&mut self, monitor: &Monitor, instant: Instant, now: u64) {
+        let state = monitor.lock();
+        let samples = state.traffic.series();
+        let start = samples.partition_point(|s| self.sampled.is_some_and(|at| s.at <= at));
+        for s in samples.range(start..) {
+            let m = self
+                .log
+                .minute(now.saturating_sub(instant.saturating_duration_since(s.at).as_secs()));
+            peak(&mut m.down, s.down_mbps);
+            peak(&mut m.up, s.up_mbps);
+            self.sampled = Some(s.at);
+        }
+        let n = state
+            .history
+            .partition_point(|r| self.checked.is_none_or(|at| r.checks.at > at));
+        for record in state.history.range(..n).rev() {
+            self.check(record);
+        }
+    }
+    fn finish_write(&mut self) {
+        if let Some(writer) = self.saving.take() {
+            self.storage_error = !matches!(writer.join(), Ok(Ok(())));
+            if !self.storage_error {
+                self.removal_pending = false;
+            }
+        }
+    }
     fn clear(&mut self, instant: Instant) {
         self.sampled = Some(instant);
         self.checked = Some(instant);
+        self.outage = None;
+        self.verdict = None;
         self.latency = Latency::default();
         self.log.minutes.clear();
         self.log.events.clear();
@@ -272,12 +362,21 @@ impl Panel {
         let event = match record.verdict {
             Verdict::Online => Event::Online,
             Verdict::Offline(_) => Event::Offline,
-            Verdict::Degraded(_) => Event::Degraded,
+            Verdict::Degraded(_) => match &record.checks.gateway {
+                Probe::Ok(p) if p.loss_pct >= 20. => Event::GatewayLoss,
+                Probe::Ok(p) if p.avg_ms > 100. => Event::GatewaySlow,
+                _ if matches!(record.checks.dns_ms, Probe::Failed(_)) => Event::DnsIssue,
+                _ => Event::Degraded,
+            },
         };
         let bucket = self.log.minute(at);
         bucket.checks = bucket.checks.saturating_add(1);
         if event == Event::Offline {
             bucket.offline = bucket.offline.saturating_add(1);
+            let (_, count) = self.outage.get_or_insert((at, 0));
+            *count = count.saturating_add(1);
+        } else if event != Event::Online {
+            bucket.degraded = bucket.degraded.saturating_add(1);
         }
         if let Probe::Ok(ping) = &record.checks.gateway {
             peak(&mut bucket.loss, ping.loss_pct);
@@ -289,6 +388,15 @@ impl Panel {
             }
         } else {
             self.latency.high = false;
+        }
+        if event != Event::Offline
+            && let Some((start, checks)) = self.outage.take()
+            && let Some(elapsed) = at.checked_sub(start)
+        {
+            self.event(at, Event::Recovery { checks, elapsed });
+            if event == Event::Online {
+                self.verdict = Some(event);
+            }
         }
         if self.verdict.replace(event) != Some(event) {
             self.event(at, event);
@@ -343,29 +451,41 @@ impl Panel {
                 return false;
             }
         }
-        if let Some(result) = self.saving.poll() {
-            self.storage_error = result.is_err();
+        if self
+            .saving
+            .as_ref()
+            .is_some_and(|writer| writer.is_finished())
+        {
+            self.finish_write();
         }
-        let due = self.log.keep
+        let due = (self.log.keep && (self.log.dirty || self.storage_error) || self.removal_pending)
             && self
                 .saved
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-        if !self.saving.busy() && (self.flush || due) {
+        if self.saving.is_none() && (self.flush || due) {
             self.flush = false;
             self.saved = Some(Instant::now());
             let data = self.log.keep.then(|| self.log.clone());
-            self.saving.start(move || match data {
-                Some(data) => config::save_json(FILE, &data),
-                None => config::remove_inventory(FILE),
-            });
+            self.removal_pending = data.is_none();
+            match std::thread::Builder::new()
+                .name("waypoint-history".into())
+                .spawn(move || persist(data.as_ref()))
+            {
+                Ok(writer) => {
+                    self.saving = Some(writer);
+                    self.log.dirty = false;
+                }
+                Err(_) => self.storage_error = true,
+            }
         }
-        if self.saving.busy() {
+        if self.saving.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         true
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
+        const AVAILABILITY_HINT: &str = "Share of completed internet checks with a response. Degraded checks count as reachable. Unmeasured periods are excluded.";
         if !self.ready {
             description(ui, "Loading history…");
             return;
@@ -383,7 +503,7 @@ impl Panel {
                 self.more = 0;
             }
             ui.add_space(12.);
-            ui.add_enabled_ui(!self.saving.busy(), |ui| {
+            ui.add_enabled_ui(self.saving.is_none(), |ui| {
                 if widgets::toggle(ui, &mut self.log.keep, "Save history locally").changed() {
                     self.flush = true;
                     ui.ctx().request_repaint();
@@ -403,7 +523,7 @@ impl Panel {
             } else if Button::ghost("Clear…").show(ui).clicked() {
                 self.confirm = true;
             }
-            if self.saving.busy() || self.flush {
+            if self.saving.is_some() || self.flush {
                 description(ui, "Saving…");
             }
         });
@@ -420,6 +540,7 @@ impl Panel {
         let rows = self.log.minutes.range(start..);
         let mut checks = 0u64;
         let mut offline = 0u64;
+        let mut degraded = 0u64;
         let mut attempts = 0u64;
         let mut failed = 0u64;
         let mut loss: Option<f32> = None;
@@ -430,6 +551,7 @@ impl Panel {
         for m in rows {
             checks += u64::from(m.checks);
             offline += u64::from(m.offline);
+            degraded += u64::from(m.degraded);
             attempts += u64::from(m.attempts);
             failed += u64::from(m.failures);
             for (value, slot) in [
@@ -448,7 +570,24 @@ impl Panel {
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 label(ui, text("Minute peaks", 15., Weight::Semibold, TEXT));
-                description(ui, &format!("{offline} offline / {checks} internet checks"));
+                if let Some(pct) = availability(checks, offline) {
+                    label(
+                        ui,
+                        text(
+                            format!("{pct:.2}% reachable"),
+                            13.,
+                            Weight::Medium,
+                            if offline > 0 { WARNING } else { SUCCESS },
+                        ),
+                    )
+                    .on_hover_text(AVAILABILITY_HINT);
+                    description(
+                        ui,
+                        &format!("{checks} checks · {offline} offline · {degraded} degraded"),
+                    );
+                } else {
+                    description(ui, "No internet checks in this period");
+                }
                 if let Some(loss) = loss {
                     description(ui, &format!("Gateway loss up to {loss:.0}%"));
                 }
@@ -611,6 +750,69 @@ mod tests {
         assert!(panel.checked.unwrap() >= record.checks.at);
         assert_eq!(panel.sampled, Some(now));
         assert!(panel.flush);
+        assert!(panel.outage.is_none());
+    }
+    #[test]
+    fn failed_checks_are_grouped_until_a_response() {
+        let mut panel = Panel::default();
+        let mut record = CheckRecord {
+            at: SystemTime::UNIX_EPOCH,
+            verdict: Verdict::Offline(String::new()),
+            checks: Checks {
+                gateway: Probe::Failed(String::new()),
+                dns_ms: Probe::Failed(String::new()),
+                internet_ms: Probe::Failed(String::new()),
+                internet_target: None,
+                public_ip: None,
+                at: Instant::now(),
+            },
+        };
+        panel.check(&record);
+        record.at += Duration::from_secs(30);
+        panel.check(&record);
+        record.at += Duration::from_secs(30);
+        record.verdict = Verdict::Degraded(String::new());
+        record.checks.internet_ms = Probe::Ok(5.);
+        panel.check(&record);
+        assert_eq!(panel.log.events.len(), 3);
+        assert_eq!(panel.log.events[0].1, Event::DnsIssue);
+        assert_eq!(
+            panel.log.events[1].1,
+            Event::Recovery {
+                checks: 2,
+                elapsed: 60
+            }
+        );
+        assert_eq!(panel.log.events[2].1, Event::Offline);
+        assert_eq!(panel.log.minutes[1].degraded, 1);
+        assert_eq!(availability(0, 0), None);
+        assert_eq!(availability(4, 1), Some(75.));
+    }
+
+    #[test]
+    fn shutdown_waits_for_earlier_writes_and_retries_failed_removal() {
+        let mut panel = Panel {
+            removal_pending: true,
+            saving: Some(std::thread::spawn(|| Err("busy".into()))),
+            ..Default::default()
+        };
+        panel.finish_write();
+        assert!(panel.storage_error && panel.removal_pending);
+        assert!(panel.saving.is_none());
+        panel.saving = Some(std::thread::spawn(|| Ok(())));
+        panel.finish_write();
+        assert!(!panel.storage_error && !panel.removal_pending);
+    }
+    #[test]
+    fn unchanged_log_does_not_request_another_write() {
+        let mut log = Log::default();
+        log.push(100, Event::Online);
+        assert!(log.dirty);
+        let mut restored: Log = serde_json::from_slice(&serde_json::to_vec(&log).unwrap()).unwrap();
+        restored.trim(101);
+        assert!(!restored.dirty);
+        restored.trim(100 + DAY * 60);
+        assert!(restored.dirty);
     }
     #[test]
     fn retains_only_bounded_recent_measurements() {

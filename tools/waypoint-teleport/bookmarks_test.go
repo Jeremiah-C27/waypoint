@@ -236,3 +236,40 @@ func TestSparseHostResolutionWithNetworkDevices(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopBookmarkStoreNeverFallsBackToPlaintext(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	subject := strings.Repeat("b", 64)
+	var stored []bookmark
+	a := account{bookmarkStore: func(op, id string, rows []bookmark) ([]bookmark, error) {
+		if id != subject {
+			t.Fatal("wrong account")
+		}
+		switch op {
+		case "save":
+			stored = rows
+		case "load":
+			return stored, nil
+		default:
+			t.Fatal("wrong operation")
+		}
+		return nil, nil
+	}}
+	siteRows, err := linkSites("Office | https://unifi.ui.com/consoles/testhost/network/default")
+	if err != nil || a.writeLinks(subject, siteRows) != nil {
+		t.Fatal("save")
+	}
+	if got, err := a.readLinks(subject); err != nil || len(got) != 1 || got[0].Name != "Office" {
+		t.Fatal("load", err, got)
+	}
+	a.bookmarkStore = func(string, string, []bookmark) ([]bookmark, error) { return nil, errBookmarks }
+	if a.writeLinks(subject, siteRows) == nil || a.writeLinks(subject, nil) == nil {
+		t.Fatal("failed desktop storage must block saves and deletion")
+	}
+	path, _ := linkPath(subject)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("unexpected plaintext file")
+	}
+}

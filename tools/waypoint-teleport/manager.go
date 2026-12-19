@@ -277,7 +277,7 @@ func (a *account) add(ctx context.Context, cmd command) ([]site, error) {
 		if cmd.Key != "" || cmd.Links != "" || cmd.Remember {
 			return nil, errInvalid
 		}
-		if err := writeLinks(a.subject, nil); err != nil {
+		if err := a.writeLinks(a.subject, nil); err != nil {
 			return nil, err
 		}
 		a.savedLinks = nil
@@ -350,7 +350,7 @@ func (a *account) add(ctx context.Context, cmd command) ([]site, error) {
 		if _, err = mergeDirectory(a.automatic, a.consoles, a.managed, a.visibleLinks(links)); err != nil {
 			return nil, err
 		}
-		if err = writeLinks(a.subject, saved); err != nil {
+		if err = a.writeLinks(a.subject, saved); err != nil {
 			return nil, err
 		}
 		a.savedLinks = saved

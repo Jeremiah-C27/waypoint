@@ -168,6 +168,89 @@ fn parse_survey(r: &mut Radio, text: &str) {
     r.survey = active.zip(busy);
 }
 
+#[cfg(not(windows))]
+pub(super) use cache::Cache;
+
+#[cfg(not(windows))]
+mod cache {
+    use super::super::{Context, Duration, Instant, Job, insights::Counts};
+    use super::{Radio, occupancy, run};
+    type Snapshot = (String, String, String, Counts);
+    #[derive(Default)]
+    pub(in crate::app::wifi) struct Cache {
+        pending: Job<Snapshot>,
+        snapshot: Option<Snapshot>,
+        next: Option<Instant>,
+    }
+    impl Cache {
+        fn matches(&self, r: &Radio) -> bool {
+            self.snapshot.as_ref().is_some_and(|(dev, band, bssid, _)| {
+                *dev == r.adapter && *band == r.band && *bssid == r.bssid
+            })
+        }
+        pub(in crate::app::wifi) fn get(&self, r: &Radio) -> Option<&Counts> {
+            if !self.matches(r) {
+                return None;
+            }
+            self.snapshot
+                .as_ref()
+                .map(|s| &s.3)
+                .filter(|c| !c.is_empty())
+        }
+        pub(in crate::app::wifi) fn tick(&mut self, ctx: &Context, r: &Radio, now: Instant) {
+            if let Some(snapshot) = self.pending.poll() {
+                self.snapshot = Some(snapshot);
+                self.next = Some(now + Duration::from_secs(30));
+            }
+            if self.pending.busy() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+                return;
+            }
+            if r.adapter.is_empty()
+                || r.band.is_empty()
+                || (self.matches(r) && self.next.is_some_and(|t| now < t))
+            {
+                return;
+            }
+            let dev = r.adapter.clone();
+            let band = r.band.clone();
+            let bssid = r.bssid.clone();
+            self.pending.start(move || {
+                // Ask for frequencies only. No neighboring names or hardware addresses.
+                let args = [
+                    "-t", "-f", "FREQ", "device", "wifi", "list", "ifname", &dev, "--rescan", "no",
+                ];
+                let counts = run("/usr/bin/nmcli", &args)
+                    .map(|s| occupancy(&s, &band))
+                    .unwrap_or_default();
+                (dev, band, bssid, counts)
+            });
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+}
+
+fn occupancy(output: &str, band: &str) -> super::insights::Counts {
+    let mut counts = super::insights::Counts::new();
+    for freq in output.lines().filter_map(number) {
+        let mut r = Radio::default();
+        frequency(&mut r, freq);
+        if r.band == band
+            && let Some(ch) = r.channel
+        {
+            *counts.entry(ch).or_default() += 1;
+        }
+    }
+    counts
+}
+
+#[test]
+fn cached_channel_counts_separate_bands() {
+    let c = occupancy("2412 MHz\n5955 MHz\n5180 MHz\n5180 MHz\nunknown\n", "5 GHz");
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[&36], 2);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

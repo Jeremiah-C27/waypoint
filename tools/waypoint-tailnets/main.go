@@ -91,9 +91,8 @@ func show(st *ipnstate.Status) status {
 	return s
 }
 
-// A subnet may fail over to a second router advertising the same prefix.
-// A broader fallback, a new more-specific route, or a reassigned peer IP
-// instead requires the user to reopen the connection.
+// Bind both the prefix and the exact peer chosen at setup. Even a second
+// router advertising an identical range may lead to a different private LAN.
 type binding struct {
 	addr   netip.Addr
 	subnet netip.Prefix
@@ -115,6 +114,7 @@ func resolve(st *ipnstate.Status, target string) (binding, error) {
 	target = strings.TrimSuffix(strings.TrimSpace(target), ".")
 	addr, _ := netip.ParseAddr(target)
 	var found binding
+	ambiguous := false
 	for _, p := range st.Peer {
 		if len(p.TailscaleIPs) == 0 {
 			continue
@@ -128,7 +128,10 @@ func resolve(st *ipnstate.Status, target string) (binding, error) {
 			if addr.IsPrivate() && p.PrimaryRoutes != nil {
 				for _, r := range p.PrimaryRoutes.All() {
 					if r.Bits() > found.subnet.Bits() && r.Contains(addr) && privateRoute(r) {
-						found = binding{addr: addr, subnet: r}
+						found = binding{addr: addr, subnet: r, peer: p.ID}
+						ambiguous = false
+					} else if r == found.subnet && r.IsValid() && p.ID != found.peer {
+						ambiguous = true
 					}
 				}
 			}
@@ -142,6 +145,9 @@ func resolve(st *ipnstate.Status, target string) (binding, error) {
 			}
 			found = binding{addr: p.TailscaleIPs[0], peer: p.ID}
 		}
+	}
+	if ambiguous {
+		return binding{}, errors.New("Multiple routers claim this subnet. Wait for routing to settle.")
 	}
 	if found.addr.IsValid() {
 		if r := found.subnet; addr.Is4() && r.IsValid() && r.Bits() < 31 && (addr == r.Addr() || addr == subnetLast(r)) {
@@ -157,7 +163,15 @@ func (b binding) valid(st *ipnstate.Status) bool {
 		return false
 	}
 	other, err := resolve(st, b.addr.String())
-	return err == nil && other == b
+	if err != nil || other != b || b.peer == "" {
+		return false
+	}
+	for _, p := range st.Peer {
+		if p.ID == b.peer {
+			return p.Online && !p.Expired
+		}
+	}
+	return false
 }
 
 func main() {
@@ -246,6 +260,7 @@ func main() {
 		st, e := lc.Status(ctx)
 		if e == nil && st.BackendState == "Running" && !pinned.accept(st) {
 			cancel()
+			closeLinks(links, nil)
 			fail("The account identity changed or is unavailable. Reconnect this account.")
 			return
 		}
@@ -273,12 +288,13 @@ func main() {
 			st = &ipnstate.Status{BackendState: "Unavailable"}
 		}
 		for key, f := range links {
-			if !f.available(st) {
-				f.stop()
-				delete(links, key)
-				out.Encode(map[string]uint16{"Closed": key})
-				fail("Closed access to " + f.Target + " because the route disappeared or conflicts with another connection.")
+			if f.available(st) && f.renew() {
+				continue
 			}
+			f.stop()
+			delete(links, key)
+			out.Encode(map[string]uint16{"Closed": key})
+			fail("Closed access to " + f.Target + " because the peer, routing or account status changed.")
 		}
 		if watch.addr.IsValid() {
 			if !watch.valid(st) {
@@ -409,9 +425,10 @@ func main() {
 					break wait
 				}
 				addr := path.addr
+				guard := newGuard(path, pinned, lc.Status)
 				var f *forward
 				if c.Service == "Windows" {
-					f, e = hostRoute(node, addr)
+					f, e = hostRoute(node, addr, guard.check)
 					if e == nil {
 						for i := uint16(1); i <= 64; i++ {
 							if links[i] == nil {
@@ -421,13 +438,15 @@ func main() {
 						}
 					}
 				} else {
-					f, e = open(node, addr, c.Service, c.Port)
+					f, e = open(node, addr, c.Service, c.Port, guard.check)
 				}
 				if e != nil {
+					guard.revoke()
 					fail(e.Error())
 					continue
 				}
 				f.path = path
+				f.supervise(guard, linkTTL)
 				if !f.available(current()) {
 					f.stop()
 					fail("The route changed during setup. Review the route and retry.")
@@ -458,7 +477,7 @@ type identity struct {
 }
 
 func (id *identity) accept(st *ipnstate.Status) bool {
-	if st.Self == nil || st.Self.ID == "" || st.CurrentTailnet == nil {
+	if st == nil || st.Self == nil || st.Self.ID == "" || st.Self.Expired || st.CurrentTailnet == nil {
 		return false
 	}
 	current := identity{st.Self.ID, st.CurrentTailnet.StableID, st.Self.UserID}

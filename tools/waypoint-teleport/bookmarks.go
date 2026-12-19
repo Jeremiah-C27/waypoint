@@ -56,7 +56,7 @@ func (a *account) removeLink(id string) ([]site, error) {
 	}
 	if slices.ContainsFunc(a.savedLinks, match) {
 		// Refuse to overwrite a changed or unreadable list from another instance.
-		disk, err := readLinks(a.subject)
+		disk, err := a.readLinks(a.subject)
 		if err != nil {
 			return nil, errBookmarks
 		}
@@ -66,7 +66,7 @@ func (a *account) removeLink(id string) ([]site, error) {
 			return nil, errLinkChanged
 		}
 		remaining := slices.DeleteFunc(disk, match)
-		if err = writeLinks(a.subject, remaining); err != nil {
+		if err = a.writeLinks(a.subject, remaining); err != nil {
 			return nil, err
 		}
 		a.savedLinks = remaining
@@ -90,7 +90,15 @@ func linkPath(subject string) (string, error) {
 	return filepath.Join(base, "Waypoint", "unifi-links-"+subject+".json"), nil
 }
 
-func readLinks(subject string) ([]site, error) {
+func readLinks(subject string) ([]site, error) { return (&account{}).readLinks(subject) }
+func (a *account) readLinks(subject string) ([]site, error) {
+	if a.bookmarkStore != nil {
+		rows, err := a.bookmarkStore("load", subject, nil)
+		if err != nil {
+			return nil, errBookmarks
+		}
+		return decodeLinks(rows)
+	}
 	path, err := linkPath(subject)
 	if err != nil {
 		return nil, err
@@ -113,6 +121,12 @@ func readLinks(subject string) ([]site, error) {
 	if err != nil || len(b) > max || json.Unmarshal(b, &saved) != nil || len(saved) > 128 {
 		return nil, errBookmarks
 	}
+	return decodeLinks(saved)
+}
+func decodeLinks(saved []bookmark) ([]site, error) {
+	if len(saved) > 128 {
+		return nil, errBookmarks
+	}
 	var rows []site
 	for _, v := range saved {
 		if !identifier(v.Host) || !reference(v.Reference) || len(v.Label) > 128 || strings.IndexFunc(v.Label, unicode.IsControl) >= 0 {
@@ -126,12 +140,12 @@ func readLinks(subject string) ([]site, error) {
 	return combine(rows, nil)
 }
 
-func writeLinks(subject string, rows []site) error {
+func (a *account) writeLinks(subject string, rows []site) error {
 	path, err := linkPath(subject)
 	if err != nil || len(rows) > 128 {
 		return errBookmarks
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 && a.bookmarkStore == nil {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return errBookmarks
 		}
@@ -147,6 +161,10 @@ func writeLinks(subject string, rows []site) error {
 			return errBookmarks
 		}
 		saved = append(saved, bookmark{row.Host, row.Reference, label, row.NetworkServer})
+	}
+	if a.bookmarkStore != nil {
+		_, err := a.bookmarkStore("save", subject, saved)
+		return err
 	}
 	dir := filepath.Dir(path)
 	if os.MkdirAll(dir, 0700) != nil {

@@ -14,11 +14,11 @@ From the checkout containing the release scripts, choose the source directory an
 
 ```bash
 unset WAYPOINT_RELEASE_URL
-distribution/build.sh . target/build-0.3.0 --windows
-distribution/stage-local.sh target/build-0.3.0 target/site-0.3.0
+distribution/build.sh . target/build-0.3.1 --windows
+distribution/stage-local.sh target/build-0.3.1 target/site-0.3.1
 ```
 
-Open `target/site-0.3.0/index.html` to inspect the result. The direct installers are usable locally. The bootstrap URL is intentionally reserved under .invalid. Local staging creates a temporary 30-day test key and deletes its secret afterwards. Do not reuse this key for production. The Windows setup is unsigned. Linux packages built on this VM require glibc 2.39 or newer. The tested installation target is Ubuntu 24.04 x86-64.
+Open `target/site-0.3.1/index.html` to inspect the result. The direct installers are usable locally. The bootstrap URL is intentionally reserved under .invalid. Local staging creates a temporary 30-day test key and deletes its secret afterwards. Do not reuse this key for production. The Windows setup is unsigned. Linux packages built on this VM require glibc 2.39 or newer. The tested installation target is Ubuntu 24.04 x86-64.
 
 Builds exclude the development vault with `--no-default-features`. The newer builder creates the matching Go helpers before compiling the desktop and checks their embedded hashes. Keep packaged binaries unchanged. The package installs a launcher and preserves the helper locations. The desktop uses the system keyring for supported features. MIT applies to Waypoint code. Third-party files keep their own terms, including Wintun and the vendored libraries.
 
@@ -32,14 +32,16 @@ Waypoint never silently installs software. Interactive Windows Setup presents no
 
 ## Stage a future release
 
-Choose a stable HTTPS base without a trailing slash, set `WAYPOINT_RELEASE_URL` **before** building and repeat the build in a fresh directory. Use a persistent OpenPGP signing key outside the checkout as described in [repository/README.md](repository/README.md). For Windows, replace the test installer with the validated signed output described in [windows/README.md](windows/README.md). Use MIT for the WinGet license. Keep the same version, notes and base URL on both platforms.
+Choose a stable HTTPS base without a trailing slash, set `WAYPOINT_RELEASE_URL` and `WAYPOINT_RELEASE_FINGERPRINT` (the 40-digit primary OpenPGP fingerprint) **before** building both desktop targets and repeat the build in a fresh directory. Use a persistent OpenPGP signing key outside the checkout as described in [repository/README.md](repository/README.md). For Windows, replace the test installer with the validated signed output described in [windows/README.md](windows/README.md). Use MIT for the WinGet license. Keep the same version, notes and base URL on both platforms.
 
 ```bash
 python3 distribution/stage.py "$BUILD" "$FRESH_SITE" "$PRIMARY_FINGERPRINT" --previous "$LAST_SITE"
 (cd "$FRESH_SITE" && sha256sum -c SHA256SUMS)
 ```
 
-Staging verifies the previous SHA256SUMS signature against the chosen primary key and compares every file before reusing it. Production Windows setup requires its matching .sha256 file and a valid Authenticode signature checked by osslsigncode. Verify both SHA256SUMS.asc and latest.json.asc with a keyring containing only the independently confirmed release key. The desktop currently reads HTTPS notifications. Detached feed verification happens during staging and is available to operators.
+Staging verifies the previous SHA256SUMS signature against the chosen primary key and compares every file before reusing it. Production Windows setup requires its matching .sha256 file and a valid Authenticode signature checked by osslsigncode. Verify both SHA256SUMS.asc and latest.json.asc with a keyring containing only the independently confirmed release key. The desktop verifies the detached binary signature on the HTTPS feed with GnuPG in a temporary directory before reading release notes. It accepts only the primary fingerprint embedded at build time or a signing subkey under that primary. Install curl and GnuPG, using the standard GnuPG installation under Program Files on Windows. Missing tools, an absent pin or a failed check prevent update announcements. Use a small armored public key. Each downloaded file must fit within 64 KiB.
+
+The client records the highest verified version in release.version in the per-user configuration directory. It rejects signed versions below that value or below the running build. Roll back code by publishing a higher patch version. A fresh profile has no history beyond its installed version. This prevents downgrades, but a replay of the same release can still delay news of a newer one.
 
 Omit `--previous` for the first release. Reuse the prior local site for each later release to preserve package files and historical notes. Bump the version for every change. A rollback should ship a higher version containing the last known good code. Keep Windows and Linux in sync because they share latest.json.
 

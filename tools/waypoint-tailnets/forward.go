@@ -14,6 +14,7 @@ import (
 
 type forward struct {
 	path            binding
+	renew           func() bool
 	healthy         func() bool
 	done            <-chan struct{}
 	Local, Port     uint16
@@ -21,7 +22,7 @@ type forward struct {
 	stop            context.CancelFunc
 }
 
-func open(node *tsnet.Server, addr netip.Addr, service string, port uint16) (*forward, error) {
+func open(node *tsnet.Server, addr netip.Addr, service string, port uint16, allowed func(context.Context) bool) (*forward, error) {
 	udp := false
 	switch service {
 	case "Proxmox", "HTTP", "HTTPS", "RDP", "SSH":
@@ -43,7 +44,7 @@ func open(node *tsnet.Server, addr netip.Addr, service string, port uint16) (*fo
 	dial := func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		if !d.UseNetstackForIP(addr) {
+		if !allowed(ctx) || !d.UseNetstackForIP(addr) {
 			return nil, errors.New("route withdrawn")
 		}
 		if udp {

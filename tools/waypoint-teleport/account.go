@@ -69,7 +69,8 @@ type challenge struct {
 }
 
 type account struct {
-	background bool
+	bookmarkStore func(string, string, []bookmark) ([]bookmark, error)
+	background    bool
 	inventoryState
 	automatic []site
 	managed   []site

@@ -82,6 +82,7 @@ struct View {
     speed: SpeedState,
     speeds: VecDeque<(SystemTime, Speed)>,
     history: VecDeque<CheckRecord>,
+    check_count: usize,
     settings: Settings,
     tray: bool,
     tailscale: crate::monitor::TailscaleState,
@@ -251,7 +252,12 @@ impl Desktop {
             last_undo: s.last_undo.clone(),
             speed: s.speed.clone(),
             speeds: s.speeds.clone(),
-            history: s.history.clone(),
+            history: if self.page == Page::Diagnostics {
+                s.history.iter().take(12).cloned().collect()
+            } else {
+                VecDeque::new()
+            },
+            check_count: s.history.len(),
             settings: s.settings.clone(),
             tray: s.tray,
             tailscale: s.tailscale.clone(),
@@ -1434,7 +1440,26 @@ impl Desktop {
                 }
             });
         });
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Background workers wake us immediately on changes. Only refresh
+        // relative timestamps periodically when the page is otherwise idle.
+        ctx.request_repaint_after(Duration::from_secs(
+            if matches!(
+                self.page,
+                Page::Diagnostics
+                    | Page::Destination
+                    | Page::InterSite
+                    | Page::Tailscale
+                    | Page::Teleport
+                    | Page::Switches
+                    | Page::Ipmi
+                    | Page::Teaming
+                    | Page::Vpn(_)
+            ) {
+                1
+            } else {
+                30
+            },
+        ));
     }
 
     fn page(&mut self, ui: &mut Ui, v: &View) {
@@ -1496,7 +1521,7 @@ impl Desktop {
                     _ => self.diagnostics(ui, v),
                 }
             }
-            Page::Wifi => self.wifi.show(ui),
+            Page::Wifi => self.wifi.show(ui, &v.link, v.checks.as_ref()),
             Page::History => self.history.show(ui),
             Page::Settings => self.settings(ui, v),
             #[cfg(feature = "dev-vault")]
@@ -2845,40 +2870,12 @@ impl Desktop {
                                 cmd: Cmd::ProfileResult(id.into()),
                             });
                         }
-                        if let Some(dir) = self.teleport.directory() {
-                            for s in dir.sites {
-                                items.push(Item {
-                                    title: s.name.clone(),
-                                    subtitle: s.routes.join(" · "),
-                                    group: "UniFi sites",
-                                    hint: None,
-                                    icon: Icon::Globe,
-                                    cmd: Cmd::SiteResult(s.id.clone(), s.name.clone()),
-                                });
-                            }
-                            for d in &dir.data.switches {
-                                let addr = d.address.map(|ip| ip.to_string()).unwrap_or_default();
-                                let title = if d.name.is_empty() {
-                                    d.model.clone()
-                                } else {
-                                    d.name.clone()
-                                };
-                                items.push(Item {
-                                    subtitle: format!("{} · {} · {}", d.console, d.model, addr),
-                                    group: "UniFi devices",
-                                    hint: None,
-                                    icon: Icon::Ethernet,
-                                    cmd: Cmd::DeviceResult(
-                                        d.id.clone(),
-                                        d.site.clone(),
-                                        if addr.is_empty() { title.clone() } else { addr },
-                                    ),
-                                    title,
-                                });
-                            }
-                        }
                     }
-                    let items = palette::rank(q, items);
+                    let items = if let Some(dir) = self.teleport.directory() {
+                        palette::rank_with_inventory(q, items, dir.sites, &dir.data.switches)
+                    } else {
+                        palette::rank(q, items)
+                    };
                     let selected = palette::selection(&items, &mut p.selected, movement);
                     if enter && let Some(index) = selected {
                         run = Some(items[index].cmd.clone());
@@ -3456,6 +3453,10 @@ impl eframe::App for Desktop {
             tray.update(&self.m)
         }
         self.frames = self.frames.saturating_add(1);
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WAYPOINT_FRAME_TIMING").is_some() {
+            eprintln!("Frame {:?} {:?}", Instant::now(), ctx.repaint_causes());
+        }
         if self.start_hidden && self.frames == 2 {
             if v.tray {
                 self.hide(ctx);

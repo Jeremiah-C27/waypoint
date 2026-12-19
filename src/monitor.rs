@@ -194,6 +194,7 @@ impl Drop for NetworkChange {
         }
         drop(s);
         self.monitor.changed();
+        self.monitor.publish();
         self.monitor.poke(true, self.routes);
     }
 }
@@ -387,14 +388,17 @@ impl Monitor {
             let counters = network::windows::counters_by_index(link.interface_index);
             #[cfg(not(windows))]
             let counters = network::counters(&link.device);
+            let mut redraw = false;
             {
                 let mut s = self.lock();
                 if s.revision == revision && !s.routes_changing && s.link.device == link.device {
+                    let old = s.traffic.latest().copied();
                     s.traffic.set_rate(rate);
                     s.traffic.push(Instant::now(), &link.device, counters);
+                    redraw = traffic_redraw(old.as_ref(), s.traffic.latest());
                 }
             }
-            if active && !link.device.is_empty() {
+            if active && redraw {
                 self.changed();
             }
             std::thread::sleep(rate.interval());
@@ -423,6 +427,7 @@ impl Monitor {
             }
             self.refresh_tailscale(want_profiles);
             let now = Instant::now();
+            let mut link_changed = false;
             if now.duration_since(last_link) >= Duration::from_secs(3) || want_checks {
                 last_link = now;
                 let link = network::link();
@@ -441,6 +446,7 @@ impl Monitor {
                     || s.link.route6 != link.route6
                     || s.link.has_ipv4 != link.has_ipv4;
                 if s.link != link {
+                    link_changed = true;
                     s.link = link;
                 }
                 if route_changed {
@@ -468,8 +474,10 @@ impl Monitor {
                 pending_checks = false;
                 last_checks = Some(now);
             }
-            self.changed();
-            self.publish();
+            if link_changed || want_profiles || want_checks {
+                self.changed();
+                self.publish();
+            }
         }
     }
 
@@ -477,12 +485,14 @@ impl Monitor {
         let Ok(serial) = self.refreshing.try_lock() else {
             return;
         };
-        self.refresh_profiles_serialized();
+        let changed = self.refresh_profiles_serialized();
         drop(serial);
-        self.publish();
+        if changed {
+            self.publish();
+        }
     }
 
-    fn refresh_profiles_serialized(self: &Arc<Self>) {
+    fn refresh_profiles_serialized(self: &Arc<Self>) -> bool {
         let result = network::profiles();
         let active: Vec<String> = match &result {
             Ok(rows) => rows
@@ -498,10 +508,13 @@ impl Monitor {
             .collect();
         let mut dropped = Vec::new();
         let mut rerun = false;
+        let changed;
         {
             let mut s = self.lock();
             match result {
                 Ok(rows) => {
+                    changed =
+                        s.inventory != Inventory::Ready || s.sites != rows || s.tunnels != tunnels;
                     let loaded = s.inventory != Inventory::Loading;
                     if loaded
                         && !s.routes_changing
@@ -533,12 +546,14 @@ impl Monitor {
                     s.tunnels = tunnels;
                 }
                 Err(e) => {
-                    s.inventory = match s.inventory {
+                    let inventory = match s.inventory {
                         Inventory::Ready | Inventory::Stale(_) if !s.sites.is_empty() => {
                             Inventory::Stale(e)
                         }
                         _ => Inventory::Failed(e),
                     };
+                    changed = s.inventory != inventory;
+                    s.inventory = inventory;
                 }
             }
             if s.settings.notifications {
@@ -557,7 +572,10 @@ impl Monitor {
         if rerun {
             self.poke(false, true);
         }
-        self.changed();
+        if changed {
+            self.changed();
+        }
+        changed
     }
 
     fn start_checks(self: &Arc<Self>) -> bool {
@@ -598,6 +616,7 @@ impl Monitor {
                 notify(title, &message);
             }
             me.changed();
+            me.publish();
         });
         true
     }
@@ -706,3 +725,39 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests;
+
+// Continue recording every sample in the background. A flat zero series
+// needs a redraw on entry and on the first new byte, not on every tick.
+fn traffic_redraw(before: Option<&network::Sample>, after: Option<&network::Sample>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => {
+            a.at != b.at
+                && (b.gap_before
+                    || a.down_mbps != 0.
+                    || a.up_mbps != 0.
+                    || b.down_mbps != 0.
+                    || b.up_mbps != 0.)
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+#[test]
+fn idle_traffic_still_shows_transitions() {
+    let a = network::Sample {
+        at: Instant::now(),
+        down_mbps: 0.,
+        up_mbps: 0.,
+        gap_before: false,
+    };
+    let b = network::Sample {
+        at: a.at + Duration::from_millis(100),
+        ..a
+    };
+    let busy = network::Sample { up_mbps: 1., ..b };
+    assert!(!traffic_redraw(None, None));
+    assert!(!traffic_redraw(Some(&a), Some(&b)));
+    assert!(traffic_redraw(Some(&a), Some(&busy)));
+    assert!(traffic_redraw(Some(&busy), Some(&a)));
+    assert!(traffic_redraw(Some(&a), None));
+}

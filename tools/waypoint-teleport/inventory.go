@@ -265,7 +265,7 @@ func (a *account) list(ctx context.Context) ([]site, error) {
 	a.refreshConsoles(ctx, g)
 	if !a.linksLoaded {
 		a.linksLoaded = true
-		saved, err := readLinks(a.subject)
+		saved, err := a.readLinks(a.subject)
 		if err != nil {
 			a.linkIssue = true
 		} else {

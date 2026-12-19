@@ -48,7 +48,7 @@ func holdDriver() (*os.File, error) {
 
 var errDriver = errors.New("Extract the original wintun.dll beside Waypoint.")
 
-func hostRoute(node *tsnet.Server, host netip.Addr) (*forward, error) {
+func hostRoute(node *tsnet.Server, host netip.Addr, allowed func(context.Context) bool) (*forward, error) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return nil, errors.New("Restart Waypoint as administrator to add a Windows host route.")
 	}
@@ -102,13 +102,16 @@ func hostRoute(node *tsnet.Server, host netip.Addr) (*forward, error) {
 	ctx, stop := context.WithCancel(context.Background())
 	b := bridge{local: local, host: host, send: func(data []byte) { dev.Write([][]byte{data}, 0) },
 		ping: func(c context.Context) bool {
+			if !allowed(c) || !d.UseNetstackForIP(host) {
+				return false
+			}
 			r, e := lc.Ping(c, host, tailcfg.PingICMP)
 			return e == nil && r != nil && r.Err == "" && r.NodeIP == host.String()
 		},
 		dial: func(c context.Context, port uint16) (net.Conn, error) {
 			c, cancel := context.WithTimeout(c, 10*time.Second)
 			defer cancel()
-			if !d.UseNetstackForIP(host) {
+			if !allowed(c) || !d.UseNetstackForIP(host) {
 				return nil, errors.New("route withdrawn")
 			}
 			return d.NetstackDialTCP(c, netip.AddrPortFrom(host, port))

@@ -44,6 +44,7 @@ fn managed(file: &str) -> bool {
             | "tailnets.json"
             | "wifiman-app.json"
             | "history-v1.json"
+            | "pineapple.json"
     ) || file
         .strip_suffix(".json")
         .and_then(|s| {
@@ -133,34 +134,75 @@ fn lock(dir: &Path, name: &str) -> Result<File, String> {
 fn pending(marker: &[u8], key: &[u8]) -> Result<bool, String> {
     match open(key, MARKER, marker)?.as_slice() {
         b"pending" => Ok(true),
-        b"complete" => Ok(false),
+        b"complete" | b"complete-v2" => Ok(false),
         _ => Err(INVALID.into()),
     }
 }
 
+fn bookmark_dir() -> Result<std::path::PathBuf, String> {
+    directories::BaseDirs::new()
+        .map(|d| d.config_dir().join("Waypoint"))
+        .ok_or_else(|| INVALID.into())
+}
+
+fn is_bookmark(file: &str) -> bool {
+    file.strip_prefix("unifi-links-")
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn migrate(dir: &Path, key: &[u8]) -> Result<(), String> {
+    migrate_with_links(dir, &bookmark_dir()?, key)
+}
+fn migrate_with_links(dir: &Path, links: &Path, key: &[u8]) -> Result<(), String> {
     let _guard = lock(dir, ".inventory.lock")?;
-    match read(&dir.join(MARKER), 64)? {
-        None => write(dir, MARKER, &seal(key, MARKER, b"pending")?)?,
-        Some(marker) if !pending(&marker, key)? => return Ok(()),
-        _ => {}
-    }
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let name = entry.map_err(|e| e.to_string())?.file_name();
-        let Some(file) = name.to_str().filter(|s| managed(s)) else {
+    let profiles_complete = match read(&dir.join(MARKER), 64)? {
+        None => {
+            write(dir, MARKER, &seal(key, MARKER, b"pending")?)?;
+            false
+        }
+        Some(marker) => match open(key, MARKER, &marker)?.as_slice() {
+            b"complete-v2" => return Ok(()),
+            // 0.3.0 already protected profiles. Only migrate the separate bookmarks.
+            b"complete" => true,
+            b"pending" => false,
+            _ => return Err(INVALID.into()),
+        },
+    };
+    for (dir, bookmarks) in [(dir, false), (links, true)] {
+        if profiles_complete && !bookmarks {
             continue;
-        };
-        let bytes = read(&dir.join(file), MAX + OVERHEAD)?.ok_or(INVALID)?;
-        if bytes.starts_with(HEADER) {
-            open(key, file, &bytes)?;
-        } else {
-            if bytes.len() > MAX {
-                return Err(INVALID.into());
+        }
+        if bookmarks {
+            match fs::symlink_metadata(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(m) if m.is_dir() => {}
+                _ => return Err(INVALID.into()),
             }
-            write(dir, file, &seal(key, file, &bytes)?)?;
+        }
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let name = entry.map_err(|e| e.to_string())?.file_name();
+            let Some(file) = name.to_str().filter(|s| {
+                if bookmarks {
+                    is_bookmark(s)
+                } else {
+                    managed(s)
+                }
+            }) else {
+                continue;
+            };
+            let bytes = read(&dir.join(file), MAX + OVERHEAD)?.ok_or(INVALID)?;
+            if bytes.starts_with(HEADER) {
+                open(key, file, &bytes)?;
+            } else {
+                if bytes.len() > MAX {
+                    return Err(INVALID.into());
+                }
+                write(dir, file, &seal(key, file, &bytes)?)?;
+            }
         }
     }
-    write(dir, MARKER, &seal(key, MARKER, b"complete")?)
+    write(dir, MARKER, &seal(key, MARKER, b"complete-v2")?)
 }
 
 fn keyring_key(create: bool) -> Result<Bytes, String> {
@@ -211,7 +253,7 @@ pub fn prepare() {
         let result = keyring_key(false).and_then(|k| pending(&marker, &k).map(|_| k));
         let _ = tx.send(result);
         set_result(active_key().and_then(|k| {
-            if pending(&marker, k)? {
+            if open(k, MARKER, &marker)?.as_slice() != b"complete-v2" {
                 migrate(&dir, k)?
             }
             Ok(())
@@ -246,7 +288,7 @@ pub fn settings(ui: &mut eframe::egui::Ui) {
     let mut status = STATUS.lock().unwrap();
     ui.horizontal_wrapped(|ui| {
         ui.label("Local inventory").on_hover_text(
-            "IPMI profiles, destinations, Tailscale profiles, WiFiman path, monitoring history and UniFi inventory"
+            "IPMI profiles, destinations, Tailscale profiles, WiFiman path, monitoring history, UniFi bookmarks and inventory"
         );
         match &*status {
             State::Off => {
@@ -342,12 +384,114 @@ pub fn remove_inventory(file: &str) -> Result<(), String> {
     }
 }
 
+// Only the packaged helper speaks this private stdin/stdout protocol. It never
+// receives the inventory key. Preserve the historical OS-specific Go directory.
+pub(crate) fn bookmark_reply(line: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(
+        bookmark_request(line)
+            .unwrap_or_else(|_| br#"{"op":"bookmark_reply","bookmark_ok":false}"#.to_vec()),
+    );
+    out.push(b'\n');
+    out
+}
+fn bookmark_request(line: &[u8]) -> Result<Vec<u8>, String> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        bookmark_op: String,
+        subject: String,
+        rows: Option<Vec<serde_json::Value>>,
+    }
+    if line.len() > 300 * 1024 {
+        return Err(INVALID.into());
+    }
+    let req: Request = serde_json::from_slice(line).map_err(|_| INVALID)?;
+    let file = format!("unifi-links-{}.json", req.subject);
+    if !is_bookmark(&file) {
+        return Err(INVALID.into());
+    }
+    let dir = config_dir().ok_or(INVALID)?;
+    let links = bookmark_dir()?;
+    let _guard = lock(&dir, ".inventory.lock")?;
+    let mode = protection(&dir)?;
+    bookmark_io(&links, &file, mode, &req.bookmark_op, req.rows)
+}
+fn bookmark_io(
+    links: &Path,
+    file: &str,
+    mode: Option<(&[u8], bool)>,
+    op: &str,
+    rows: Option<Vec<serde_json::Value>>,
+) -> Result<Vec<u8>, String> {
+    fs::create_dir_all(links).map_err(|_| INVALID)?;
+    if !fs::symlink_metadata(links).is_ok_and(|m| m.is_dir()) {
+        return Err(INVALID.into());
+    }
+    let path = links.join(file);
+    let existing = read(&path, 256 * 1024 + OVERHEAD)?
+        .map(|b| decode(file, b, mode))
+        .transpose()?;
+    let rows = match op {
+        "load" => match existing {
+            Some(data) => {
+                serde_json::from_slice::<Vec<serde_json::Value>>(&data).map_err(|_| INVALID)?
+            }
+            None => vec![],
+        },
+        "save" => {
+            let rows = rows.ok_or(INVALID)?;
+            if rows.len() > 128 {
+                return Err(INVALID.into());
+            }
+            if rows.is_empty() {
+                if existing.is_some() {
+                    fs::remove_file(path).map_err(|_| INVALID)?;
+                }
+            } else {
+                let data = Zeroizing::new(serde_json::to_vec(&rows).map_err(|_| INVALID)?);
+                if data.len() > 256 * 1024 {
+                    return Err(INVALID.into());
+                }
+                match mode {
+                    Some((key, _)) => write(links, file, &seal(key, file, &data)?)?,
+                    None => write(links, file, &data)?,
+                }
+            }
+            vec![]
+        }
+        _ => return Err(INVALID.into()),
+    };
+    if rows.len() > 128 {
+        return Err(INVALID.into());
+    }
+    serde_json::to_vec(
+        &serde_json::json!({"op":"bookmark_reply","bookmark_ok":true,"bookmarks":rows}),
+    )
+    .map_err(|_| INVALID.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const KEY_BYTES: [u8; 32] = [91; 32];
     const FILE: &str = "tailnets.json";
     const RAW: &[u8] = br#"[{"name":"lab-site-private"}]"#;
+
+    #[test]
+    fn bookmark_pipe_round_trips_encrypted_rows_and_blocks_keyless_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let name = "unifi-links-test.json";
+        let mode = Some((KEY_BYTES.as_slice(), false));
+        let row = serde_json::json!({"Host":"edge-host","Reference":"default","Label":"Lab"});
+        bookmark_io(path, name, mode, "save", Some(vec![row.clone()])).unwrap();
+        assert!(fs::read(path.join(name)).unwrap().starts_with(HEADER));
+        let reply = bookmark_io(path, name, mode, "load", None).unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(response["bookmarks"][0], row);
+        assert!(bookmark_io(path, name, None, "save", Some(vec![])).is_err());
+        bookmark_io(path, name, mode, "save", Some(vec![])).unwrap();
+        assert!(!path.join(name).exists());
+    }
 
     #[test]
     fn committed_protection_rejects_plaintext_and_missing_keys() {
@@ -382,10 +526,45 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_protected_profiles_seals_legacy_bookmarks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let links = path.join("links");
+        fs::create_dir(&links).unwrap();
+        let name = format!("unifi-links-{}.json", "a".repeat(64));
+        fs::write(links.join(&name), RAW).unwrap();
+        fs::write(path.join(FILE), RAW).unwrap();
+        write(
+            path,
+            MARKER,
+            &seal(&KEY_BYTES, MARKER, b"complete").unwrap(),
+        )
+        .unwrap();
+        migrate_with_links(path, &links, &KEY_BYTES).unwrap();
+        let payload = fs::read(links.join(&name)).unwrap();
+        assert_eq!(open(&KEY_BYTES, &name, &payload).unwrap().as_slice(), RAW);
+        assert_eq!(fs::read(path.join(FILE)).unwrap(), RAW);
+        assert!(
+            decode(
+                FILE,
+                Zeroizing::new(RAW.to_vec()),
+                Some((&KEY_BYTES, false))
+            )
+            .is_err()
+        );
+        migrate_with_links(path, &links, &KEY_BYTES).unwrap();
+        assert_eq!(fs::read(links.join(&name)).unwrap(), payload);
+    }
+
+    #[test]
     fn migration_only_seals_owned_profiles_and_resumes_without_rewriting() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let subject = "f".repeat(64);
+        let links = path.join("links");
+        fs::create_dir(&links).unwrap();
+        let name = format!("unifi-links-{subject}.json");
+        fs::write(links.join(&name), RAW).unwrap();
         let files = [
             FILE,
             "ipmi-servers.json",
@@ -402,17 +581,23 @@ mod tests {
         let first = seal(&KEY_BYTES, FILE, RAW).unwrap();
         write(path, FILE, &first).unwrap();
         write(path, MARKER, &seal(&KEY_BYTES, MARKER, b"pending").unwrap()).unwrap();
-        assert!(migrate(path, &[1; 32]).is_err());
+        assert!(migrate_with_links(path, &path.join("links"), &[1; 32]).is_err());
         assert_eq!(fs::read(path.join(files[1])).unwrap(), RAW);
-        migrate(path, &KEY_BYTES).unwrap();
+        migrate_with_links(path, &path.join("links"), &KEY_BYTES).unwrap();
         assert!(!pending(&fs::read(path.join(MARKER)).unwrap(), &KEY_BYTES).unwrap());
         for name in files {
             let bytes = fs::read(path.join(name)).unwrap();
             assert_eq!(open(&KEY_BYTES, name, &bytes).unwrap().as_slice(), RAW);
         }
         assert_eq!(fs::read(path.join("unifi-personal.json")).unwrap(), RAW);
-        migrate(path, &KEY_BYTES).unwrap();
+        migrate_with_links(path, &path.join("links"), &KEY_BYTES).unwrap();
         assert_eq!(fs::read(path.join(FILE)).unwrap(), first);
+        assert_eq!(
+            open(&KEY_BYTES, &name, &fs::read(links.join(&name)).unwrap())
+                .unwrap()
+                .as_slice(),
+            RAW
+        );
     }
 
     #[test]
@@ -420,15 +605,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let guard = lock(path, ".inventory.lock").unwrap();
-        assert!(migrate(path, &KEY_BYTES).is_err());
+        assert!(migrate_with_links(path, &path.join("links"), &KEY_BYTES).is_err());
         assert!(!path.join(MARKER).exists());
         drop(guard);
         fs::create_dir(path.join(FILE)).unwrap();
-        assert!(migrate(path, &KEY_BYTES).is_err());
+        assert!(migrate_with_links(path, &path.join("links"), &KEY_BYTES).is_err());
         assert!(pending(&fs::read(path.join(MARKER)).unwrap(), &KEY_BYTES).unwrap());
         fs::remove_dir(path.join(FILE)).unwrap();
         fs::write(path.join(FILE), RAW).unwrap();
-        migrate(path, &KEY_BYTES).unwrap();
+        migrate_with_links(path, &path.join("links"), &KEY_BYTES).unwrap();
         assert_eq!(
             open(&KEY_BYTES, FILE, &fs::read(path.join(FILE)).unwrap())
                 .unwrap()
@@ -444,7 +629,7 @@ mod tests {
         let path = dir.path();
         fs::write(path.join("other"), RAW).unwrap();
         std::os::unix::fs::symlink(path.join("other"), path.join(FILE)).unwrap();
-        assert!(migrate(path, &KEY_BYTES).is_err());
+        assert!(migrate_with_links(path, &path.join("links"), &KEY_BYTES).is_err());
         assert!(path.join(FILE).is_symlink());
         assert_eq!(fs::read(path.join("other")).unwrap(), RAW);
     }

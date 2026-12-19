@@ -96,7 +96,7 @@ func TestConcurrentTailnets(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		f, e := open(client, target, "SSH", 22)
+		f, e := open(client, target, "SSH", 22, func(context.Context) bool { return true })
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -117,7 +117,7 @@ func TestConcurrentTailnets(t *testing.T) {
 				conn.Write([]byte(label))
 			}
 		}()
-		udp, e := open(client, target, "SNMP", 161)
+		udp, e := open(client, target, "SNMP", 161, func(context.Context) bool { return true })
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -141,7 +141,7 @@ func TestConcurrentTailnets(t *testing.T) {
 				break
 			}
 		}
-		if _, e := open(client, netip.MustParseAddr("127.0.0.1"), "SSH", 22); e == nil {
+		if _, e := open(client, netip.MustParseAddr("127.0.0.1"), "SSH", 22, func(context.Context) bool { return true }); e == nil {
 			t.Fatal("unexpected host route")
 		}
 	}
@@ -240,7 +240,7 @@ func TestPinnedIdentity(t *testing.T) {
 }
 func TestShortcutWithdrawal(t *testing.T) {
 	routes := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")})
-	peer := &ipnstate.PeerStatus{TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}, PrimaryRoutes: &routes}
+	peer := &ipnstate.PeerStatus{ID: "router", Online: true, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}, PrimaryRoutes: &routes}
 	st := &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}
 	for _, service := range []string{"Proxmox", "SNMP", "Windows"} {
 		st.BackendState = "Running"
@@ -278,8 +278,8 @@ func TestRouteLifecycle1000Cycles(t *testing.T) {
 	original := makeRoutes("10.0.0.0/8", "10.2.1.0/24")
 	broad := makeRoutes("10.0.0.0/8")
 	narrow := makeRoutes("10.2.1.4/32", "10.2.1.0/24")
-	first := &ipnstate.PeerStatus{ID: "first", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}
-	backup := &ipnstate.PeerStatus{ID: "backup", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2")}}
+	first := &ipnstate.PeerStatus{ID: "first", Online: true, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}
+	backup := &ipnstate.PeerStatus{ID: "backup", Online: true, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2")}}
 	st := &ipnstate.Status{
 		BackendState:   "Running",
 		Self:           &ipnstate.PeerStatus{ID: "self"},
@@ -306,8 +306,8 @@ func TestRouteLifecycle1000Cycles(t *testing.T) {
 		route := links[1]
 		first.PrimaryRoutes = broad
 		backup.PrimaryRoutes = original
-		if !route.available(st) {
-			t.Fatal("equal prefix failover", cycle)
+		if route.available(st) {
+			t.Fatal("changed router with identical prefix", cycle)
 		}
 		backup.PrimaryRoutes = nil
 		if route.available(st) {
@@ -343,7 +343,7 @@ func TestRouteLifecycle1000Cycles(t *testing.T) {
 }
 
 func TestPeerReplacementAndPrivateRouteBounds(t *testing.T) {
-	peer := &ipnstate.PeerStatus{ID: "old", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}
+	peer := &ipnstate.PeerStatus{ID: "old", Online: true, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}}
 	st := &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}
 	path, err := resolve(st, "100.64.0.1")
 	if err != nil || !path.valid(st) {
