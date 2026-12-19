@@ -9,7 +9,13 @@ start=$(date +%s%N)
 "$1" >/dev/null 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
-window=$(timeout 15 xdotool search --sync --onlyvisible --all --pid "$pid" --name '^Waypoint$' | head -1)
+for _ in {1..750}; do
+    window=$(xdotool search --onlyvisible --all --pid "$pid" --name '^Waypoint$' | head -1 || true)
+    [[ -z "$window" ]] || break
+    kill -0 "$pid"
+    sleep 0.01
+done
+[[ -n "$window" ]]
 echo "Visible after $((($(date +%s%N)-start)/1000000)) ms"
 sleep 3
 ticks(){ awk '{print $14+$15}' "/proc/$pid/stat"; }
