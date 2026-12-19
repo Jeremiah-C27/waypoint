@@ -1,0 +1,44 @@
+{
+  "source": "https://software-static.download.prss.microsoft.com/sg/download/888969d5-f34g-4e03-ac9d-1f9786c66749/SERVER_EVAL_x64FRE_en-us.iso",
+  "isoSize": 5044094976,
+  "wimSize": 4340202461,
+  "wimOffset": 453578752,
+  "files": [
+    {
+      "name": "mslbfoprovider.inf",
+      "path": "/Windows/INF/mslbfoprovider.inf",
+      "offset": 555930942,
+      "packedSize": 836,
+      "packedSHA256": "823eaa434dc86cc87c7ee0e26e49efe3a365480f3ece0a1296bc7d7816fdcd64",
+      "size": 3242,
+      "sha256": "635714caf133150632e0bb0d181386b95618d705996194544ecf2451f8c746d9"
+    },
+    {
+      "name": "MsLbfoProvider.sys",
+      "path": "/Windows/System32/drivers/MsLbfoProvider.sys",
+      "offset": 1222083334,
+      "packedSize": 61834,
+      "packedSHA256": "15310d987025665771a098a6cbd520092d78d4d357af5cf787814f146feabd9a",
+      "size": 147456,
+      "sha256": "c6e2bf9f028f21594740f4c063eeff767c478257ab3ec07e7d5c9d97c88a0276"
+    },
+    {
+      "name": "Microsoft-Windows-ServerCore-Drivers-merged-Package~31bf3856ad364e35~amd64~~10.0.20348.587.cat",
+      "path": "/Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/Microsoft-Windows-ServerCore-Drivers-merged-Package~31bf3856ad364e35~amd64~~10.0.20348.587.cat",
+      "offset": 797605248,
+      "packedSize": 36418,
+      "packedSHA256": "6469597bb7db5bb89161ffeb3e9006ec136eb91cbe2fba3f51996d23172dbcf0",
+      "size": 115974,
+      "sha256": "f3dbee33d8534d9ce1de2a52d1b954a0d44d5fb87c65769e0225db857dcb2058"
+    },
+    {
+      "name": "Microsoft-Windows-ServerCore-SKU-Foundation-merged-Package~31bf3856ad364e35~amd64~~10.0.20348.587.cat",
+      "path": "/Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC295EE}/Microsoft-Windows-ServerCore-SKU-Foundation-merged-Package~31bf3856ad364e35~amd64~~10.0.20348.587.cat",
+      "offset": 800450246,
+      "packedSize": 990472,
+      "packedSHA256": "7c63763d995ae00689aeee1bbf3035f7f2bf142cd903792ac7848be9d6943f32",
+      "size": 1751208,
+      "sha256": "a3f4e2cb4de8d1f937ede720addc74b351631f2a166af66dae1827dd123c6f64"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Waypoint
+Comment=Monitor network traffic and switch VPN profiles
+Exec=astra-waypoint
+Icon=astra-waypoint
+Terminal=false
+Categories=Network;Monitor;
+Keywords=VPN;WireGuard;NetworkManager;Traffic;

@@ -4,10 +4,23 @@ use crate::widgets::Icon;
 pub enum Cmd {
     Home,
     Vpns,
+    Tailscale,
+    SwitchAccount(crate::network::tailscale::Switch),
     Teaming,
+    #[cfg(not(windows))]
+    Vlans,
+    SwitchVlans,
+    #[cfg(windows)]
+    Adapters,
+    Switches,
+    Snmp,
+    UniFi,
+    Ipmi,
     NewTeam,
     Diagnostics,
+    Destination,
     Settings,
+    #[cfg(feature = "dev-vault")]
     Vault,
     OpenVpn(String),
     Connect(String),
@@ -21,7 +34,7 @@ pub enum Cmd {
     AddVpn,
     Import,
     CopyText(String, &'static str),
-    Wifiman,
+    Teleport,
     Shortcuts,
     HideToTray,
     Quit,
@@ -35,6 +48,26 @@ pub struct Item {
     pub group: &'static str,
     pub hint: Option<&'static str>,
     pub cmd: Cmd,
+}
+
+// Pin the action (including its UUID and direction) while results refresh.
+// If it disappears, Enter must do nothing until the user chooses again.
+pub fn selection(items: &[Item], selected: &mut Option<Cmd>, movement: i32) -> Option<usize> {
+    let n = items.len();
+    if n == 0 {
+        return None;
+    }
+    let index = match selected.as_ref() {
+        None => Some(0),
+        Some(cmd) => items.iter().position(|it| &it.cmd == cmd),
+    };
+    let index = match movement.cmp(&0) {
+        std::cmp::Ordering::Equal => index?,
+        std::cmp::Ordering::Less => index.map_or(n - 1, |i| (i + n - 1) % n),
+        std::cmp::Ordering::Greater => index.map_or(0, |i| (i + 1) % n),
+    };
+    *selected = Some(items[index].cmd.clone());
+    Some(index)
 }
 
 pub fn score(query: &str, text: &str) -> Option<i32> {
@@ -95,6 +128,22 @@ mod tests {
             hint: None,
             cmd: Cmd::Home,
         }
+    }
+
+    #[test]
+    fn refresh_keeps_the_action_and_never_substitutes_its_inverse() {
+        let mut items = [item("Connect Lab"), item("Connect Lab")];
+        items[0].cmd = Cmd::Connect("a".into());
+        items[1].cmd = Cmd::Connect("b".into());
+        let mut selected = None;
+        assert_eq!(selection(&items, &mut selected, 1), Some(1));
+        items.reverse();
+        assert_eq!(selection(&items, &mut selected, 0), Some(0));
+        items[0].cmd = Cmd::Disconnect("b".into());
+        assert_eq!(selection(&items, &mut selected, 0), None);
+        assert_eq!(selection(&items, &mut selected, -1), Some(1));
+        assert_eq!(selected, Some(Cmd::Connect("a".into())));
+        assert_eq!(selection(&[], &mut selected, 0), None);
     }
 
     #[test]

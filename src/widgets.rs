@@ -12,10 +12,14 @@ pub enum Icon {
     Gear,
     Search,
     Plus,
+    #[cfg(feature = "dev-vault")]
     Lock,
+    #[cfg(feature = "dev-vault")]
     Key,
     Account,
+    #[cfg(feature = "dev-vault")]
     Session,
+    #[cfg(feature = "dev-vault")]
     Pair,
     Check,
     Alert,
@@ -26,12 +30,14 @@ pub enum Icon {
     Ethernet,
     Globe,
     Gauge,
+    Server,
     Power,
     Undo,
     Copy,
     Chevron,
     Keyboard,
     Import,
+    #[cfg(feature = "dev-vault")]
     Vault,
     Team,
     Dot,
@@ -124,12 +130,14 @@ pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
             poly(&[(8., 3.), (8., 13.)]);
             poly(&[(3., 8.), (13., 8.)]);
         }
+        #[cfg(feature = "dev-vault")]
         Icon::Lock => {
             rrect(3., 7., 10., 7., 2);
             arc(8., 7., 3., PI, 2. * PI);
             poly(&[(5., 7.), (5., 5.5)]);
             poly(&[(11., 7.), (11., 5.5)]);
         }
+        #[cfg(feature = "dev-vault")]
         Icon::Key => {
             ring(5., 11., 3.);
             poly(&[(7.2, 8.8), (13.5, 2.5)]);
@@ -139,10 +147,12 @@ pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
             ring(8., 5.5, 3.);
             arc(8., 15., 5.5, PI * 1.08, PI * 1.92);
         }
+        #[cfg(feature = "dev-vault")]
         Icon::Session => {
             rrect(1.5, 2.5, 13., 9., 2);
             poly(&[(5., 14.), (11., 14.)]);
         }
+        #[cfg(feature = "dev-vault")]
         Icon::Pair => {
             ring(4.5, 8., 2.5);
             ring(11.5, 8., 2.5);
@@ -211,6 +221,18 @@ pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
             poly(&[(8., 10.), (11., 6.)]);
             p.circle_filled(at(8., 10.), st.width * 0.8, color);
         }
+        Icon::Server => {
+            for y in [2., 9.] {
+                p.rect_stroke(
+                    Rect::from_min_max(at(1.5, y), at(14.5, y + 5.)),
+                    1.,
+                    st,
+                    StrokeKind::Inside,
+                );
+                p.circle_filled(at(4.25, y + 2.5), 0.8 * s, color);
+                poly(&[(9.5, y + 2.5), (12., y + 2.5)]);
+            }
+        }
         Icon::Power => {
             arc(8., 8.5, 5.5, -PI * 0.3, PI * 1.3);
             poly(&[(8., 1.8), (8., 7.)]);
@@ -238,6 +260,7 @@ pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
             poly(&[(4.5, 6.5), (8., 10.), (11.5, 6.5)]);
             poly(&[(2.5, 11.), (2.5, 14.), (13.5, 14.), (13.5, 11.)]);
         }
+        #[cfg(feature = "dev-vault")]
         Icon::Vault => {
             rrect(2., 2.5, 12., 11., 2);
             ring(8., 8., 2.6);
@@ -770,6 +793,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
+#[cfg(any(not(windows), feature = "dev-vault"))]
 pub fn search_field(
     ui: &mut Ui,
     query: &mut String,
@@ -863,4 +887,80 @@ pub fn kv_row(ui: &mut Ui, key: &str, value: &str, mono_value: bool) -> Response
 
 pub fn align_center<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.with_layout(Layout::top_down(Align::Center), add).inner
+}
+
+pub fn password(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, width: f32) -> bool {
+    ui.vertical(|ui| {
+        label(ui, text(caption, 12., Weight::Medium, TEXT_2));
+        let field = ui.add_sized(
+            vec2(width, 30.),
+            egui::TextEdit::singleline(value)
+                .password(true)
+                .hint_text(hint)
+                .font(font(13., Weight::Regular))
+                .margin(Margin::symmetric(8, 6)),
+        );
+        // Don't leave old passphrases in the text editor's undo history.
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
+            state.clear_undoer();
+            egui::TextEdit::store_state(ui.ctx(), field.id, state);
+        }
+        field.changed()
+    })
+    .inner
+}
+
+pub fn field(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, w: f32) -> Response {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        label(ui, text(caption, 12., Weight::Medium, TEXT_2));
+        ui.add_sized(
+            vec2(w, 30.),
+            egui::TextEdit::singleline(value)
+                .hint_text(RichText::new(hint).color(TEXT_3))
+                .font(font(13., Weight::Regular))
+                .margin(Margin::symmetric(8, 6)),
+        )
+    })
+    .inner
+}
+
+// Store a stable identity across refreshes. Derive the row only while handling
+// an arrow key so that a resort cannot redirect a later action.
+pub fn move_selection<T>(
+    list: &[T],
+    selected: Option<&str>,
+    next: bool,
+    key: impl Fn(&T) -> &str,
+) -> Option<String> {
+    let last = list.len().checked_sub(1)?;
+    let current = list.iter().position(|row| Some(key(row)) == selected);
+    let i = if next {
+        current.map_or(0, |i| (i + 1).min(last))
+    } else {
+        current.map_or(last, |i| i.saturating_sub(1))
+    };
+    Some(key(&list[i]).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_follows_the_selected_identity_when_rows_move() {
+        let rows = ["a", "b", "c"];
+        let selected = move_selection(&rows, Some("a"), true, |row| row).unwrap();
+        assert_eq!(selected, "b");
+        let ordered = ["b", "a", "c"];
+        assert_eq!(
+            move_selection(&ordered, Some(&selected), true, |row| row).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            move_selection(&ordered, Some(&selected), false, |row| row).as_deref(),
+            Some("b")
+        );
+        assert!(move_selection::<&str>(&[], Some(&selected), true, |row| row).is_none());
+    }
 }

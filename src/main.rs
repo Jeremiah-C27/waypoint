@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod app;
 mod chart;
 mod config;
+mod icon;
 mod monitor;
 mod network;
 mod palette;
@@ -10,10 +11,13 @@ mod system;
 mod teaming;
 mod theme;
 mod tray;
+#[cfg(feature = "dev-vault")]
 mod vault;
 mod widgets;
 
 use eframe::egui::{IconData, ViewportBuilder};
+
+const DISPLAY_NAME: &str = concat!("Waypoint ", env!("CARGO_PKG_VERSION"));
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();

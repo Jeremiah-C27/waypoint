@@ -12,6 +12,16 @@ fn ip(text: &str) -> IpAddr {
 }
 
 #[test]
+fn child_timeout_is_reported_consistently_to_clients() {
+    let result = finish("tailscale", Err(io::ErrorKind::TimedOut.into())).unwrap();
+    assert_eq!(result.code, Some(124));
+    assert_eq!(
+        result.success("tailscale"),
+        Err(RunError::Failed("tailscale timed out".to_owned()))
+    );
+}
+
+#[test]
 fn uuid_validation_rejects_bad_ids() {
     assert!(valid_uuid(A));
     assert!(valid_uuid("01234567-89AB-CDEF-0123-456789ABCDEF"));
@@ -31,9 +41,13 @@ fn uuid_validation_rejects_bad_ids() {
 #[test]
 fn commands_refuse_invalid_ids_before_running() {
     let invalid = Outcome::Failed("Invalid profile id".into());
-    assert_eq!(connect("Office"), invalid);
-    assert_eq!(disconnect("--help"), invalid);
-    assert_eq!(switch_to("../x"), invalid);
+    for op in [
+        vpn::Op::Connect("Office".into()),
+        vpn::Op::Disconnect("--help".into()),
+        vpn::Op::Switch("../x".into()),
+    ] {
+        assert_eq!(vpn::execute(op, |_| {}).0, invalid);
+    }
     assert_eq!(set_autoconnect("", true), invalid);
     assert_eq!(tunnel("Office"), None);
 }
@@ -302,7 +316,8 @@ fn tunnel_details_from_connection_dump() {
             gateway: Some("10.8.0.1".into()),
             dns: vec!["10.8.0.1".into(), "1.1.1.1".into()],
             endpoint: Some("vpn.example.com:1194".into()),
-            full_tunnel: Some(true),
+            routes4: Routes::Default,
+            routes6: Routes::Unknown,
             rx_bytes: None,
             tx_bytes: None,
         }
@@ -319,14 +334,14 @@ fn tunnel_details_from_connection_dump() {
     assert_eq!(split.device.as_deref(), Some("wg0"));
     assert_eq!(split.gateway, None);
     assert_eq!(split.endpoint.as_deref(), Some("203.0.113.4:51820"));
-    assert_eq!(split.full_tunnel, Some(false));
+    assert_eq!(split.routes4, Routes::Specific);
     let idle = "connection.type:wireguard\nipv4.never-default:no\n";
-    assert_eq!(parse_tunnel(idle).full_tunnel, None);
+    assert_eq!(parse_tunnel(idle).routes4, Routes::Unknown);
     assert_eq!(parse_tunnel(idle).device, None);
     let pinned = "connection.type:vpn\nipv4.never-default:yes\n";
-    assert_eq!(parse_tunnel(pinned).full_tunnel, Some(false));
+    assert_eq!(parse_tunnel(pinned).routes4, Routes::Unknown);
     let plugin = "connection.type:vpn\nipv4.never-default:no\nvpn.data:gateway = gw.example.org\n";
-    assert_eq!(parse_tunnel(plugin).full_tunnel, Some(true));
+    assert_eq!(parse_tunnel(plugin).routes4, Routes::Unknown);
     assert_eq!(
         parse_tunnel(plugin).endpoint.as_deref(),
         Some("gw.example.org")
@@ -542,6 +557,7 @@ fn checks_with(gateway: Probe<Ping>, dns: Probe<f32>, internet: Probe<f32>) -> C
         gateway,
         dns_ms: dns,
         internet_ms: internet,
+        internet_target: None,
         public_ip: None,
         at: Instant::now(),
     }
@@ -634,10 +650,16 @@ fn speed_and_public_ip_parsing() {
     assert_eq!(median(vec![3., 1., 2.]), Some(2.));
     assert_eq!(median(vec![4., 1., 3., 2.]), Some(2.5));
     assert_eq!(median(Vec::new()), None);
-    assert!(close(throughput("12500000.000", "Download").unwrap(), 100.));
-    assert!(close(throughput("12500000", "Download").unwrap(), 100.));
+    assert!(close(
+        throughput("12500000.000 50000000", "Download").unwrap(),
+        100.
+    ));
+    assert!(close(
+        throughput("12500000 20000000", "Download").unwrap(),
+        100.
+    ));
     assert_eq!(
-        throughput("0.000", "Upload"),
+        throughput("0.000 0", "Upload"),
         Err("Upload test received no data".into())
     );
     assert_eq!(
@@ -657,7 +679,7 @@ fn speed_and_public_ip_parsing() {
         })
     };
     assert_eq!(
-        curl_output(out(Some(28), "1234.5"), true),
+        curl_output(out(Some(28), "200 1234.5"), true),
         Ok("1234.5".into())
     );
     assert_eq!(
@@ -665,6 +687,17 @@ fn speed_and_public_ip_parsing() {
         Err("curl: (28) Operation timed out after 15000 milliseconds".into())
     );
     assert_eq!(curl_output(out(Some(28), ""), true).ok(), None);
+    for payload in [
+        "503 100000 1024",
+        "302 10000 120",
+        "000 2000 20",
+        "not timings",
+    ] {
+        assert!(curl_output(out(Some(0), payload), true).is_err());
+        assert!(curl_output(out(Some(28), payload), true).is_err());
+    }
+    assert!(throughput("100000 0", "Download").is_err());
+    assert!(throughput("NaN 100", "Download").is_err());
     assert_eq!(
         curl_output(Err(RunError::Missing), false),
         Err("curl not installed".into())
@@ -695,4 +728,201 @@ fn job_runs_once_at_a_time() {
     };
     assert_eq!(value, Some(7));
     assert!(!job.busy());
+}
+
+#[test]
+fn lone_half_route_is_not_a_default() {
+    for prefix in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+        let family = if prefix.contains(':') { 6 } else { 4 };
+        let t = parse_tunnel(&format!("IP{family}.ROUTE[1]:dst = {prefix}, mt = 40\n"));
+        assert_eq!(
+            if family == 6 { t.routes6 } else { t.routes4 },
+            Routes::Specific,
+            "one {prefix} route"
+        );
+    }
+}
+
+#[test]
+fn allowed_default_is_not_an_installed_route() {
+    let t = parse_tunnel("connection.type:vpn\nipv4.never-default:no\n");
+    assert_eq!((t.routes4, t.routes6), (Routes::Unknown, Routes::Unknown));
+}
+
+#[test]
+fn ipv4_default_and_ipv6_split_do_not_cover_all_traffic() {
+    let t = parse_tunnel(
+        "IP4.ROUTE[1]:dst = 0.0.0.0/0, mt = 40\nIP6.ROUTE[1]:dst = 2001:db8::/64, mt = 40\n",
+    );
+    assert_eq!((t.routes4, t.routes6), (Routes::Default, Routes::Specific));
+}
+
+#[test]
+fn route_halves_cannot_cross_families_or_count_twice() {
+    let mixed =
+        "IP4.ROUTE[1]:dst = 0.0.0.0/1\nIP4.ROUTE[2]:dst = 0.0.0.0/1\nIP6.ROUTE[1]:dst = 8000::/1\n";
+    let t = parse_tunnel(mixed);
+    assert_eq!((t.routes4, t.routes6), (Routes::Specific, Routes::Specific));
+    let t = parse_tunnel(&format!(
+        "{mixed}IP6.ROUTE[2]:dst = ::/1\nIP4.ROUTE[3]:dst = 128.0.0.0/1\n"
+    ));
+    assert_eq!(
+        (t.routes4, t.routes6),
+        (Routes::BothHalves, Routes::BothHalves)
+    );
+    let t = parse_tunnel("GENERAL.DEFAULT6:yes\nipv4.never-default:no\n");
+    assert_eq!((t.routes4, t.routes6), (Routes::Unknown, Routes::Default));
+}
+
+#[test]
+fn internet_uses_the_working_family_and_scopes_link_local_gateways() {
+    let mut link = Link {
+        device: "wg0".into(),
+        has_ipv4: true,
+        route6: parse_path("2606:4700:4700::1111 via fe80::1 dev eno1 src 2001:db8::3"),
+        ..Link::default()
+    };
+    assert_eq!(link.gateway_target().as_deref(), Some("fe80::1%eno1"));
+    let mut tried = Vec::new();
+    let (result, target) = internet_with(&link, |addr| {
+        tried.push(addr);
+        if addr.is_ipv6() {
+            Ok(12.)
+        } else {
+            Err("Unreachable".into())
+        }
+    });
+    assert_eq!(result, Probe::Ok(12.));
+    assert_eq!(
+        target.unwrap().ip(),
+        "2606:4700:4700::1111".parse::<IpAddr>().unwrap()
+    );
+    assert!(tried[0].is_ipv4());
+    link.has_ipv4 = false;
+    let (result, target) = internet_with(&link, |addr| {
+        assert!(addr.is_ipv6());
+        Ok(2.)
+    });
+    assert_eq!(result, Probe::Ok(2.));
+    assert!(target.unwrap().is_ipv6());
+    link.has_ipv4 = true;
+    link.route6 = None;
+    let (result, target) = internet_with(&link, |addr| {
+        assert!(addr.is_ipv4());
+        if addr.ip().to_string() == "8.8.8.8" {
+            Ok(17.)
+        } else {
+            Err("Timeout".into())
+        }
+    });
+    assert_eq!(result, Probe::Ok(17.));
+    assert_eq!(target.unwrap().to_string(), "8.8.8.8:443");
+}
+
+#[test]
+fn traffic_gap_keeps_the_graph_but_hides_the_old_live_number() {
+    let now = Instant::now();
+    let mut t = Traffic::default();
+    t.push(now, "eth0", Some([0, 0]));
+    t.push(secs(now, 1.), "eth0", Some([500, 500]));
+    assert!(t.latest().is_some());
+    t.push(secs(now, 2.), "eth0", None);
+    assert!(t.latest().is_none());
+    assert_eq!(t.series().len(), 1);
+}
+
+#[test]
+fn zooming_in_keeps_the_dashboard_history_for_zooming_out() {
+    use crate::config::History;
+    let mut t = Traffic::dashboard();
+    let at = Instant::now();
+    for i in 0..=325u64 {
+        t.push(at + Duration::from_secs(i), "eth0", Some([i * 125_000, 0]));
+    }
+    let now = at + Duration::from_secs(325);
+    assert_eq!(t.window(now, History::Short).len(), 16);
+    assert_eq!(t.window(now, History::Minute).len(), 61);
+    let long = t.window(now, History::Long);
+    assert_eq!(long.len(), 301);
+    assert_eq!(long.first().unwrap().at, at + Duration::from_secs(25));
+    assert_eq!(long.last().unwrap().at, now);
+    assert_eq!(
+        t.window(now + Duration::from_secs(16), History::Short),
+        vec![]
+    );
+}
+
+#[test]
+fn graph_retains_short_bursts_with_fine_sampling() {
+    let mut traffic = Traffic::default();
+    traffic.set_rate(crate::config::SampleRate::Quarter);
+    let start = Instant::now();
+    traffic.push(start, "eth0", Some([0, 0]));
+    traffic.push(
+        start + Duration::from_millis(250),
+        "eth0",
+        Some([250_000, 125_000]),
+    );
+    let burst = traffic.latest().expect("a 250 ms burst should be visible");
+    assert!(close(burst.down_mbps, 8.) && close(burst.up_mbps, 4.));
+}
+
+#[test]
+fn graph_sampling_change_and_stalled_sampler_leave_honest_gaps() {
+    use crate::config::{History, SampleRate};
+    let mut t = Traffic::dashboard();
+    let at = Instant::now();
+    t.set_rate(SampleRate::Fast);
+    for i in 0..=3100u64 {
+        t.push(
+            at + Duration::from_millis(i * 100),
+            "eth0",
+            Some([i * 1000, i * 2000]),
+        );
+    }
+    assert_eq!(t.series().len(), 3001);
+    t.push(
+        at + Duration::from_millis(310400),
+        "eth0",
+        Some([3104000, 6208000]),
+    );
+    assert!(t.latest().is_none());
+    t.push(
+        at + Duration::from_millis(310500),
+        "eth0",
+        Some([3105000, 6210000]),
+    );
+    assert!(t.latest().unwrap().gap_before);
+    t.set_rate(SampleRate::Half);
+    t.push(
+        at + Duration::from_secs(311),
+        "eth0",
+        Some([3110000, 6220000]),
+    );
+    assert!(t.latest().is_none());
+    assert!(t.series().len() <= 3001);
+    assert!(
+        t.window(at + Duration::from_secs(311), History::Short)
+            .len()
+            <= 151
+    );
+    t.push(
+        at + Duration::from_millis(311500),
+        "eth0",
+        Some([3115000, 6230000]),
+    );
+    assert!(t.latest().unwrap().gap_before);
+    assert!(close(t.latest().unwrap().down_mbps, 0.08));
+}
+
+#[test]
+fn vlan_ids_use_the_same_strict_range_on_windows_and_linux() {
+    for (s, tag) in [("1", 1), (" 300 ", 300), ("4094", 4094)] {
+        assert_eq!(vlan_id(s), Some(tag));
+    }
+    for s in [
+        "", "-1", "+2", "0", "4095", "99,100", "3.1", "3 4", "65536", "0x21",
+    ] {
+        assert_eq!(vlan_id(s), None, "{s}");
+    }
 }

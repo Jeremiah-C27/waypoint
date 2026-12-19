@@ -1,0 +1,1344 @@
+mod finder;
+mod ports;
+use super::*;
+use crate::{
+    monitor::switch::{INTERVAL, Reading, Status, Watch, credentials},
+    network::snmp::{Cable, Interfaces, Login, MAX_PORTS, Problem, Profile, Session},
+};
+
+#[derive(Default)]
+pub(super) struct Panel {
+    form: Login,
+    pub(super) target: Option<inventory::Target>,
+    ports: ports::View,
+    remember: bool,
+    saved_revision: Option<u64>,
+    pub(super) focus: bool,
+    focus_user: bool,
+    cable: Option<Cable>,
+    cable_vlan: String,
+    discovered: Option<(Discovery, u64)>,
+    work: Job<Action>,
+    watch: Option<Watch>,
+    finder: Option<finder::Finder>,
+    message: Option<Notice>,
+}
+
+enum Notice {
+    Text(&'static str, Color32),
+    Problem(Problem),
+}
+
+fn show_problem(ui: &mut Ui, problem: Problem, profile: Profile) -> bool {
+    banner(ui, WARNING, problem.message_for(profile));
+    problem.suggest_unifi(profile) &&
+        Button::new("Switch to UniFi").size(Size::Small)
+            .tooltip("Keep the switch and username. Clear passphrases and enter the UniFi SNMPv3 password.")
+            .show(ui).clicked()
+}
+
+enum Discovery {
+    Map(Box<Status>),
+    Names(Interfaces, Option<Problem>),
+}
+
+fn read_map(session: &mut Session, current: impl Fn() -> bool) -> Result<Discovery, Problem> {
+    match session.poll(&[], &current).and_then(Status::snapshot) {
+        Ok(state) => Ok(Discovery::Map(Box::new(state))),
+        // Keep name selection available on agents with a restricted IF-MIB.
+        Err(
+            error @ (Problem::Format | Problem::Missing | Problem::NoInterfaces | Problem::Denied),
+        ) if current() => session
+            .interfaces(current)
+            .map(|names| Discovery::Names(names, Some(error))),
+        Err(error) => Err(error),
+    }
+}
+
+enum Action {
+    List(
+        Login,
+        Result<Discovery, Problem>,
+        u64,
+        Option<Result<(), &'static str>>,
+    ),
+    Load(Result<Login, &'static str>, u64, bool),
+    Save(Login, Result<(), &'static str>, u64),
+    Forget(Result<(), &'static str>),
+}
+
+impl Panel {
+    pub(super) fn shortcut(&mut self, port: u16) {
+        *self = Self::default();
+        self.form.address = "127.0.0.1".into();
+        self.form.port = port.to_string();
+        self.focus_user = true;
+        self.message = Some(Notice::Text(
+            "Temporary Tailscale shortcut. Keep it open during monitoring. Do not save this temporary address.",
+            TEXT_2,
+        ));
+    }
+    pub(super) fn empty(&self) -> bool {
+        self.can_prepare()
+            && self.form.address.is_empty()
+            && self.form.username.is_empty()
+            && self.form.auth.is_empty()
+            && self.form.privacy.is_empty()
+            && self.cable.is_none()
+            && self.discovered.is_none()
+    }
+
+    pub(super) fn can_prepare(&self) -> bool {
+        self.watch.is_none() && !self.work.busy()
+    }
+
+    pub(super) fn check_target(
+        &mut self,
+        dir: Option<&teleport::Directory<'_>>,
+        extra: &[crate::network::teleport::direct::inventory::Switch],
+    ) {
+        if self.can_prepare()
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| dir.is_none_or(|d| !t.current(d, extra)))
+        {
+            *self = Self::default();
+            self.message = Some(Notice::Text(
+                "The UniFi site, switch or tunnel changed. Select the switch again before reading it.",
+                WARNING,
+            ));
+        }
+    }
+
+    pub(super) fn prepare(&mut self, ip: std::net::Ipv4Addr, shared: bool) -> bool {
+        if !self.can_prepare() || !ip.is_private() {
+            return false;
+        }
+        // A different location may use exactly the same address. Discard the
+        // entire old form, cached port map and credentials even in that case.
+        *self = Self::default();
+        self.form.profile = Profile::UniFi;
+        self.form.address = ip.to_string();
+        self.focus_user = true;
+        self.message = Some(if shared {
+            Notice::Text(
+                "Multiple switches use this IP. Confirm the site and route, then choose Load saved or enter the login.",
+                WARNING,
+            )
+        } else {
+            Notice::Text(
+                "Switch address filled from UniFi. Confirm the route to this site and enter its SNMPv3 login.",
+                TEXT_2,
+            )
+        });
+        true
+    }
+
+    fn site_login(&self) -> bool {
+        self.form.profile == Profile::UniFi && self.target.as_ref().is_some_and(|t| t.has_site())
+    }
+
+    fn slot(&self) -> credentials::Slot {
+        self.target.as_ref().map_or(credentials::Slot::Manual, |t| {
+            t.login_slot(self.form.profile)
+        })
+    }
+
+    pub(super) fn set_target(&mut self, target: inventory::Target, m: &Monitor) {
+        let restore = target.can_restore();
+        self.target = Some(target);
+        if restore {
+            self.load_login(m, true);
+        }
+    }
+
+    fn load_login(&mut self, m: &Monitor, automatic: bool) {
+        let slot = self.slot();
+        let revision = m.lock().revision;
+        self.work
+            .start(move || Action::Load(slot.load(), revision, automatic));
+    }
+
+    fn save_login(&mut self, m: &Monitor) {
+        if self.work.busy() {
+            return;
+        }
+        if let Err(e) = self.form.endpoint().and_then(|_| self.form.selection()) {
+            self.message = Some(Notice::Problem(e));
+            return;
+        }
+        let revision = m.lock().revision;
+        let slot = self.slot();
+        let form = std::mem::take(&mut self.form);
+        self.work.start(move || {
+            let result = slot.save(&form);
+            Action::Save(form, result, revision)
+        });
+    }
+
+    fn saved(&mut self, result: Result<(), &'static str>, revision: u64) {
+        self.remember = false;
+        self.saved_revision = result.is_ok().then_some(revision);
+        self.message = Some(match result {
+            Ok(()) => Notice::Text(
+                if self.site_login() {
+                    "Saved and verified the UniFi site login. Devices at this site share it."
+                } else {
+                    "Saved and verified this switch login in the system keyring."
+                },
+                SUCCESS,
+            ),
+            Err(msg) => Notice::Text(msg, WARNING),
+        });
+    }
+
+    pub(super) fn open_policy(&mut self) {
+        self.ports.switch_view(true);
+    }
+
+    pub(super) fn select_unifi(&mut self) {
+        if self.watch.is_none() && self.can_find() && self.form.profile != Profile::UniFi {
+            self.form.profile = Profile::UniFi;
+            self.reset_profile();
+        }
+    }
+
+    fn reset_profile(&mut self) {
+        self.saved_revision = None;
+        self.form.clear_passwords();
+        self.form.indices.clear();
+        self.remember = false;
+        self.discovered = None;
+        self.message = None;
+        self.focus = true;
+    }
+
+    pub(super) fn can_find(&self) -> bool {
+        !self.work.busy() && self.watch.as_ref().is_none_or(Watch::can_locate)
+    }
+
+    pub(super) fn find(&mut self, cable: Cable) {
+        if self.watch.is_some() {
+            self.finder = Some(finder::Finder::for_adapter(cable));
+            return;
+        }
+        self.cable = Some(cable);
+        self.cable_vlan.clear();
+        self.form.indices.clear();
+        self.discovered = None;
+        self.message = None;
+    }
+
+    pub(super) fn can_refresh(&self) -> bool {
+        self.watch.as_ref().is_some_and(Watch::can_refresh)
+    }
+
+    pub(super) fn refresh(&self) {
+        if let Some(watch) = &self.watch {
+            watch.refresh();
+        }
+    }
+
+    pub(super) fn summary(&self) -> Option<(&'static str, Color32)> {
+        let watch = self.watch.as_ref()?;
+        let state = watch.status();
+        Some(if state.stopped {
+            ("Stopped", WARNING)
+        } else if state.needs_attention() {
+            ("Check", WARNING)
+        } else if state.last_poll.is_none() {
+            ("…", TEXT_2)
+        } else {
+            ("Live", SUCCESS)
+        })
+    }
+
+    pub(super) fn tick(&mut self, ctx: &Context, m: &Arc<Monitor>) {
+        if self
+            .saved_revision
+            .is_some_and(|rev| !m.current_network(rev))
+        {
+            self.saved_revision = None;
+            self.form.clear_passwords();
+            self.message = Some(Notice::Problem(Problem::Changed));
+        }
+        if self
+            .discovered
+            .as_ref()
+            .is_some_and(|(_, rev)| !m.current_network(*rev))
+        {
+            self.discovered = None;
+            self.ports.new_session();
+            self.form.indices.clear();
+            self.form.clear_passwords();
+            self.message = Some(Notice::Problem(Problem::Changed));
+        }
+        if let Some(update) = self.work.poll() {
+            match update {
+                Action::List(form, result, revision, saved) => {
+                    self.form = form;
+                    if !m.current_network(revision) {
+                        self.form.clear_passwords();
+                        self.message = Some(Notice::Problem(Problem::Changed));
+                    } else {
+                        match result {
+                            Ok(discovery) => {
+                                self.message = match &discovery {
+                                    Discovery::Map(_) => {
+                                        self.ports.new_session();
+                                        None
+                                    }
+                                    Discovery::Names(list, problem) => {
+                                        if let Some(learned) = &list.learned {
+                                            self.form.indices = learned.index.to_string();
+                                            Some(Notice::Text(
+                                                "The switch learned this adapter on the selected port. Check the result below. It may be an uplink or a team.",
+                                                SUCCESS,
+                                            ))
+                                        } else {
+                                            problem.map(Notice::Problem)
+                                        }
+                                    }
+                                };
+                                self.discovered = Some((discovery, revision));
+                                if let Some(result) = saved {
+                                    self.saved(result, revision);
+                                }
+                            }
+                            Err(e) => self.message = Some(Notice::Problem(e)),
+                        }
+                    }
+                }
+                Action::Save(form, result, revision) => {
+                    self.form = form;
+                    if m.current_network(revision) {
+                        self.saved(result, revision);
+                    } else {
+                        self.form.clear_passwords();
+                        self.message = Some(Notice::Problem(Problem::Changed));
+                    }
+                }
+                Action::Load(Ok(mut form), revision, automatic) => {
+                    if !m.current_network(revision) {
+                        self.message = Some(Notice::Problem(Problem::Changed));
+                        return;
+                    }
+                    if automatic
+                        && self.target.is_none()
+                        && (self.form.address != form.address
+                            || self.form.port != form.port
+                            || self.form.profile != form.profile
+                            || self.form.username != form.username)
+                    {
+                        self.message = Some(Notice::Text(
+                            "The manual keyring login changed. Review it with Load saved.",
+                            WARNING,
+                        ));
+                        return;
+                    }
+                    self.saved_revision = Some(revision);
+                    self.focus_user = false;
+                    self.remember = false;
+                    if self.cable.is_some() {
+                        form.indices.clear();
+                    }
+                    self.form = form;
+                    self.discovered = None;
+                    self.message = Some(Notice::Text(
+                        "Loaded the saved switch login. Review the destination before starting.",
+                        SUCCESS,
+                    ));
+                }
+                Action::Forget(Ok(())) => {
+                    self.saved_revision = None;
+                    self.form = Login::default();
+                    if let Some(target) = &self.target {
+                        self.form.address = target.ip.to_string();
+                        self.form.profile = Profile::UniFi;
+                    }
+                    self.remember = false;
+                    self.discovered = None;
+                    self.message = Some(Notice::Text(
+                        "Removed the saved login from the system keyring.",
+                        SUCCESS,
+                    ));
+                }
+                Action::Load(Err(credentials::MISSING), _, true) => {}
+                Action::Forget(Err(e)) | Action::Load(Err(e), _, _) => {
+                    self.message = Some(Notice::Text(e, WARNING))
+                }
+            }
+        }
+        if self.work.busy() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if self
+            .watch
+            .as_ref()
+            .is_some_and(|w| !m.current_network(w.revision))
+        {
+            self.watch = None;
+            self.finder = None;
+            self.ports.new_session();
+            self.message = Some(Notice::Problem(Problem::Changed));
+        }
+    }
+
+    fn list(&mut self, m: &Arc<Monitor>, find: bool) {
+        if self.work.busy() {
+            return;
+        }
+        if let Err(e) = self.form.endpoint() {
+            self.message = Some(Notice::Problem(e));
+            return;
+        }
+        self.message = None;
+        self.discovered = None;
+        if find {
+            self.form.indices.clear();
+        } else {
+            self.cable = None;
+        }
+        let vlan = if find && !self.cable_vlan.trim().is_empty() {
+            let Some(id) = crate::network::vlan_id(&self.cable_vlan) else {
+                self.message = Some(Notice::Problem(Problem::Vlan));
+                return;
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let save = self.remember.then(|| self.slot());
+        let cable = self.cable.clone();
+        let revision = m.lock().revision;
+        let form = std::mem::take(&mut self.form);
+        let m = m.clone();
+        self.work.start(move || {
+            let current = || m.current_network(revision);
+            let result = if current() {
+                Session::open(&form).and_then(|mut session| match cable {
+                    Some(device) => session
+                        .learned_port(device.mac, vlan, || current() && device.current())
+                        .map(|names| Discovery::Names(names, None)),
+                    None => read_map(&mut session, current),
+                })
+            } else {
+                Err(Problem::Changed)
+            };
+            let saved = save
+                .filter(|_| result.is_ok() && current())
+                .map(|slot| slot.save(&form));
+            Action::List(form, result, revision, saved)
+        });
+    }
+
+    fn cable_selected(&self) -> bool {
+        let Some((Discovery::Names(interfaces, _), _)) = &self.discovered else {
+            return false;
+        };
+        interfaces.learned.is_some()
+            && matches!(
+                (interfaces.ports.as_slice(), self.form.indices()),
+                ([(index, _)], Ok(indices)) if indices == [*index]
+            )
+    }
+
+    fn start(&mut self, m: &Arc<Monitor>) {
+        if self.work.busy() || self.watch.is_some() {
+            return;
+        }
+        if self.cable.is_some() && !self.cable_selected() {
+            self.message = Some(Notice::Text(
+                "Find and select this cable’s switch port, or clear the adapter to choose other ports.",
+                WARNING,
+            ));
+            return;
+        }
+        let form = &mut self.form;
+        if let Err(e) = form.endpoint().and_then(|_| form.selection()) {
+            self.message = Some(Notice::Problem(e));
+            return;
+        }
+        let login = Login {
+            profile: form.profile,
+            address: form.address.clone(),
+            port: form.port.clone(),
+            username: form.username.clone(),
+            indices: form.indices.clone(),
+            auth: std::mem::take(&mut form.auth),
+            privacy: std::mem::take(&mut form.privacy),
+        };
+        self.discovered = None;
+        self.message = None;
+        match m.watch_switch(login, self.remember.then(|| self.slot())) {
+            Ok(watch) => {
+                self.ports.new_session();
+                self.watch = Some(watch);
+            }
+            Err(e) => self.message = Some(Notice::Problem(e)),
+        }
+        self.remember = false;
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, m: &Arc<Monitor>, allowed: bool) {
+        if let Some(w) = &self.watch {
+            let state = w.status();
+            if let Some(profile) =
+                progress(ui, w, &state, &mut self.ports, &mut self.finder, allowed)
+            {
+                let reload = profile == w.profile
+                    && (self.saved_revision == Some(w.revision) || state.keyring == Some(Ok(())))
+                    && m.current_network(w.revision);
+                self.watch = None;
+                self.finder = None;
+                self.ports.new_session();
+                self.message = None;
+                if profile == Profile::UniFi {
+                    self.select_unifi();
+                }
+                if reload {
+                    self.load_login(m, true);
+                }
+            }
+            return;
+        }
+        if let Some((Discovery::Map(state), _)) = &self.discovered {
+            if let Some(Notice::Text(msg, color)) = &self.message {
+                banner(ui, *color, msg);
+            }
+            let (back, start) = preview(
+                ui,
+                state,
+                &mut self.form,
+                &mut self.ports,
+                self.remember,
+                allowed,
+            );
+            if back {
+                self.discovered = None;
+                self.ports.new_session();
+            } else if start {
+                self.start(m);
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            label(ui, text("Switch port monitor", 20., Weight::Semibold, TEXT));
+            if !self.work.busy()
+                && widgets::segmented(
+                    ui,
+                    &mut self.form.profile,
+                    &[(Profile::Standard, "Standard"), (Profile::UniFi, "UniFi")],
+                )
+            {
+                self.reset_profile();
+            }
+        });
+        if !self.work.busy() {
+            match self.form.profile {
+                Profile::Standard => description(
+                    ui,
+                    "Use a read-only SNMPv3 account with SHA-256 and AES-128. Select UniFi for a single SNMP password.",
+                ),
+                Profile::UniFi => {
+                    description(
+                        ui,
+                        "In UniFi Network, enable SNMPv3 in Settings → CyberSecure → Traffic Logging. Enter the switch’s own IP and SNMP credentials.",
+                    );
+                    description(
+                        ui,
+                        "UniFi uses SHA-1 and AES-128 with one password. USW Flex and Ultra switches don’t support SNMP.",
+                    );
+                }
+            }
+        }
+        if cfg!(windows) && self.cable.is_none() {
+            description(
+                ui,
+                "To locate a cable, open Adapters and choose Find switch port.",
+            );
+        }
+        ui.add_space(6.);
+        if let Some(target) = &self.target {
+            label(ui, text(&target.label, 13., Weight::Medium, ACCENT_TEXT));
+        }
+        // Keep the form's widget IDs stable when typing dismisses a notice.
+        ui.scope(|ui| match &self.message {
+            Some(Notice::Text(msg, color)) => banner(ui, *color, msg),
+            Some(Notice::Problem(issue))
+                if !self.work.busy() && show_problem(ui, *issue, self.form.profile) =>
+            {
+                self.select_unifi()
+            }
+            _ => {}
+        });
+        if self.work.busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                description(ui, "Waiting for the switch or system keyring…");
+            });
+            return;
+        }
+        let mut start = false;
+        let mut list = false;
+        let mut find = false;
+        let site_login = self.site_login();
+        card(ui, |ui| {
+            let f = &mut self.form;
+            let mut edited = false;
+            let width = ui.available_width();
+            ui.horizontal_wrapped(|ui| {
+                let w = ((width - 125.) / 2.).max(134.);
+                let host = widgets::field(ui, "Switch IP", &mut f.address, "192.0.2.1", w);
+                if self.focus {
+                    host.request_focus();
+                    self.focus = false;
+                }
+                if host.changed() {
+                    self.target = None;
+                    edited = true;
+                }
+                edited |= widgets::field(ui, "UDP port", &mut f.port, "161", 88.).changed();
+                let username = widgets::field(ui, "Username", &mut f.username, "Read-only user", w);
+                if std::mem::take(&mut self.focus_user) {
+                    username.request_focus();
+                }
+                edited |= username.changed();
+            });
+            if edited {
+                f.indices.clear();
+                f.clear_passwords();
+                self.remember = false;
+            }
+            if f.profile == Profile::UniFi {
+                edited |= widgets::password(
+                    ui,
+                    "UniFi SNMPv3 password",
+                    &mut f.auth,
+                    "At least 8 bytes",
+                    width.min(410.),
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let w = ((width - 16.) / 2.).max(150.);
+                    edited |= widgets::password(
+                        ui,
+                        "Authentication passphrase",
+                        &mut f.auth,
+                        "At least 8 bytes",
+                        w,
+                    );
+                    edited |= widgets::password(
+                        ui,
+                        "Privacy passphrase",
+                        &mut f.privacy,
+                        "At least 8 bytes",
+                        w,
+                    );
+                });
+            }
+            if edited {
+                self.saved_revision = None;
+                if self.cable.is_some() {
+                    f.indices.clear();
+                }
+                self.discovered = None;
+                self.message = None;
+            }
+            ui.horizontal_wrapped(|ui| {
+                widgets::field(
+                    ui,
+                    "Interface indices (optional)",
+                    &mut f.indices,
+                    if self.cable.is_some() {
+                        "Find and select the learned port"
+                    } else {
+                        "All interfaces"
+                    },
+                    (width - 185.).max(160.),
+                );
+                ui.vertical(|ui| {
+                    ui.add_space(20.);
+                    list = Button::new("Preview port map")
+                        .tooltip(
+                            "Read all interfaces once. Monitoring starts only when you choose it.",
+                        )
+                        .enabled(allowed)
+                        .show(ui)
+                        .clicked();
+                });
+            });
+            if let Some(cable) = &self.cable {
+                let label_text = cable.label();
+                if widgets::field(
+                    ui,
+                    "Lookup VLAN (optional)",
+                    &mut self.cable_vlan,
+                    "1–4094",
+                    186.,
+                )
+                .changed()
+                {
+                    self.discovered = None;
+                    self.message = None;
+                    f.indices.clear();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    label(ui, text(label_text, 13., Weight::Medium, TEXT));
+                    find = Button::new("Find switch port")
+                        .enabled(allowed)
+                        .show(ui)
+                        .clicked();
+                    if Button::ghost("Clear adapter").show(ui).clicked() {
+                        self.cable = None;
+                        self.cable_vlan.clear();
+                        f.indices.clear();
+                        self.discovered = None;
+                        self.message = None;
+                    }
+                });
+                description(
+                    ui,
+                    "Leave the VLAN blank for the bridge table. Enter an ID to look up this MAC in the VLAN’s forwarding table. A switch can share a table across VLANs.",
+                );
+            }
+            if let Some((Discovery::Names(interfaces, _), _)) = &self.discovered {
+                if let Some(port) = &interfaces.learned {
+                    widgets::divider(ui);
+                    finder::learned(ui, port);
+                } else {
+                    description(
+                        ui,
+                        "Only names were available. Choose interfaces to monitor individually.",
+                    );
+                }
+                interface_picker(
+                    ui,
+                    interfaces
+                        .ports
+                        .iter()
+                        .map(|(index, name)| (*index, name.as_str())),
+                    interfaces.capped,
+                    &mut f.indices,
+                );
+            }
+            if self.cable.is_none() && f.indices.is_empty() {
+                description(
+                    ui,
+                    "Preview shows the whole switch once. Monitor all ports adds live rates and history.",
+                );
+            }
+            ui.add_space(4.);
+            ui.horizontal_wrapped(|ui| {
+                widgets::toggle(ui, &mut self.remember, "Save after read");
+                label(
+                    ui,
+                    text(
+                        if site_login {"Share this login across this UniFi site after a successful read"}else if self.target.is_some() {"Save for this switch after a successful preview or monitoring read"}else{"Replace the manual keyring login after a successful preview or monitoring read"},
+                        12.,
+                        Weight::Regular,
+                        TEXT_2,
+                    ),
+                );
+            });
+            ui.add_space(4.);
+            ui.horizontal_wrapped(|ui| {
+                start = Button::primary(if self.form.indices.is_empty() && self.cable.is_none() {
+                    "Monitor all ports"
+                } else {
+                    "Start monitoring"
+                })
+                .enabled(allowed)
+                .icon(Icon::Pulse)
+                .shortcut("Ctrl ↵")
+                .show(ui)
+                .clicked();
+                if Button::new(if site_login {
+                    "Save site login"
+                } else {
+                    "Save login"
+                })
+                .tooltip("Save the form in the system keyring now. No network request.")
+                .enabled(allowed)
+                .show(ui)
+                .clicked()
+                {
+                    self.save_login(m);
+                }
+                if Button::new("Load saved").show(ui).clicked() {
+                    self.load_login(m, false);
+                }
+                if Button::ghost(if site_login {
+                    "Forget site login"
+                } else {
+                    "Forget saved"
+                })
+                .show(ui)
+                .clicked()
+                {
+                    let slot = self.slot();
+                    self.work.start(move || Action::Forget(slot.forget()));
+                }
+                if self.cable.is_none()
+                    && !self.form.indices.is_empty()
+                    && Button::ghost("Use all interfaces")
+                        .size(Size::Small)
+                        .show(ui)
+                        .clicked()
+                {
+                    self.form.indices.clear();
+                    self.discovered = None;
+                }
+                if Button::ghost("Clear").show(ui).clicked() {
+                    self.target = None;
+                    self.saved_revision = None;
+                    self.form = Login::default();
+                    self.cable = None;
+                    self.discovered = None;
+                    self.remember = false;
+                    self.message = None;
+                }
+            });
+        });
+        description(
+            ui,
+            "Polling continues in the tray every 15 seconds. Stop monitoring to disconnect. Changing networks ends the session.",
+        );
+        if allowed && (start || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))) {
+            self.start(m);
+        } else if allowed && (list || find) {
+            self.list(m, find);
+        }
+    }
+}
+
+fn preview(
+    ui: &mut Ui,
+    state: &Status,
+    form: &mut Login,
+    ports: &mut ports::View,
+    remember: bool,
+    allowed: bool,
+) -> (bool, bool) {
+    let valid = form.selection().is_ok();
+    let mut back = false;
+    let mut start = false;
+    ui.horizontal_wrapped(|ui| {
+        label(
+            ui,
+            text(
+                if state.device.name.is_empty() {
+                    "Port map"
+                } else {
+                    &state.device.name
+                },
+                20.,
+                Weight::Semibold,
+                TEXT,
+            ),
+        );
+        pill(ui, "Snapshot", ACCENT_TEXT, false);
+        label(ui, mono_text(&form.address, 13., TEXT_2));
+        if let Some(at) = state.last_poll {
+            description(ui, &format!("Read {}", format_ago(at.elapsed())));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        start = Button::primary(if form.indices.is_empty() {
+            "Monitor all ports"
+        } else {
+            "Monitor selected"
+        })
+        .icon(Icon::Pulse)
+        .shortcut("Ctrl ↵")
+        .enabled(allowed && valid)
+        .show(ui)
+        .clicked();
+        back = Button::new("Back to setup").show(ui).clicked();
+        if !form.indices.is_empty() {
+            label(
+                ui,
+                mono_text(format!("ifIndex {}", form.indices), 12., TEXT_2),
+            );
+            if Button::ghost("Use all interfaces")
+                .size(Size::Small)
+                .show(ui)
+                .clicked()
+            {
+                form.indices.clear();
+            }
+        }
+    });
+    if !valid {
+        banner(ui, WARNING, Problem::Indices.message());
+    }
+    description(
+        ui,
+        if remember {
+            "Monitoring updates every 15 seconds and saves the login after a successful poll."
+        } else {
+            "Select a square for details. Start monitoring for live traffic and history."
+        },
+    );
+    ui.collapsing("Choose up to 16 interfaces to monitor", |ui| {
+        interface_picker(
+            ui,
+            state.ports.iter().map(|row| {
+                (
+                    row.index,
+                    row.last.as_ref().map_or("Unavailable", |p| p.label()),
+                )
+            }),
+            state.capped,
+            &mut form.indices,
+        );
+    });
+    ports.unifi_address(form.profile, form.endpoint().ok());
+    readings(ui, state, ports);
+    (
+        back,
+        allowed
+            && valid
+            && (start || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))),
+    )
+}
+
+fn interface_picker<'a>(
+    ui: &mut Ui,
+    rows: impl Iterator<Item = (u32, &'a str)>,
+    capped: bool,
+    indices: &mut String,
+) {
+    let mut selected = indices
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u32>().ok())
+        .collect::<Vec<_>>();
+    ScrollArea::vertical()
+        .id_salt("interface-picker")
+        .max_height(135.)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for (index, name) in rows {
+                let mut checked = selected.contains(&index);
+                let choice = egui::Checkbox::new(&mut checked, format!("{index}  ·  {name}"));
+                if ui
+                    .add_enabled(
+                        selected.len() < MAX_PORTS || selected.contains(&index),
+                        choice,
+                    )
+                    .changed()
+                {
+                    selected.retain(|i| *i != index);
+                    if checked {
+                        selected.push(index);
+                    }
+                    *indices = selected
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                }
+            }
+        });
+    if capped {
+        description(
+            ui,
+            "The list was limited. You can also enter a known interface index directly.",
+        );
+    }
+}
+
+fn readings(ui: &mut Ui, state: &Status, ports: &mut ports::View) {
+    if state.device.incomplete {
+        description(
+            ui,
+            "Some optional switch readings timed out. The interface list is current.",
+        );
+    }
+    if state.capped {
+        banner(
+            ui,
+            WARNING,
+            "Showing the first 512 interfaces. Specify an ifIndex to check another interface.",
+        );
+    }
+    if !state.ports.is_empty() {
+        ports.show(ui, state);
+    }
+}
+
+fn progress(
+    ui: &mut Ui,
+    watch: &Watch,
+    state: &Status,
+    ports: &mut ports::View,
+    finder: &mut Option<finder::Finder>,
+    allowed: bool,
+) -> Option<Profile> {
+    let address = watch.address;
+    let device = &state.device;
+    let heading = if device.name.is_empty() {
+        "Switch port monitor"
+    } else {
+        &device.name
+    };
+    let header = ui.horizontal_wrapped(|ui| {
+        label(ui, text(heading, 20., Weight::Semibold, TEXT)).on_hover_ui(|ui| {
+            ui.set_max_width(380.);
+            label(ui, text(watch.profile.label(), 13., Weight::Medium, TEXT));
+            if !device.description.is_empty() {
+                description(ui, &device.description);
+            }
+            description(ui, &format!("Polling every {} seconds", INTERVAL.as_secs()));
+        });
+        if !device.model.is_empty() {
+            pill(ui, &device.model, ACCENT_TEXT, false);
+        }
+        if !device.firmware.is_empty() {
+            label(ui, mono_text(&device.firmware, 12., TEXT_2));
+        }
+        if !device.location.is_empty() {
+            label(ui, text(&device.location, 13., Weight::Regular, TEXT_2));
+        }
+    });
+    let mut stop = false;
+    ui.horizontal_wrapped(|ui| {
+        label(ui, mono_text(address.to_string(), 13., TEXT_2));
+        let (caption, color) = if state.stopped {
+            ("Stopped", WARNING)
+        } else if state.last_poll.is_none() {
+            ("Connecting…", TEXT_2)
+        } else if state.failures > 0 {
+            ("Retrying", WARNING)
+        } else if state.needs_attention() {
+            ("Check ports", WARNING)
+        } else {
+            ("Monitoring", SUCCESS)
+        };
+        pill(ui, caption, color, true);
+        if let Some(at) = state.last_poll {
+            label(
+                ui,
+                text(
+                    format!("Polled {}", format_ago(at.elapsed())),
+                    12.,
+                    Weight::Regular,
+                    TEXT_3,
+                ),
+            );
+        }
+        if let Some(uptime) = device.uptime {
+            label(
+                ui,
+                text(
+                    format!("Uptime {}", ports::duration(uptime)),
+                    12.,
+                    Weight::Regular,
+                    TEXT_2,
+                ),
+            );
+        }
+        stop = Button::new(if state.stopped {
+            "Back to setup"
+        } else {
+            "Stop monitoring"
+        })
+        .show(ui)
+        .clicked();
+        if finder.is_none()
+            && !state.stopped
+            && Button::new("Find cable")
+                .enabled(allowed && watch.can_locate())
+                .tooltip("Look up one local Ethernet adapter on this switch")
+                .show(ui)
+                .clicked()
+        {
+            *finder = Some(finder::Finder::choose());
+        }
+    });
+    if state.stopped || stop {
+        *finder = None;
+    } else if let Some(view) = finder
+        && view.show(ui, watch, state, ports, allowed)
+    {
+        ui.scroll_to_rect(header.response.rect, None);
+        *finder = None;
+    }
+    if let Some(result) = &state.keyring {
+        match result {
+            Ok(()) => description(ui, "Saved this login in the system keyring."),
+            Err(msg) => banner(ui, WARNING, msg),
+        }
+    }
+    if let Some(problem) = state.problem
+        && show_problem(ui, problem, watch.profile)
+    {
+        return Some(Profile::UniFi);
+    }
+    if state.stopped {
+        description(
+            ui,
+            "Monitoring stopped. Review the connection and port settings before restarting.",
+        );
+    } else if state.last_poll.is_none() {
+        ui.spinner();
+        description(
+            ui,
+            if state.all {
+                "Reading the switch interface table…"
+            } else {
+                "Reading selected interfaces…"
+            },
+        );
+        return stop.then_some(watch.profile);
+    }
+    ports.unifi_address(watch.profile, (!stop && !state.stopped).then_some(address));
+    readings(ui, state, ports);
+    ui.horizontal_wrapped(|ui| {
+        label(
+            ui,
+            text(
+                format!(
+                    "{}  ·  {}  ·  Poll every {}s",
+                    watch.profile.label(),
+                    if state.all {
+                        "All interfaces"
+                    } else {
+                        "Selected interfaces"
+                    },
+                    INTERVAL.as_secs()
+                ),
+                12.,
+                Weight::Regular,
+                TEXT_2,
+            ),
+        );
+        if !device.description.is_empty() {
+            label(ui, text(&device.description, 12., Weight::Regular, TEXT_2))
+                .on_hover_text(&device.description);
+        }
+    });
+    stop.then_some(watch.profile)
+}
+
+fn port_card(ui: &mut Ui, reading: &Reading) {
+    let mut title = format!("ifIndex {}", reading.index);
+    if let Some(p) = &reading.last {
+        let name = if p.name.is_empty() {
+            &p.description
+        } else {
+            &p.name
+        };
+        if !name.is_empty() {
+            title = format!("{name}  ·  {title}");
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        label(ui, text(title, 15., Weight::Semibold, TEXT));
+        if reading.error.is_some() {
+            pill(ui, "Unavailable", WARNING, true);
+        } else if let Some(p) = &reading.last {
+            let color = match (p.admin, p.oper) {
+                (Some(2), _) | (_, None) => TEXT_2,
+                (Some(1), Some(1)) => SUCCESS,
+                _ => WARNING,
+            };
+            pill(ui, p.status(), color, true);
+            if let Some(bits) = p.speed
+                && p.oper == Some(1)
+                && p.admin != Some(2)
+            {
+                label(
+                    ui,
+                    text(format_rate(bits as f32 / 1e6), 13., Weight::Medium, TEXT_2),
+                );
+            }
+            if reading.delta.as_ref().is_some_and(|d| d.has_loss()) {
+                pill(ui, "New errors or discards", WARNING, true);
+            }
+        }
+    });
+    if let Some(error) = reading.error {
+        description(ui, error.message());
+        if let Some(last) = &reading.last {
+            description(
+                ui,
+                &format!(
+                    "Last reading {}. A fresh sample is required.",
+                    format_ago(last.at.elapsed())
+                ),
+            );
+        }
+        return;
+    }
+    let Some(p) = &reading.last else { return };
+    if !p.description.is_empty() && p.description != p.name {
+        description(ui, &p.description);
+    }
+    if !p.alias.is_empty() {
+        description(ui, &p.alias);
+    }
+    ports::details(ui, p);
+    let admin = match p.admin {
+        Some(1) => "Up",
+        Some(2) => "Down",
+        Some(3) => "Testing",
+        _ => "Unknown",
+    };
+    let delta = reading.delta.as_ref();
+    let format = |total: Option<u32>, change: Option<u32>| match (total, change) {
+        (Some(n), Some(d)) if d > 0 => format!("{n} (+{d})"),
+        (Some(n), _) => n.to_string(),
+        _ => "—".into(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        label(
+            ui,
+            text(
+                format!(
+                    "Admin {admin}  ·  Link {}  ·  Read {}",
+                    p.oper_label(),
+                    format_ago(p.at.elapsed())
+                ),
+                12.,
+                Weight::Regular,
+                TEXT_2,
+            ),
+        );
+    });
+    ui.columns(2, |cols| {
+        for (i, ui) in cols.iter_mut().enumerate() {
+            let name = ["Inbound", "Outbound"][i];
+            let value = delta
+                .filter(|_| p.is_up())
+                .and_then(|d| d.mbps[i])
+                .map_or_else(|| "—".into(), format_rate);
+            widgets::stat(ui, name, &value, false, [SERIES_DOWN, SERIES_UP][i]);
+            ports::counter_details(ui, p, i, delta);
+            let errors = format(p.errors[i], delta.and_then(|d| d.errors[i]));
+            let drops = format(p.discards[i], delta.and_then(|d| d.discards[i]));
+            description(ui, &format!("Errors {errors}  ·  Discards {drops}"));
+        }
+    });
+    if reading.samples.len() > 1 {
+        let samples = reading.samples.iter().copied().collect::<Vec<_>>();
+        chart::plot(ui, 100., &samples);
+    }
+    if !p.is_up() {
+        description(ui, "Live traffic rates require a link that is up.");
+    } else if p.uptime.is_none() {
+        description(ui, "Allow sysUpTime reads to calculate traffic rates.");
+    } else if delta.is_none() {
+        description(
+            ui,
+            "Rates need two consecutive readings from this interface.",
+        );
+    } else if delta.is_some_and(|d| d.mbps.contains(&None)) {
+        description(
+            ui,
+            "A counter was unavailable, reset or could have wrapped. A dash means no reliable rate.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparing_a_switch_at_the_same_ip_starts_with_a_fresh_form() {
+        let mut p = Panel::default();
+        p.form.address = "10.64.1.2".into();
+        p.form.username = "old".into();
+        p.form.auth = "test-password".into();
+        p.form.privacy = "test-privacy".into();
+        p.form.indices = "1,2".into();
+        p.form.port = "1234".into();
+        p.remember = true;
+        assert!(!p.prepare("127.0.0.1".parse().unwrap(), false));
+        assert_eq!(p.form.port, "1234");
+        assert!(p.prepare("10.64.1.2".parse().unwrap(), true));
+        assert_eq!(p.form.profile, Profile::UniFi);
+        assert_eq!(p.form.address, "10.64.1.2");
+        assert_eq!(p.form.port, "161");
+        assert!(
+            p.form.auth.is_empty()
+                && p.form.privacy.is_empty()
+                && p.form.username.is_empty()
+                && p.form.indices.is_empty()
+        );
+        assert!(!p.remember && p.discovered.is_none() && p.watch.is_none() && !p.work.busy());
+        assert!(p.focus_user && p.message.is_some());
+        p.work.start(|| Action::Forget(Ok(())));
+        assert!(!p.prepare("10.88.1.6".parse().unwrap(), false));
+        assert_eq!(p.form.address, "10.64.1.2");
+    }
+
+    #[test]
+    fn selecting_a_cable_discards_previous_interface_choices() {
+        let mut panel = Panel::default();
+        panel.form.indices = "7,9".into();
+        panel.form.address = "192.0.2.1".into();
+        panel.discovered = Some((
+            Discovery::Names(
+                Interfaces {
+                    learned: None,
+                    ports: vec![(7, "Uplink".into())],
+                    capped: false,
+                },
+                Some(Problem::Missing),
+            ),
+            1,
+        ));
+        panel.find(Cable::new("Ethernet", [2, 0, 0, 0, 0, 1]).unwrap());
+
+        assert_eq!(panel.form.address, "192.0.2.1");
+        assert!(panel.discovered.is_none());
+        assert!(panel.form.indices.is_empty());
+        panel.form.indices = "7".into();
+        assert!(!panel.cable_selected());
+        let mut learned = crate::network::snmp::tests::baseline();
+        learned.index = 18;
+        panel.discovered = Some((
+            Discovery::Names(
+                Interfaces {
+                    learned: Some(Box::new(learned)),
+                    ports: vec![(18, "Office".into())],
+                    capped: false,
+                },
+                None,
+            ),
+            2,
+        ));
+        assert!(!panel.cable_selected());
+        panel.form.indices = "7,18".into();
+        assert!(!panel.cable_selected());
+        panel.form.indices = "18".into();
+        assert!(panel.cable_selected());
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    fn unifi_correction_keeps_endpoint_but_never_retries_standard_secrets() {
+        let mut panel = Panel::default();
+        panel.form.address = "192.0.2.12".into();
+        panel.form.port = "1161".into();
+        panel.form.username = "reader".into();
+        panel.form.auth = "test-only-auth".into();
+        panel.form.privacy = "test-only-private".into();
+        panel.form.indices = "1,2".into();
+        panel.remember = true;
+        panel.select_unifi();
+        assert_eq!(panel.form.profile, Profile::UniFi);
+        assert_eq!(panel.form.address, "192.0.2.12");
+        assert_eq!(panel.form.port, "1161");
+        assert_eq!(panel.form.username, "reader");
+        assert!(panel.form.indices.is_empty());
+        assert!(panel.form.privacy.is_empty() && panel.form.auth.is_empty());
+        assert!(!panel.remember && panel.can_find());
+    }
+}

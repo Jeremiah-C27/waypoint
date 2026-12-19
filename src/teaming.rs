@@ -1,20 +1,26 @@
+#[cfg(not(windows))]
+mod vlans;
 use crate::{
     monitor::{Monitor, Tone},
     network::{
         Job, NmError, Outcome,
+        lldp::Map,
         teaming::{
             self, Adapter, Hash, Health, Ipv4, LacpRate, Mode, Options, Snapshot, Spec, SwitchNeed,
             Team,
         },
     },
     theme::*,
-    widgets::{self, Button, Icon, Size, kbd, label, mono_text, pill, text},
+    widgets::{self, Button, Icon, Size, field, kbd, label, mono_text, pill, text},
 };
 use eframe::egui::{
     self, Align, Align2, Color32, Context, Frame, Id, Key, Layout, Margin, Modifiers, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum IpChoice {
@@ -29,6 +35,7 @@ struct Dialog {
     name: String,
     interface: String,
     options: Options,
+    original_options: Options,
     miimon: String,
     members: Vec<String>,
     ip: IpChoice,
@@ -45,7 +52,11 @@ impl Dialog {
             IpChoice::Auto => Some(Ipv4::Auto),
             IpChoice::Disabled => Some(Ipv4::Disabled),
             IpChoice::Manual => Some(Ipv4::Manual {
-                address: self.address.trim().to_owned(),
+                addresses: self
+                    .address
+                    .split(',')
+                    .map(|a| a.trim().to_owned())
+                    .collect(),
                 gateway: Some(self.gateway.trim().to_owned()).filter(|g| !g.is_empty()),
                 dns: self
                     .dns
@@ -126,13 +137,15 @@ enum Confirm {
 
 #[derive(Default)]
 pub struct TeamingPage {
+    #[cfg(not(windows))]
+    vlans: vlans::Panel,
     snap: Option<Snapshot>,
     error: Option<NmError>,
     loading: Job<Result<Snapshot, NmError>>,
     loaded_at: Option<Instant>,
     op: Job<Outcome>,
     working: Option<String>,
-    cursor: Option<usize>,
+    cursor: Option<String>,
     dialog: Option<Dialog>,
     confirm: Option<Confirm>,
     scroll: bool,
@@ -155,6 +168,7 @@ fn health_view(h: Health) -> (Color32, String) {
     match h {
         Health::Up => (SUCCESS, "Up".into()),
         Health::Degraded { up, total } => (WARNING, format!("Degraded · {up} of {total} carrying")),
+        Health::Waiting => (WARNING, "LACP unconfirmed".into()),
         Health::Down => (DANGER, "Down".into()),
         Health::Inactive => (TEXT_3, "Inactive".into()),
         Health::Active => (SUCCESS, "Active".into()),
@@ -173,7 +187,7 @@ fn ipv4_text(ip: &Ipv4) -> String {
     match ip {
         Ipv4::Auto => "Automatic (DHCP)".into(),
         Ipv4::Disabled => "None".into(),
-        Ipv4::Manual { address, .. } => address.clone(),
+        Ipv4::Manual { addresses, .. } => addresses.join(", "),
         Ipv4::Other(m) if m == "external" => "Managed elsewhere".into(),
         Ipv4::Other(m) => format!("NetworkManager: {m}"),
     }
@@ -214,20 +228,6 @@ fn modal_frame(ctx: &Context) -> Frame {
         .shadow(ctx.style().visuals.window_shadow)
 }
 
-fn field(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, w: f32) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.;
-        label(ui, text(caption, 12., Weight::Medium, TEXT_2));
-        ui.add_sized(
-            vec2(w, 30.),
-            egui::TextEdit::singleline(value)
-                .hint_text(RichText::new(hint).color(TEXT_3))
-                .font(font(13., Weight::Regular))
-                .margin(Margin::symmetric(8, 6)),
-        );
-    });
-}
-
 impl TeamingPage {
     pub fn overlay(&self) -> bool {
         self.dialog.is_some() || self.confirm.is_some()
@@ -239,18 +239,26 @@ impl TeamingPage {
         if active.is_empty() {
             return None;
         }
-        let bad = active
-            .iter()
-            .any(|t| matches!(t.health(), Health::Degraded { .. } | Health::Down));
+        let bad = active.iter().any(|t| {
+            matches!(
+                t.health(),
+                Health::Degraded { .. } | Health::Down | Health::Waiting
+            )
+        });
         Some((active.len(), if bad { WARNING } else { SUCCESS }))
     }
 
     pub fn tick(&mut self, ctx: &Context, m: &Monitor, visible: bool) {
+        #[cfg(not(windows))]
+        self.vlans.poll(ctx);
         if let Some(r) = self.loading.poll() {
             match r {
                 Ok(s) => {
-                    let n = s.teams.len();
-                    self.cursor = self.cursor.filter(|c| *c < n);
+                    if let Some(key) = &self.cursor
+                        && !s.teams.iter().any(|t| t.key() == key)
+                    {
+                        self.cursor = None;
+                    }
                     self.snap = Some(s);
                     self.error = None;
                 }
@@ -265,6 +273,10 @@ impl TeamingPage {
             m.info(o.message(), tone);
             self.working = None;
             self.loaded_at = None;
+            #[cfg(not(windows))]
+            if self.vlans.open {
+                self.vlans.refresh();
+            }
             m.refresh();
         }
         let due = match self.loaded_at {
@@ -281,11 +293,17 @@ impl TeamingPage {
 
     fn run(
         &mut self,
-        m: &Monitor,
+        m: &Arc<Monitor>,
         key: String,
         f: impl FnOnce() -> Outcome + Send + 'static,
     ) -> bool {
-        if self.op.start(f) {
+        let Some(permit) = m.begin_change(true) else {
+            return false;
+        };
+        if self.op.start(move || {
+            let _permit = permit;
+            f()
+        }) {
             self.working = Some(key);
             true
         } else {
@@ -294,13 +312,26 @@ impl TeamingPage {
         }
     }
 
+    #[cfg(not(windows))]
+    pub fn open_vlans(&mut self) {
+        if !self.overlay() && !self.op.busy() && !self.vlans.open {
+            self.vlans.open = true;
+            self.vlans.refresh();
+        }
+    }
+
     pub fn open_new(&mut self) {
         let Some(snap) = &self.snap else { return };
+        #[cfg(not(windows))]
+        {
+            self.vlans.open = false;
+        }
         self.dialog = Some(Dialog {
             edit: None,
             name: snap.next_name(),
             interface: snap.next_interface(),
             options: Options::new(Mode::Alb),
+            original_options: Options::new(Mode::Alb),
             miimon: "100".into(),
             members: Vec::new(),
             ip: IpChoice::Auto,
@@ -323,12 +354,12 @@ impl TeamingPage {
                 String::new(),
             ),
             Ipv4::Manual {
-                address,
+                addresses,
                 gateway,
                 dns,
             } => (
                 IpChoice::Manual,
-                address.clone(),
+                addresses.join(", "),
                 gateway.clone().unwrap_or_default(),
                 dns.join(", "),
             ),
@@ -339,6 +370,7 @@ impl TeamingPage {
             name: t.name.clone(),
             interface: t.interface.clone(),
             options: t.options.clone(),
+            original_options: t.options.clone(),
             miimon: t.options.miimon.to_string(),
             members: t.members.iter().map(|m| m.device.clone()).collect(),
             ip,
@@ -364,20 +396,18 @@ impl TeamingPage {
         if ui.memory(|m| m.focused().is_some()) {
             return;
         }
-        let n = snap.teams.len();
-        if n == 0 {
-            return;
-        }
         let plain = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
-        if plain(Key::ArrowDown) || plain(Key::J) {
-            self.cursor = Some(self.cursor.map_or(0, |c| (c + 1).min(n - 1)));
+        let next = plain(Key::ArrowDown) || plain(Key::J);
+        if next || plain(Key::ArrowUp) || plain(Key::K) {
+            self.cursor =
+                widgets::move_selection(&snap.teams, self.cursor.as_deref(), next, Team::key);
             self.scroll = true;
         }
-        if plain(Key::ArrowUp) || plain(Key::K) {
-            self.cursor = Some(self.cursor.map_or(n - 1, |c| c.saturating_sub(1)));
-            self.scroll = true;
-        }
-        let Some(t) = self.cursor.and_then(|c| snap.teams.get(c)) else {
+        let Some(t) = snap
+            .teams
+            .iter()
+            .find(|t| Some(t.key()) == self.cursor.as_deref())
+        else {
             return;
         };
         let Some(uuid) = t.uuid.clone() else { return };
@@ -391,13 +421,29 @@ impl TeamingPage {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, m: &Monitor) {
+    pub fn show(&mut self, ui: &mut Ui, m: &Arc<Monitor>, cables: Option<&Map>) {
+        #[cfg(not(windows))]
+        if self.vlans.open {
+            if let Some(change) = self.vlans.show(ui, self.op.busy())
+                && self.run(m, "VLAN".into(), move || change.apply())
+            {
+                self.vlans.clear_review();
+            }
+            return;
+        }
         self.keys(ui);
         let snap = self.snap.clone();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
-                label(ui, text("Teaming", 20., Weight::Semibold, TEXT));
+                ui.horizontal(|ui| {
+                    label(ui, text("Teaming", 20., Weight::Semibold, TEXT));
+                    #[cfg(not(windows))]
+                    if Button::new("VLANs").size(Size::Small)
+                        .enabled(!self.overlay() && !self.op.busy()).show(ui).clicked() {
+                        self.open_vlans();
+                    }
+                });
                 label(
                     ui,
                     text(
@@ -450,15 +496,22 @@ impl TeamingPage {
         if snap.teams.is_empty() {
             self.empty(ui, &snap);
         }
-        for (i, t) in snap.teams.iter().enumerate() {
-            self.team_card(ui, m, t, self.cursor == Some(i), &snap);
+        for t in &snap.teams {
+            self.team_card(
+                ui,
+                m,
+                t,
+                self.cursor.as_deref() == Some(t.key()),
+                &snap,
+                cables,
+            );
             ui.add_space(12.);
         }
         if !snap.orphans.is_empty() {
             self.leftovers(ui, &snap);
             ui.add_space(12.);
         }
-        self.adapters(ui, &snap);
+        self.adapters(ui, &snap, cables);
         self.dialogs(ui.ctx(), m, &snap);
     }
 
@@ -514,7 +567,15 @@ impl TeamingPage {
         ui.add_space(12.);
     }
 
-    fn team_card(&mut self, ui: &mut Ui, m: &Monitor, t: &Team, selected: bool, snap: &Snapshot) {
+    fn team_card(
+        &mut self,
+        ui: &mut Ui,
+        m: &Arc<Monitor>,
+        t: &Team,
+        selected: bool,
+        snap: &Snapshot,
+        cables: Option<&Map>,
+    ) {
         let busy = t.uuid.is_some() && self.working.as_deref() == t.uuid.as_deref();
         let (color, status) = health_view(t.health());
         let frame = Frame::new()
@@ -612,7 +673,37 @@ impl TeamingPage {
                     widgets::stat(ui, "Address", &ipv4_text(&t.ipv4), false, TEXT);
                 });
                 ui.add_space(12.);
-                self.members(ui, t, busy);
+                if t.mode() == Mode::Lacp
+                    && let Some(k) = &t.kernel
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(group) = k.aggregator {
+                            label(
+                                ui,
+                                text(format!("LACP group {group}"), 13., Weight::Medium, TEXT_2),
+                            );
+                        }
+                        if let Some(mac) = k.partner_mac.as_deref() {
+                            if mac == "00:00:00:00:00:00" {
+                                pill(ui, "No LACP partner", WARNING, true);
+                            } else {
+                                label(ui, mono_text(format!("Partner  {mac}"), 12., TEXT_2));
+                            }
+                        }
+                        let links = t.members.iter().filter(|m| t.carrying(m)).count();
+                        label(
+                            ui,
+                            text(
+                                format!("{links} of {} links forwarding", t.members.len()),
+                                13.,
+                                Weight::Medium,
+                                TEXT_2,
+                            ),
+                        );
+                    });
+                    ui.add_space(6.);
+                }
+                self.members(ui, t, busy, cables);
                 let warnings = t.warnings();
                 if !warnings.is_empty() {
                     ui.add_space(8.);
@@ -627,7 +718,7 @@ impl TeamingPage {
         }
     }
 
-    fn members(&mut self, ui: &mut Ui, t: &Team, busy: bool) {
+    fn members(&mut self, ui: &mut Ui, t: &Team, busy: bool, cables: Option<&Map>) {
         let cols = [150., 110., 100., 150., 80.];
         ui.horizontal(|ui| {
             for (w, h) in cols
@@ -660,7 +751,9 @@ impl TeamingPage {
                     label(
                         ui,
                         text(
-                            mem.speed.map_or_else(|| "—".into(), speed),
+                            mem.speed
+                                .filter(|_| mem.link == Some(true))
+                                .map_or_else(|| "—".into(), speed),
                             13.,
                             Weight::Regular,
                             TEXT_2,
@@ -673,12 +766,13 @@ impl TeamingPage {
                         (_, Some(false), _) => "Waiting for link",
                         (Mode::ActiveBackup, _, _) if mem.current => "Active",
                         (Mode::ActiveBackup, _, _) => "Standby",
+                        (Mode::Lacp, _, _) if t.carrying(mem) => "Forwarding",
                         (Mode::Lacp, _, Some(k))
-                            if k.aggregator.is_some() && mem.aggregator == k.aggregator =>
+                            if k.aggregator.is_some() && mem.aggregator != k.aggregator =>
                         {
-                            "In aggregate"
+                            "Outside group"
                         }
-                        (Mode::Lacp, _, _) => "Not aggregated",
+                        (Mode::Lacp, _, _) => "LACP unconfirmed",
                         _ => "Sharing load",
                     };
                     label(ui, text(role, 13., Weight::Regular, TEXT_2))
@@ -711,6 +805,7 @@ impl TeamingPage {
                     });
                 }
             });
+            cable_hint(ui, cables, &mem.device);
         }
     }
 
@@ -756,7 +851,7 @@ impl TeamingPage {
         });
     }
 
-    fn adapters(&mut self, ui: &mut Ui, snap: &Snapshot) {
+    fn adapters(&mut self, ui: &mut Ui, snap: &Snapshot, cables: Option<&Map>) {
         widgets::card(ui, |ui| {
             label(ui, text("Ethernet adapters", 14., Weight::Semibold, TEXT));
             ui.add_space(8.);
@@ -813,11 +908,12 @@ impl TeamingPage {
                         pill(ui, "Internet", WARNING, true);
                     }
                 });
+                cable_hint(ui, cables, &a.device);
             }
         });
     }
 
-    fn dialogs(&mut self, ctx: &Context, m: &Monitor, snap: &Snapshot) {
+    fn dialogs(&mut self, ctx: &Context, m: &Arc<Monitor>, snap: &Snapshot) {
         if let Some(c) = self.confirm.take() {
             let mut keep = true;
             let (title, body, action) = match &c {
@@ -919,7 +1015,13 @@ impl TeamingPage {
         }
     }
 
-    fn dialog_body(&mut self, ui: &mut Ui, m: &Monitor, d: &mut Dialog, snap: &Snapshot) -> bool {
+    fn dialog_body(
+        &mut self,
+        ui: &mut Ui,
+        m: &Arc<Monitor>,
+        d: &mut Dialog,
+        snap: &Snapshot,
+    ) -> bool {
         let creating = d.edit.is_none();
         let alt = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::ALT, k));
         let modes = Mode::ALL;
@@ -1080,7 +1182,7 @@ impl TeamingPage {
                     }
                 }
                 ui.add_space(14.);
-                label(ui, text("Addressing", 12., Weight::Medium, TEXT_2));
+                label(ui, text("IPv4 addressing", 12., Weight::Medium, TEXT_2));
                 ui.add_space(4.);
                 let mut choices = vec![
                     (IpChoice::Auto, "Automatic"),
@@ -1094,7 +1196,7 @@ impl TeamingPage {
                 if d.ip == IpChoice::Manual {
                     ui.add_space(8.);
                     ui.horizontal(|ui| {
-                        field(ui, "Address", &mut d.address, "192.168.1.20/24", 170.);
+                        field(ui, "IPv4 addresses", &mut d.address, "IP/prefix, IP/prefix", 190.);
                         field(ui, "Gateway", &mut d.gateway, "Optional", 150.);
                         field(ui, "DNS", &mut d.dns, "1.1.1.1, 9.9.9.9", 170.);
                     });
@@ -1143,14 +1245,42 @@ impl TeamingPage {
                     Some(uuid) => {
                         let changed_ip = ipv4.filter(|ip| *ip != d.original);
                         let u = uuid.clone();
+                        let before = (d.original_options.clone(), d.original.clone());
                         keep = !self.run(m, uuid, move || {
-                            teaming::update(&u, &options, changed_ip.as_ref())
+                            teaming::update(
+                                &u,
+                                &options,
+                                changed_ip.as_ref(),
+                                Some((&before.0, &before.1)),
+                            )
                         });
                     }
                 }
             }
         });
         keep
+    }
+}
+
+fn cable_hint(ui: &mut Ui, map: Option<&Map>, device: &str) {
+    let Some(cable) = map.and_then(|m| m.cables.iter().find(|c| c.device == device)) else {
+        return;
+    };
+    for neighbor in &cable.neighbors {
+        let source = if cable.info.carrier == Some(false) {
+            "Cached LLDP"
+        } else {
+            "LLDP"
+        };
+        label(
+            ui,
+            text(
+                format!("{source} · {}", neighbor.label()),
+                12.,
+                Weight::Regular,
+                TEXT_2,
+            ),
+        );
     }
 }
 

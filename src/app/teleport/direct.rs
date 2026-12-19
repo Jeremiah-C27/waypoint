@@ -1,0 +1,952 @@
+pub(super) mod directory;
+mod keys;
+mod lan_import;
+use super::*;
+use crate::monitor::NetworkChange;
+use crate::network::teleport::direct::inventory::{Inventory, SLOTS};
+use crate::network::teleport::direct::{self, Console, Event, LinkInfo, Request, Session, Source};
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Default)]
+enum Screen {
+    #[default]
+    Login,
+    Mfa(Instant),
+    Sites,
+    Connected(LinkInfo, Instant),
+}
+
+#[derive(PartialEq, Eq, Copy, Clone)]
+enum Action {
+    Login,
+    Verify,
+    Push,
+    Reload,
+    Import,
+    ClearLinks,
+    DeleteSite,
+    Restore(u8),
+    Forget(u8),
+    Networks,
+    ConsoleLans,
+    ConsoleDevices,
+    Connect,
+    Status,
+    Disconnect,
+    Logout,
+}
+
+struct Pending {
+    action: Action,
+    since: Instant,
+    caption: &'static str,
+    _change: Option<NetworkChange>,
+    save: Option<keys::Secret>,
+}
+
+#[derive(Default)]
+pub(super) struct Direct {
+    screen: Screen,
+    email: String,
+    password: Zeroizing<String>,
+    code: Zeroizing<String>,
+    session: Option<Session>,
+    pending: Option<Pending>,
+    sites: Vec<Console>,
+    inventory: Inventory,
+    keys: keys::Keys,
+    pub(super) open_switches: Option<Option<String>>,
+    pub(super) open_wifiman: bool,
+    pub(super) loaded_at: Option<Instant>,
+    copied_at: Option<Instant>,
+    more: bool,
+    use_key: bool,
+    manager_key: Zeroizing<String>,
+    links: Zeroizing<String>,
+    remember_links: bool,
+    nickname: String,
+    rename_site: Option<String>,
+    network_server: bool,
+    confirm_defaults: bool,
+    confirm_clear_links: bool,
+    delete_site: Option<String>,
+    private_lans: String,
+    console_lans: Option<direct::ConsoleLans>,
+    lan_import: lan_import::Import,
+    #[cfg(windows)]
+    auto_network_page: bool,
+    #[cfg(windows)]
+    page_attempted: bool,
+    filter: String,
+    selected: Option<String>,
+    pub(super) routes: Vec<String>,
+    problem: Option<&'static str>,
+    failed_step: Option<(&'static str, u64)>,
+    handshake: Option<direct::HandshakeReport>,
+    details_copied: Option<Instant>,
+    focus: bool,
+}
+
+impl Direct {
+    pub(super) fn clear_inputs(&mut self) {
+        self.password.zeroize();
+        self.code.zeroize();
+        self.manager_key.zeroize();
+        self.keys.remember = false;
+        self.links.zeroize();
+        self.remember_links = false;
+        self.nickname.clear();
+        self.rename_site = None;
+        self.network_server = false;
+        self.confirm_defaults = false;
+        self.confirm_clear_links = false;
+        self.delete_site = None;
+    }
+
+    pub(super) fn enter(&mut self) {
+        self.focus = matches!(self.screen, Screen::Login);
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some() || self.keys.busy()
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        matches!(self.screen, Screen::Connected(..))
+    }
+
+    pub(super) fn pill(&self) -> Option<(&'static str, Color32)> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.action, Action::Connect | Action::Disconnect))
+        {
+            return Some(("…", TEXT_2));
+        }
+        if let Screen::Connected(_, at) = self.screen {
+            return Some(if at.elapsed() < Duration::from_secs(15) {
+                ("On", SUCCESS)
+            } else {
+                ("Check", WARNING)
+            });
+        }
+        None
+    }
+
+    fn reset(&mut self, message: Option<&'static str>) {
+        let email = if message.is_some() {
+            std::mem::take(&mut self.email)
+        } else {
+            String::new()
+        };
+        *self = Self {
+            email,
+            problem: message,
+            ..Self::default()
+        };
+    }
+
+    fn selected_site(&self) -> Option<&Console> {
+        let id = self.selected.as_ref()?;
+        self.sites.iter().find(|s| s.id == *id)
+    }
+
+    fn select(&mut self, id: &str) {
+        self.console_lans = None;
+        #[cfg(windows)]
+        {
+            self.page_attempted = false;
+        }
+        self.clear_inputs();
+        self.more = false;
+        self.private_lans.clear();
+        self.lan_import = Default::default();
+        self.selected = Some(id.to_owned());
+        self.network_server = self.selected_site().is_some_and(|s| s.network_server);
+        self.failed_step = None;
+        self.handshake = None;
+        self.details_copied = None;
+        self.routes = self
+            .selected_site()
+            .filter(|s| s.reviewable())
+            .map(|s| {
+                s.routes
+                    .iter()
+                    .filter(|r| !s.conflicts.contains(r))
+                    .take(128)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.problem = None;
+    }
+
+    pub(super) fn syncing(&self) -> bool {
+        self.keys.busy()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.action != Action::Status)
+    }
+
+    pub(super) fn active_site(&self) -> Option<&str> {
+        self.selected.as_deref().filter(|_| self.connected())
+    }
+
+    pub(super) fn sync_problem(&self) -> Option<&'static str> {
+        self.keys.problem.or(self.problem)
+    }
+
+    pub(super) fn directory_data(&self) -> Option<(&Inventory, &[Console])> {
+        self.refreshable().then_some((&self.inventory, &self.sites))
+    }
+
+    pub(super) fn open_sync(&mut self) {
+        if matches!(self.screen, Screen::Sites) && !self.busy() {
+            self.selected = None;
+            self.private_lans.clear();
+            self.lan_import = Default::default();
+            self.routes.clear();
+            self.clear_inputs();
+            self.use_key = true;
+            self.more = true;
+        }
+    }
+
+    fn free_slot(&self) -> Option<u8> {
+        (0..SLOTS).find(|slot| {
+            !self.keys.slots.contains(slot)
+                && !self.inventory.scopes.iter().any(|s| s.slot == *slot)
+        })
+    }
+
+    fn start(&mut self, action: Action, monitor: Option<&Arc<Monitor>>) {
+        if self.pending.is_some() || (self.keys.busy() && !matches!(action, Action::Restore(_))) {
+            return;
+        }
+        let mut save = None;
+        let guard = if matches!(action, Action::Connect | Action::Disconnect) {
+            let Some(guard) = monitor.and_then(|m| m.begin_change(true)) else {
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let (request, caption) = match action {
+            Action::Login => {
+                self.session = Some(Session::open());
+                (
+                    Request::Login {
+                        user: self.email.trim(),
+                        password: &self.password,
+                    },
+                    "Signing in to UI Account…",
+                )
+            }
+            Action::Verify => (
+                Request::Verify {
+                    code: self.code.trim(),
+                },
+                "Verifying your code…",
+            ),
+            Action::Push => (Request::Push, "Approve this sign-in in UniFi Verify…"),
+            Action::Reload => (Request::Reload, "Resyncing your UniFi sites…"),
+            Action::ClearLinks => (Request::ClearLinks, "Removing Network links…"),
+            Action::DeleteSite => {
+                let Some(id) = self.delete_site.as_deref().filter(|id| {
+                    self.sites.iter().any(|s| s.id == *id)
+                        || self.inventory.links.iter().any(|l| l.id == *id)
+                }) else {
+                    return;
+                };
+                (Request::DeleteSite { id }, "Deleting site from Waypoint…")
+            }
+            Action::Import => {
+                let mut slot = 0;
+                if self.use_key {
+                    let Some(free) = self.free_slot() else { return };
+                    slot = free;
+                    if self.keys.remember {
+                        save = Some((slot, Zeroizing::new(self.manager_key.trim().to_owned())));
+                    }
+                }
+                (
+                    Request::Import {
+                        slot,
+                        key: if self.use_key {
+                            self.manager_key.trim()
+                        } else {
+                            ""
+                        },
+                        links: if self.use_key { "" } else { self.links.trim() },
+                        remember: !self.use_key && self.remember_links,
+                    },
+                    if self.use_key {
+                        "Syncing sites and switches…"
+                    } else {
+                        "Adding Network links…"
+                    },
+                )
+            }
+            Action::Restore(slot) => (
+                Request::Import {
+                    slot,
+                    key: &self.manager_key,
+                    links: "",
+                    remember: false,
+                },
+                "Syncing saved Site Manager keys…",
+            ),
+            Action::Forget(slot) => (
+                Request::Forget { slot },
+                "Removing this key and its inventory…",
+            ),
+            Action::ConsoleDevices => {
+                let Some(site) = self.selected_site().filter(|s| s.can_read_devices()) else {
+                    return;
+                };
+                (
+                    Request::ConsoleDevices { id: &site.id },
+                    "Reading device addresses from this UniFi console…",
+                )
+            }
+            Action::ConsoleLans => {
+                let Some(site) = self.selected_site().filter(|s| s.needs_console_lans()) else {
+                    return;
+                };
+                (
+                    Request::ConsoleLans { id: &site.id },
+                    "Reading private networks from the selected UniFi console…",
+                )
+            }
+            Action::Networks => {
+                let Some(site) = self.selected_site().filter(|s| s.can_load_lans) else {
+                    return;
+                };
+                (Request::Networks { id: &site.id }, "Reading LANs…")
+            }
+            Action::Connect => {
+                let Some(site) = self.selected_site().filter(|s| s.reviewable()) else {
+                    return;
+                };
+                if self.lan_import.open()
+                    || self.routes.is_empty()
+                    || self.routes.iter().any(|r| {
+                        (!site.manual() && !site.routes.contains(r))
+                            || !direct::valid_route(r)
+                            || site.conflicts.contains(r)
+                    })
+                {
+                    return;
+                }
+                (
+                    Request::Connect {
+                        id: &site.id,
+                        routes: &self.routes,
+                    },
+                    "Checking the site…",
+                )
+            }
+            Action::Disconnect => (Request::Disconnect, "Disconnecting and removing routes…"),
+            Action::Logout => (Request::Logout, "Signing out…"),
+            Action::Status => (Request::Status, "Checking connection…"),
+        };
+        let result = self
+            .session
+            .as_ref()
+            .ok_or("Sign in again.")
+            .and_then(|s| s.send(request));
+        if action == Action::DeleteSite {
+            self.delete_site = None;
+            self.confirm_clear_links = false;
+        } else {
+            self.clear_inputs();
+        }
+        if let Err(e) = result {
+            self.reset(Some(e));
+            return;
+        }
+        self.problem = None;
+        self.failed_step = None;
+        self.handshake = None;
+        self.details_copied = None;
+        self.pending = Some(Pending {
+            action,
+            since: Instant::now(),
+            caption,
+            _change: guard,
+            save,
+        });
+    }
+
+    pub(super) fn refresh(&mut self) {
+        match self.screen {
+            Screen::Sites => self.start(Action::Reload, None),
+            Screen::Connected(..) => self.start(Action::Status, None),
+            _ => {}
+        }
+    }
+
+    pub(super) fn refreshable(&self) -> bool {
+        matches!(self.screen, Screen::Sites | Screen::Connected(..))
+    }
+
+    pub(super) fn refresh_inventory(&mut self) {
+        if self.refreshable()
+            && !self.inventory.cache.refreshing
+            && let Some(session) = &self.session
+        {
+            if session.send(Request::RefreshInventory).is_ok() {
+                self.inventory.cache.refreshing = true;
+            } else {
+                self.inventory.cache.problem =
+                    Some("Could not start inventory refresh. Try again.");
+            }
+        }
+    }
+
+    fn finish(&mut self, event: Event, m: &Monitor) {
+        // These events share the pipe but never complete a VPN request.
+        if let Event::InventoryUpdate { snapshot, error } = event {
+            self.inventory.cache.refreshing = false;
+            if !snapshot.is_some_and(|data| self.inventory.update_snapshot(*data, &self.sites)) {
+                self.inventory.cache.problem = Some(match error.as_deref() {
+                    Some("expired") => "Inventory session expired. Sign in again to refresh.",
+                    Some("large") => {
+                        "Inventory exceeds the display limit. Showing the previous results."
+                    }
+                    _ => "Inventory changed during refresh. Resync sites to update the list.",
+                });
+            }
+            return;
+        }
+        if matches!(event, Event::InventoryRefreshing) {
+            self.inventory.cache.refreshing = true;
+            return;
+        }
+
+        if let Event::Progress { stage } = event {
+            if let Some(p) = &mut self.pending {
+                p.caption = direct::progress(&stage)
+            }
+            return;
+        }
+        let Some(pending) = self.pending.take() else {
+            self.reset(Some("Unexpected Teleport reply. Sign in again."));
+            return;
+        };
+        let op = pending.action;
+        match event {
+            Event::ConsoleLans { mut console } => {
+                if !matches!(op, Action::ConsoleLans | Action::ConsoleDevices)
+                    || (op == Action::ConsoleDevices)
+                        != (console.status == direct::LanStatus::Devices)
+                    || !self
+                        .selected_site()
+                        .is_some_and(|site| console.matches(&self.inventory.subject, site))
+                {
+                    self.reset(Some(
+                        "The console reply did not match your account and site. Sign in again.",
+                    ));
+                    return;
+                }
+                if !self.inventory.use_console_devices(
+                    &self.sites,
+                    &console.id,
+                    std::mem::take(&mut console.devices),
+                ) {
+                    console.device_state = Some("unavailable".into());
+                }
+                self.console_lans = Some(console);
+            }
+            Event::InventoryUpdate { .. } | Event::InventoryRefreshing | Event::Progress { .. } => {
+                unreachable!()
+            }
+            Event::Groups { .. } => self.reset(Some("Unexpected switch response. Sign in again.")),
+            Event::SignedOut { error } => self.reset(error.as_deref().map(direct::message)),
+            Event::Mfa { error } => {
+                self.screen = Screen::Mfa(Instant::now());
+                self.problem = error.as_deref().map(direct::message);
+            }
+            Event::Sites {
+                sites,
+                inventory,
+                wireguard,
+                error,
+            } => {
+                if !self.inventory.subject.is_empty() && self.inventory.subject != inventory.subject
+                {
+                    self.reset(Some("Your UniFi account changed. Sign in again."));
+                    return;
+                }
+                let first_directory =
+                    self.inventory.subject.is_empty() && !inventory.subject.is_empty();
+                let reviewed_host = self
+                    .selected_site()
+                    .filter(|s| {
+                        s.can_match && op == Action::Import && !self.use_key && error.is_none()
+                    })
+                    .map(|s| s.host.clone());
+                let mut next = *inventory;
+                next.cache = std::mem::take(&mut self.inventory.cache);
+                if first_directory {
+                    next.cache.open(&next.subject, &sites);
+                    if let Some(session) = &self.session {
+                        if session.send(Request::Watch).is_ok() {
+                            next.cache.refreshing = true;
+                        } else {
+                            next.cache.problem = Some(
+                                "Could not start automatic inventory. Use Refresh in Switches.",
+                            );
+                        }
+                    }
+                } else if matches!(
+                    op,
+                    Action::Networks | Action::Disconnect | Action::Status | Action::Connect
+                ) {
+                    if next.cache.checked.is_some() {
+                        std::mem::swap(&mut next.switches, &mut self.inventory.switches);
+                        if !next.valid(&sites) {
+                            std::mem::swap(&mut next.switches, &mut self.inventory.switches);
+                        }
+                    }
+                } else {
+                    if matches!(op, Action::Forget(_)) {
+                        next.cache.clear_entries();
+                    }
+                    next.cache.retain(&sites);
+                    next.cache.refreshing = true;
+                }
+                self.inventory = next;
+                let synced = matches!(
+                    op,
+                    Action::Login
+                        | Action::Verify
+                        | Action::Push
+                        | Action::Reload
+                        | Action::Restore(_)
+                ) || (op == Action::Import && self.use_key);
+                if error.is_none() && synced {
+                    self.loaded_at = Some(Instant::now());
+                }
+                if first_directory {
+                    self.keys.load(self.inventory.subject.clone());
+                } else if error.is_none() {
+                    if let Some(secret) = pending.save
+                        && self.inventory.scopes.iter().any(|s| s.slot == secret.0)
+                    {
+                        self.keys.save(self.inventory.subject.clone(), secret);
+                    }
+                    if let Action::Forget(slot) = op {
+                        self.keys.forget(self.inventory.subject.clone(), slot);
+                    }
+                } else if matches!(op, Action::Restore(_)) {
+                    self.keys.problem = Some(
+                        "A saved key couldn’t sync. Open Sync Site Manager to check or forget it.",
+                    );
+                }
+                let was_connected = self.connected();
+                self.screen = Screen::Sites;
+                self.sites = sites;
+                if matches!(op, Action::Connect | Action::Networks) && error.is_some() {
+                    self.failed_step = Some((pending.caption, pending.since.elapsed().as_secs()));
+                    self.handshake = wireguard;
+                }
+                let keep_review = op == Action::Networks
+                    || (op == Action::Connect
+                        && matches!(
+                            error.as_deref(),
+                            Some(
+                                "overlap"
+                                    | "routes"
+                                    | "access"
+                                    | "approval"
+                                    | "signaling"
+                                    | "nat"
+                                    | "handshake"
+                                    | "handshake_changed_endpoint"
+                                    | "handshake_reply_only"
+                                    | "adapter"
+                                    | "driver"
+                            )
+                        ));
+                if keep_review
+                    && let Some(site) = self.selected_site()
+                    && site.reviewable()
+                {
+                    if op == Action::Networks && error.is_none() {
+                        let id = site.id.clone();
+                        self.select(&id);
+                    }
+                } else {
+                    self.selected = None;
+                    self.routes.clear();
+                    self.private_lans.clear();
+                    self.lan_import = Default::default();
+                }
+                if op == Action::Reload && error.is_none() {
+                    self.more = false;
+                    self.filter.clear();
+                }
+                if op == Action::DeleteSite && error.is_none() {
+                    self.filter.clear();
+                    m.info(
+                        "Deleted from Waypoint. Resync restores sites your account returns.",
+                        Tone::Success,
+                    );
+                }
+                if matches!(op, Action::Import | Action::Restore(_)) && error.is_none() {
+                    self.more = false;
+                    self.filter.clear();
+                    if let Some(host) = reviewed_host
+                        && let Some(site) = self
+                            .sites
+                            .iter()
+                            .find(|s| s.host == host && s.reference == "default" && s.reviewable())
+                    {
+                        let id = site.id.clone();
+                        self.select(&id);
+                    }
+                }
+                self.problem = match error.as_deref() {
+                    Some("not_found" | "no_lans")
+                        if op == Action::Networks
+                            && self.selected_site().is_some_and(|site| !site.manual()) =>
+                    {
+                        Some(
+                            "UniFi returned no usable LANs for this gateway. Check Network access or choose the site in WiFiman.",
+                        )
+                    }
+                    other => other.map(direct::message),
+                };
+                if was_connected {
+                    if let Some(problem) = self.problem {
+                        m.info(problem, Tone::Error);
+                        m.refresh();
+                    } else {
+                        m.info(
+                            "Teleport disconnected. Waypoint removed its routes.",
+                            Tone::Success,
+                        );
+                    }
+                }
+            }
+            Event::Connected { id, link } => {
+                if !matches!(op, Action::Connect | Action::Status)
+                    || self.selected_site().is_none_or(|s| s.id != id)
+                    || matches!(&self.screen,Screen::Connected(old,_) if old.adapter!=link.adapter || old.client!=link.client)
+                {
+                    self.reset(Some(
+                        "The connection identity changed. Waypoint closed the session.",
+                    ));
+                    return;
+                }
+                self.screen = Screen::Connected(link, Instant::now());
+                if op == Action::Connect {
+                    m.info(
+                        "Teleport connected. WireGuard handshake verified.",
+                        Tone::Success,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, ctx: &Context, m: &Monitor) {
+        while let Some(event) = self.session.as_ref().and_then(Session::poll) {
+            match event {
+                Ok(event) => self.finish(event, m),
+                Err(reason) => {
+                    if self.connected() {
+                        m.info(reason, Tone::Error);
+                        m.refresh();
+                    }
+                    self.reset(Some(reason));
+                    break;
+                }
+            }
+        }
+        if self.refreshable() {
+            ctx.request_repaint_after(Duration::from_secs(if self.inventory.cache.refreshing {
+                1
+            } else {
+                5
+            }));
+        }
+        if self.pending.is_none() && self.keys.busy() {
+            if let Some((slot, key)) = self.keys.poll() {
+                self.manager_key = key;
+                self.start(Action::Restore(slot), None);
+            }
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if let Some(task) = &self.pending {
+            let limit = match task.action {
+                Action::Connect => 300,
+                Action::Push => 175,
+                Action::Status => 15,
+                _ => 75,
+            };
+            if task.since.elapsed() > Duration::from_secs(limit) {
+                self.reset(Some(
+                    "The Teleport request timed out. The session was closed.",
+                ));
+                m.refresh();
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else {
+            match self.screen {
+                Screen::Connected(_, at) => {
+                    if at.elapsed() >= Duration::from_secs(4) {
+                        self.refresh()
+                    }
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
+                Screen::Mfa(at) => {
+                    if at.elapsed() >= Duration::from_secs(120) {
+                        self.reset(Some(direct::message("expired")))
+                    }
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        m: &Arc<Monitor>,
+        allowed: bool,
+        can_check: bool,
+    ) -> Option<String> {
+        if let Some(p) = self.problem {
+            banner(ui, WARNING, p);
+            if let Some((step, seconds)) = self.failed_step {
+                description(ui, &format!("Stopped after {seconds}s · {step}"));
+                if let Some(handshake) = self.handshake {
+                    description(ui, handshake.outcome());
+                    description(ui, &handshake.summary());
+                }
+            }
+        }
+        if let Some(p) = self.keys.problem {
+            banner(ui, WARNING, p);
+        }
+        if self.keys.busy() && self.pending.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                description(ui, "Checking the system keyring for this account…");
+                if Button::ghost("Cancel and sign out").show(ui).clicked() {
+                    self.reset(None);
+                }
+            });
+            return None;
+        }
+        if let Some(p) = &self.pending
+            && p.action != Action::Status
+        {
+            let mut cancel = false;
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    label(ui, text(p.caption, 14., Weight::Medium, TEXT));
+                    if !matches!(p.action, Action::Disconnect | Action::Logout) {
+                        cancel = Button::ghost("Cancel and sign out").show(ui).clicked();
+                    }
+                });
+                if p.action == Action::Push {
+                    description(
+                        ui,
+                        "Approve only the request you just started. Waypoint waits up to two minutes.",
+                    );
+                }
+            });
+            if cancel {
+                self.reset(None)
+            }
+            return None;
+        }
+        let mut action = None;
+        let mut check = None;
+        let mut switches = false;
+        match &self.screen {
+            Screen::Login => {
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        label(
+                            ui,
+                            text("Sign in to UI Account", 16., Weight::Semibold, TEXT),
+                        );
+                        pill(ui, "Experimental", WARNING, false);
+                    });
+                    description(
+                        ui,
+                        "Sign in with your UI Account to load VPN sites and remote consoles. No API key required.",
+                    );
+                    ui.add_space(8.);
+                    let width = ui.available_width().min(390.);
+                    let email = widgets::field(
+                        ui,
+                        "Email or username",
+                        &mut self.email,
+                        "UI Account",
+                        width,
+                    );
+                    if std::mem::take(&mut self.focus) {
+                        email.request_focus();
+                    }
+                    widgets::password(
+                        ui,
+                        "Password",
+                        &mut self.password,
+                        "Account password",
+                        width,
+                    );
+                    ui.add_space(8.);
+                    let ready =
+                        allowed && !self.email.trim().is_empty() && !self.password.is_empty();
+                    if Button::primary("Sign in")
+                        .icon(Icon::Account)
+                        .enabled(ready)
+                        .show(ui)
+                        .clicked()
+                        || ready && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                    {
+                        action = Some(Action::Login)
+                    }
+                    ui.add_space(5.);
+                    description(
+                        ui,
+                        "Waypoint sends your sign-in to Ubiquiti over HTTPS. Your password and session stay in memory. Signing out or quitting clears the session.",
+                    );
+                });
+                ui.add_space(8.);
+                description(
+                    ui,
+                    "Direct access uses an unofficial Teleport integration. Use WiFiman for invitation links, browser sign-in or unsupported verification methods.",
+                );
+            }
+            Screen::Mfa(at) => {
+                card(ui, |ui| {
+                    label(ui, text("Verify your sign-in", 16., Weight::Semibold, TEXT));
+                    description(
+                        ui,
+                        &format!(
+                            "{}  ·  {}s remaining",
+                            self.email,
+                            120_u64.saturating_sub(at.elapsed().as_secs())
+                        ),
+                    );
+                    ui.add_space(6.);
+                    if Button::primary("Wait for push approval")
+                        .icon(Icon::Shield)
+                        .enabled(allowed)
+                        .show(ui)
+                        .clicked()
+                    {
+                        action = Some(Action::Push)
+                    }
+                    ui.add_space(8.);
+                    widgets::password(
+                        ui,
+                        "Or enter your authenticator code",
+                        &mut self.code,
+                        "6 digits",
+                        210.,
+                    );
+                    let ready = allowed
+                        && self.code.trim().len() == 6
+                        && self.code.trim().bytes().all(|v| v.is_ascii_digit());
+                    ui.horizontal_wrapped(|ui| {
+                        if Button::new("Verify code").enabled(ready).show(ui).clicked()
+                            || ready && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                        {
+                            action = Some(Action::Verify)
+                        }
+                        if Button::ghost("Cancel").show(ui).clicked() {
+                            action = Some(Action::Logout)
+                        }
+                    });
+                });
+            }
+            Screen::Sites => action = self.directory(ui, allowed),
+            Screen::Connected(link, at) => {
+                let fresh = at.elapsed() < Duration::from_secs(15);
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let name = self.selected_site().map_or("UniFi gateway", |s| &s.name);
+                        label(ui, text(name, 17., Weight::Semibold, TEXT));
+                        if fresh {
+                            pill(ui, "Connected", SUCCESS, true)
+                        } else {
+                            pill(ui, "Checking", WARNING, false)
+                        }
+                    });
+                    ui.add_space(6.);
+                    let elapsed = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        .saturating_sub(link.handshake);
+                    grid(
+                        ui,
+                        &[
+                            ("Tunnel", format!("{}  ·  {}", link.adapter, link.client)),
+                            ("Handshake", format_ago(Duration::from_secs(elapsed))),
+                            ("Received", bytes(link.received)),
+                            ("Sent", bytes(link.sent)),
+                        ],
+                    );
+                    description(
+                        ui,
+                        &format!("Routed networks  ·  {}", self.routes.join(", ")),
+                    );
+                    if let Some(site) = self.selected_site() {
+                        directory::site_inventory(ui, &self.inventory.cache, &site.id, true);
+                    }
+                    ui.add_space(8.);
+                    ui.horizontal_wrapped(|ui| {
+                        if Button::new("Disconnect")
+                            .icon(Icon::Power)
+                            .enabled(allowed && !self.busy())
+                            .show(ui)
+                            .clicked()
+                        {
+                            action = Some(Action::Disconnect)
+                        }
+                        if Button::new("Site switches")
+                            .enabled(allowed)
+                            .show(ui)
+                            .clicked()
+                        {
+                            switches = true;
+                        }
+                        if Button::ghost("Check destination")
+                            .icon(Icon::Globe)
+                            .enabled(can_check && fresh && allowed)
+                            .show(ui)
+                            .clicked()
+                        {
+                            check = Some(link.adapter.clone())
+                        }
+                    });
+                });
+                ui.add_space(6.);
+                description(
+                    ui,
+                    "Only the selected networks use Teleport. DNS and the default route stay unchanged. Quitting Waypoint disconnects this tunnel.",
+                );
+            }
+        }
+        if switches {
+            self.open_switches = Some(self.selected.clone());
+        }
+        if let Some(op) = action {
+            self.start(op, Some(m))
+        }
+        check
+    }
+}

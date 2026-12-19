@@ -1,3 +1,5 @@
+pub mod switch;
+mod tailscale;
 use crate::{
     config::Settings,
     network::{
@@ -7,10 +9,10 @@ use crate::{
 use eframe::egui::Context;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime},
 };
+pub use tailscale::TailscaleState;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
@@ -19,12 +21,7 @@ pub enum Tone {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Undo {
-    Reconnect(String),
-    Disconnect(String),
-    Restore { up: Vec<String>, down: String },
-}
+pub use crate::network::vpn::{Op, Undo};
 
 #[derive(Clone, Debug)]
 pub struct Toast {
@@ -33,17 +30,6 @@ pub struct Toast {
     pub tone: Tone,
     pub at: Instant,
     pub undo: Option<Undo>,
-}
-
-#[derive(Clone, Debug)]
-pub enum Op {
-    Connect(String),
-    Disconnect(String),
-    Switch(String),
-    DisconnectAll,
-    Autoconnect(String, bool),
-    Import(PathBuf),
-    Undo(Undo),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,8 +57,12 @@ pub struct CheckRecord {
 pub struct State {
     pub link: Link,
     pub traffic: Traffic,
+    pub dashboard_visible: bool,
     pub checks: Option<Checks>,
     pub checking: bool,
+    pub changing: bool,
+    routes_changing: bool,
+    pub revision: u64,
     pub verdict: Option<Verdict>,
     pub sites: Vec<Site>,
     pub inventory: Inventory,
@@ -86,6 +76,11 @@ pub struct State {
     pub history: VecDeque<CheckRecord>,
     pub settings: Settings,
     pub tray: bool,
+    pub tailscale: TailscaleState,
+    pub destinations: Vec<crate::network::destination::Target>,
+    pub tailnet_menu: Vec<(String, String, bool)>,
+    pub tailnet_request: Option<(String, bool)>,
+    pub requested_destination: Option<crate::network::destination::Target>,
     pub quitting: bool,
     next_toast: u64,
     expected: HashSet<String>,
@@ -116,9 +111,35 @@ impl State {
             }
         }
     }
-    fn name(&self, uuid: &str) -> String {
-        self.site(uuid)
-            .map_or_else(|| "VPN".to_owned(), |s| s.name.clone())
+    fn clear_undo(&mut self) {
+        self.last_undo = None;
+        for toast in &mut self.toasts {
+            toast.undo = None;
+        }
+    }
+
+    fn connection_notice(&self, verdict: &Verdict) -> Option<(&'static str, String)> {
+        if !self.settings.notifications {
+            return None;
+        }
+        // A route change clears the live verdict immediately. Compare with
+        // the last completed check so loss and recovery still get announced.
+        match (self.history.front().map(|record| &record.verdict), verdict) {
+            (Some(Verdict::Online | Verdict::Degraded(_)), Verdict::Offline(why)) => {
+                Some(("Internet connection lost", why.clone()))
+            }
+            (Some(Verdict::Offline(_)), Verdict::Online) => Some((
+                "Back online",
+                "Your internet connection was restored.".into(),
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn invalidate_checks(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.checks = None;
+        self.verdict = None;
     }
 }
 
@@ -151,14 +172,65 @@ fn notify(summary: &str, body: &str) {
     });
 }
 
+// One route-changing operation at a time, including work started in the tray.
+// Releasing the guard on every exit path also invalidates in-flight observations.
+pub struct NetworkChange {
+    monitor: Arc<Monitor>,
+    routes: bool,
+}
+
+impl Drop for NetworkChange {
+    fn drop(&mut self) {
+        let mut s = self.monitor.lock();
+        s.busy.clear();
+        s.expected.clear();
+        s.changing = false;
+        s.routes_changing = false;
+        if self.routes {
+            s.invalidate_checks();
+        }
+        drop(s);
+        self.monitor.changed();
+        self.monitor.poke(true, self.routes);
+    }
+}
+
 impl Monitor {
-    pub fn spawn(ctx: Context, settings: Settings) -> Arc<Self> {
-        let m = Arc::new(Self {
+    pub fn current_network(&self, revision: u64) -> bool {
+        let s = self.lock();
+        !s.routes_changing && !s.quitting && s.revision == revision
+    }
+
+    pub fn begin_change(self: &Arc<Self>, routes: bool) -> Option<NetworkChange> {
+        let mut s = self.lock();
+        if s.changing {
+            s.toast("A network change is still in progress.", Tone::Info, None);
+            drop(s);
+            self.changed();
+            return None;
+        }
+        s.changing = true;
+        s.routes_changing = routes;
+        if routes {
+            s.invalidate_checks();
+        }
+        Some(NetworkChange {
+            monitor: self.clone(),
+            routes,
+        })
+    }
+
+    fn new(ctx: Context, settings: Settings) -> Arc<Self> {
+        Arc::new(Self {
             state: Mutex::new(State {
                 link: Link::default(),
-                traffic: Traffic::default(),
+                traffic: Traffic::dashboard(),
+                dashboard_visible: true,
                 checks: None,
                 checking: false,
+                changing: false,
+                routes_changing: false,
+                revision: 0,
                 verdict: None,
                 sites: Vec::new(),
                 inventory: Inventory::Loading,
@@ -172,6 +244,11 @@ impl Monitor {
                 history: VecDeque::new(),
                 settings,
                 tray: false,
+                tailscale: TailscaleState::default(),
+                destinations: Vec::new(),
+                tailnet_menu: Vec::new(),
+                tailnet_request: None,
+                requested_destination: None,
                 quitting: false,
                 next_toast: 0,
                 expected: HashSet::new(),
@@ -184,7 +261,16 @@ impl Monitor {
             ctx,
             refreshing: Mutex::new(()),
             on_change: Mutex::new(None),
-        });
+        })
+    }
+
+    pub fn spawn(ctx: Context, settings: Settings) -> Arc<Self> {
+        let m = Self::new(ctx, settings);
+        let sampler = Arc::clone(&m);
+        std::thread::Builder::new()
+            .name("waypoint-traffic".into())
+            .spawn(move || sampler.sample_traffic())
+            .expect("counter thread");
         let worker = Arc::clone(&m);
         std::thread::Builder::new()
             .name("waypoint-monitor".into())
@@ -219,6 +305,11 @@ impl Monitor {
         self.signal.notify_all();
     }
 
+    pub fn set_destinations(&self, destinations: Vec<crate::network::destination::Target>) {
+        self.lock().destinations = destinations;
+        self.publish();
+    }
+
     pub fn refresh(&self) {
         self.poke(true, true);
     }
@@ -247,7 +338,19 @@ impl Monitor {
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
         let snapshot = {
             let mut s = self.lock();
+            let was_public = s.settings.public_ip;
             f(&mut s.settings);
+            if s.settings.public_ip != was_public {
+                if let Some(checks) = &mut s.checks {
+                    checks.public_ip = None;
+                }
+                for record in &mut s.history {
+                    record.checks.public_ip = None;
+                }
+                if s.settings.public_ip {
+                    self.poke(false, true);
+                }
+            }
             s.settings.clone()
         };
         if let Err(e) = snapshot.save() {
@@ -260,7 +363,43 @@ impl Monitor {
         self.lock().tray = ok;
     }
 
+    // Collect local byte counters independently of route, profile and internet
+    // checks. Never hold the monitor lock while reading operating system data.
+    fn sample_traffic(self: Arc<Self>) {
+        loop {
+            let (link, revision, rate, active) = {
+                let s = self.lock();
+                if s.quitting {
+                    return;
+                }
+                // Visibility controls redraws only. Keep the same history in the tray.
+                (
+                    s.link.clone(),
+                    s.revision,
+                    s.settings.sample_rate,
+                    s.dashboard_visible,
+                )
+            };
+            #[cfg(windows)]
+            let counters = network::windows::counters_by_index(link.interface_index);
+            #[cfg(not(windows))]
+            let counters = network::counters(&link.device);
+            {
+                let mut s = self.lock();
+                if s.revision == revision && !s.routes_changing && s.link.device == link.device {
+                    s.traffic.set_rate(rate);
+                    s.traffic.push(Instant::now(), &link.device, counters);
+                }
+            }
+            if active && !link.device.is_empty() {
+                self.changed();
+            }
+            std::thread::sleep(rate.interval());
+        }
+    }
+
     fn run(self: Arc<Self>) {
+        let mut pending_checks = false;
         let mut last_link = Instant::now() - Duration::from_secs(60);
         let mut last_profiles = Instant::now() - Duration::from_secs(60);
         let mut last_checks: Option<Instant> = None;
@@ -279,29 +418,41 @@ impl Monitor {
             if self.lock().quitting {
                 return;
             }
+            self.refresh_tailscale(want_profiles);
             let now = Instant::now();
             if now.duration_since(last_link) >= Duration::from_secs(3) || want_checks {
                 last_link = now;
                 let link = network::link();
                 let mut s = self.lock();
-                let route_changed = s.link.device != link.device
+                let changed_adapter = s.link.device != link.device;
+                #[cfg(windows)]
+                let changed_adapter =
+                    changed_adapter || s.link.interface_index != link.interface_index;
+                if changed_adapter {
+                    s.traffic = Traffic::dashboard();
+                }
+                let route_changed = changed_adapter
                     || s.link.gateway4 != link.gateway4
-                    || s.link.address4 != link.address4;
+                    || s.link.address4 != link.address4
+                    || s.link.address6 != link.address6
+                    || s.link.route6 != link.route6
+                    || s.link.has_ipv4 != link.has_ipv4;
                 if s.link != link {
                     s.link = link;
                 }
-                if route_changed && last_checks.is_some() {
+                if route_changed {
+                    s.invalidate_checks();
                     last_checks = None;
                 }
             }
+            if !cfg!(windows)
+                && (want_profiles || now.duration_since(last_profiles) >= Duration::from_secs(5))
             {
-                let mut s = self.lock();
-                let device = s.link.device.clone();
-                s.traffic.sample(&device);
-            }
-            if want_profiles || now.duration_since(last_profiles) >= Duration::from_secs(5) {
                 last_profiles = now;
-                self.refresh_profiles();
+                // Profile details may require several nmcli calls. Keep sampling
+                // link changes and traffic even when one of those calls stalls.
+                let m = self.clone();
+                std::thread::spawn(move || m.refresh_profiles());
             }
             let interval = self.lock().settings.interval.secs();
             let due = match (last_checks, interval) {
@@ -309,9 +460,10 @@ impl Monitor {
                 (Some(t), Some(i)) => now.duration_since(t) >= Duration::from_secs(i),
                 (Some(_), None) => false,
             };
-            if (want_checks || due) && !self.lock().checking {
+            pending_checks |= want_checks || due;
+            if pending_checks && self.start_checks() {
+                pending_checks = false;
                 last_checks = Some(now);
-                self.start_checks();
             }
             self.changed();
             self.publish();
@@ -319,8 +471,12 @@ impl Monitor {
     }
 
     fn refresh_profiles(self: &Arc<Self>) {
-        let _serial = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(serial) = self.refreshing.try_lock() else {
+            return;
+        };
         self.refresh_profiles_serialized();
+        drop(serial);
+        self.publish();
     }
 
     fn refresh_profiles_serialized(self: &Arc<Self>) {
@@ -338,11 +494,25 @@ impl Monitor {
             .filter_map(|u| network::tunnel(u).map(|t| (u.clone(), t)))
             .collect();
         let mut dropped = Vec::new();
+        let mut rerun = false;
         {
             let mut s = self.lock();
             match result {
                 Ok(rows) => {
                     let loaded = s.inventory != Inventory::Loading;
+                    if loaded
+                        && !s.routes_changing
+                        && network::vpn::active(&s.sites) != network::vpn::active(&rows)
+                    {
+                        s.invalidate_checks();
+                        rerun = true;
+                    }
+                    if s.last_undo
+                        .as_ref()
+                        .is_some_and(|u| !u.still_applies(&rows))
+                    {
+                        s.clear_undo();
+                    }
                     for row in &rows {
                         let was = s.site(&row.uuid).map(|p| p.active);
                         if row.active && was != Some(true) && loaded {
@@ -351,16 +521,10 @@ impl Monitor {
                         if !row.active {
                             s.since.remove(&row.uuid);
                         }
-                        if was == Some(true)
-                            && !row.active
-                            && !s.expected.contains(&row.uuid)
-                            && !s.busy.contains(&row.uuid)
-                        {
+                        if was == Some(true) && !row.active && !s.expected.remove(&row.uuid) {
                             dropped.push(row.name.clone());
                         }
                     }
-                    let busy = s.busy.clone();
-                    s.expected.retain(|u| busy.contains(u));
                     s.sites = rows;
                     s.inventory = Inventory::Ready;
                     s.tunnels = tunnels;
@@ -387,23 +551,37 @@ impl Monitor {
                 );
             }
         }
+        if rerun {
+            self.poke(false, true);
+        }
         self.changed();
     }
 
-    fn start_checks(self: &Arc<Self>) {
-        let (link, public_ip) = {
+    fn start_checks(self: &Arc<Self>) -> bool {
+        let (link, public_ip, revision) = {
             let mut s = self.lock();
+            if s.routes_changing || s.checking {
+                return false;
+            }
             s.checking = true;
-            (s.link.clone(), s.settings.public_ip)
+            (s.link.clone(), s.settings.public_ip, s.revision)
         };
         self.ctx.request_repaint();
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            let checks = network::checks(&link, public_ip);
+            let mut checks = network::checks(&link, public_ip);
             let verdict = network::verdict(&link, &checks);
             let mut s = me.lock();
-            let prev = s.verdict.clone();
             s.checking = false;
+            if s.revision != revision {
+                drop(s);
+                me.poke(false, true);
+                return;
+            }
+            if !s.settings.public_ip {
+                checks.public_ip = None;
+            }
+            let notice = s.connection_notice(&verdict);
             s.history.push_front(CheckRecord {
                 at: SystemTime::now(),
                 verdict: verdict.clone(),
@@ -412,42 +590,48 @@ impl Monitor {
             s.history.truncate(50);
             s.checks = Some(checks);
             s.verdict = Some(verdict.clone());
-            if s.settings.notifications {
-                match (&prev, &verdict) {
-                    (Some(Verdict::Online | Verdict::Degraded(_)), Verdict::Offline(why)) => {
-                        notify("Internet connection lost", why)
-                    }
-                    (Some(Verdict::Offline(_)), Verdict::Online) => {
-                        notify("Back online", "Your internet connection was restored.")
-                    }
-                    _ => {}
-                }
-            }
             drop(s);
+            if let Some((title, message)) = notice {
+                notify(title, &message);
+            }
             me.changed();
         });
+        true
     }
 
     pub fn speed_test(self: &Arc<Self>) {
-        {
+        const CHANGED: &str = "The network changed during the speed test. Run it again.";
+        let revision = {
             let mut s = self.lock();
             if matches!(s.speed, SpeedState::Running(_)) {
                 return;
             }
+            if s.routes_changing {
+                s.toast("Wait for the network change to finish.", Tone::Info, None);
+                return;
+            }
             s.speed = SpeedState::Running(SpeedPhase::Latency);
-        }
+            s.revision
+        };
         self.ctx.request_repaint();
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            let progress = {
-                let me = Arc::clone(&me);
-                move |phase| {
-                    me.lock().speed = SpeedState::Running(phase);
-                    me.ctx.request_repaint();
+            let result = network::speed_test(|phase| {
+                let mut s = me.lock();
+                if s.revision != revision || s.quitting {
+                    return Err(CHANGED.into());
                 }
-            };
-            let result = network::speed_test(progress);
+                s.speed = SpeedState::Running(phase);
+                drop(s);
+                me.ctx.request_repaint();
+                Ok(())
+            });
             let mut s = me.lock();
+            let result = if s.revision == revision {
+                result
+            } else {
+                Err(CHANGED.into())
+            };
             match result {
                 Ok(speed) => {
                     s.speed = SpeedState::Idle;
@@ -462,187 +646,60 @@ impl Monitor {
     }
 
     pub fn op(self: &Arc<Self>, op: Op) -> bool {
-        let keys: Vec<String> = match &op {
-            Op::Connect(u) | Op::Disconnect(u) | Op::Autoconnect(u, _) => vec![u.clone()],
-            Op::Switch(u) => {
-                let mut v: Vec<String> = self
-                    .lock()
-                    .active()
-                    .filter(|s| &s.uuid != u)
-                    .map(|s| s.uuid.clone())
-                    .collect();
-                v.push(u.clone());
-                v
-            }
-            Op::DisconnectAll => self.lock().active().map(|s| s.uuid.clone()).collect(),
-            Op::Import(_) => vec!["import".into()],
-            Op::Undo(Undo::Reconnect(u) | Undo::Disconnect(u)) => vec![u.clone()],
-            Op::Undo(Undo::Restore { up, down }) => {
-                let mut v = up.clone();
-                if !down.is_empty() {
-                    v.push(down.clone());
-                }
-                v
-            }
+        let routes = op.changes_connections();
+        let Some(permit) = self.begin_change(routes) else {
+            return false;
         };
         {
             let mut s = self.lock();
-            if keys.is_empty() {
-                s.toast("No VPN is active", Tone::Info, None);
-                drop(s);
-                self.ctx.request_repaint();
+            if let Op::Undo(undo) = &op
+                && s.last_undo.as_ref() != Some(undo)
+            {
+                s.toast("This Undo has expired.", Tone::Info, None);
                 return false;
             }
-            if keys.iter().any(|k| s.busy.contains(k)) {
-                s.toast(
-                    "That VPN is still changing. Try again in a moment.",
-                    Tone::Info,
-                    None,
-                );
-                drop(s);
-                self.ctx.request_repaint();
-                return false;
+            if routes {
+                s.clear_undo();
             }
-            for k in &keys {
-                s.busy.insert(k.clone());
-                s.expected.insert(k.clone());
-            }
-            if matches!(op, Op::Undo(_)) {
-                s.last_undo = None;
-            }
+            s.busy = match &op {
+                Op::Connect(u) | Op::Disconnect(u) | Op::Autoconnect(u, _) => {
+                    HashSet::from([u.clone()])
+                }
+                Op::Import(_) => HashSet::from(["import".into()]),
+                _ => s.sites.iter().map(|s| s.uuid.clone()).collect(),
+            };
         }
         self.changed();
-        let me = Arc::clone(self);
+        let me = self.clone();
         std::thread::spawn(move || {
             let (text, tone, undo) = me.execute(op);
-            let serial = me.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+            let _serial = me.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+            me.refresh_profiles_serialized();
             {
                 let mut s = me.lock();
-                for k in &keys {
-                    s.busy.remove(k);
+                let undo =
+                    undo.filter(|u| s.inventory == Inventory::Ready && u.still_applies(&s.sites));
+                if routes {
+                    s.last_undo = undo.clone();
                 }
-                s.last_undo = undo.clone();
                 s.toast(text, tone, undo);
             }
-            me.refresh_profiles_serialized();
-            drop(serial);
-            me.poke(false, true);
+            drop(permit);
         });
         true
     }
 
     fn execute(&self, op: Op) -> (String, Tone, Option<Undo>) {
-        let name = |u: &str| self.lock().name(u);
-        let fail = |o: Outcome| {
-            let tone = if matches!(o, Outcome::Done(_)) {
-                Tone::Success
-            } else {
-                Tone::Error
-            };
-            (o.message().to_owned(), tone, None)
+        let (outcome, undo) = network::vpn::execute(op, |uuid| {
+            self.lock().expected.insert(uuid.to_owned());
+        });
+        let tone = match outcome {
+            Outcome::Done(_) => Tone::Success,
+            Outcome::Failed(_) => Tone::Error,
         };
-        let was_active = |u: &str| self.lock().site(u).map(|s| s.active);
-        match op {
-            Op::Connect(u) if was_active(&u) == Some(true) => (
-                format!("{} is already connected", name(&u)),
-                Tone::Info,
-                None,
-            ),
-            Op::Disconnect(u) if was_active(&u) == Some(false) => (
-                format!("{} is already disconnected", name(&u)),
-                Tone::Info,
-                None,
-            ),
-            Op::Connect(u) => match network::connect(&u) {
-                Outcome::Done(_) => (
-                    format!("Connected to {}", name(&u)),
-                    Tone::Success,
-                    Some(Undo::Disconnect(u)),
-                ),
-                o => fail(o),
-            },
-            Op::Disconnect(u) => match network::disconnect(&u) {
-                Outcome::Done(_) => (
-                    format!("Disconnected from {}", name(&u)),
-                    Tone::Success,
-                    Some(Undo::Reconnect(u)),
-                ),
-                o => fail(o),
-            },
-            Op::Switch(u) => {
-                let up: Vec<String> = self
-                    .lock()
-                    .active()
-                    .filter(|s| s.uuid != u)
-                    .map(|s| s.uuid.clone())
-                    .collect();
-                let down = if was_active(&u) == Some(true) {
-                    String::new()
-                } else {
-                    u.clone()
-                };
-                match network::switch_to(&u) {
-                    Outcome::Done(_) => (
-                        format!("Switched to {}", name(&u)),
-                        Tone::Success,
-                        Some(Undo::Restore { up, down }),
-                    ),
-                    o => fail(o),
-                }
-            }
-            Op::DisconnectAll => {
-                let active: Vec<String> = self.lock().active().map(|s| s.uuid.clone()).collect();
-                let mut errors = Vec::new();
-                let mut done = Vec::new();
-                for u in active {
-                    match network::disconnect(&u) {
-                        Outcome::Failed(m) => errors.push(m),
-                        Outcome::Done(_) => done.push(u),
-                    }
-                }
-                let undo = (!done.is_empty()).then(|| Undo::Restore {
-                    up: done,
-                    down: String::new(),
-                });
-                if errors.is_empty() {
-                    ("Disconnected all VPNs".into(), Tone::Success, undo)
-                } else {
-                    (errors.join("; "), Tone::Error, undo)
-                }
-            }
-            Op::Autoconnect(u, on) => match network::set_autoconnect(&u, on) {
-                Outcome::Done(_) => (
-                    format!(
-                        "{} will {}connect automatically",
-                        name(&u),
-                        if on { "" } else { "not " }
-                    ),
-                    Tone::Success,
-                    None,
-                ),
-                o => fail(o),
-            },
-            Op::Import(p) => fail(network::import_wireguard(&p)),
-            Op::Undo(Undo::Reconnect(u)) => fail(network::connect(&u)),
-            Op::Undo(Undo::Disconnect(u)) => fail(network::disconnect(&u)),
-            Op::Undo(Undo::Restore { up, down }) => {
-                let mut errors = Vec::new();
-                if !down.is_empty()
-                    && let Outcome::Failed(m) = network::disconnect(&down)
-                {
-                    errors.push(m);
-                }
-                for u in &up {
-                    if let Outcome::Failed(m) = network::connect(u) {
-                        errors.push(m);
-                    }
-                }
-                if errors.is_empty() {
-                    ("Restored previous VPNs".into(), Tone::Success, None)
-                } else {
-                    (errors.join("; "), Tone::Error, None)
-                }
-            }
-        }
+        (outcome.message().to_owned(), tone, undo)
     }
 }
+
+#[cfg(test)]
+mod tests;

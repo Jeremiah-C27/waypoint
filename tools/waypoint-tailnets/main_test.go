@@ -1,0 +1,261 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netns"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
+	"tailscale.com/tstest/integration"
+	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
+	"tailscale.com/types/views"
+	"testing"
+	"time"
+)
+
+func TestScope(t *testing.T) {
+	a := netip.MustParseAddr("100.64.0.1")
+	r := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("0.0.0.0/0")})
+	st := &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): {DNSName: "server.a.ts.net.", TailscaleIPs: []netip.Addr{a}, PrimaryRoutes: &r}}}
+	for _, v := range []string{"server", "Server.A.ts.net", "100.64.0.1", "10.0.0.15"} {
+		if _, e := resolve(st, v); e != nil {
+			t.Fatal(v, e)
+		}
+	}
+	for _, v := range []string{"localhost", "192.168.1.1", "server.b.ts.net", "100.64.0.2", "8.8.8.8"} {
+		if _, e := resolve(st, v); e == nil {
+			t.Fatal(v)
+		}
+	}
+	st.Peer = nil
+	if _, e := resolve(st, "10.0.0.15"); e == nil {
+		t.Fatal("route was withdrawn")
+	}
+}
+func TestConcurrentTailnets(t *testing.T) {
+	netns.SetEnabled(false)
+	defer netns.SetEnabled(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	var links []*forward
+	var nodes []*tsnet.Server
+	for _, label := range []string{"first", "second"} {
+		c := &testcontrol.Server{DERPMap: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"), DNSConfig: &tailcfg.DNSConfig{Proxied: true}, MagicDNSDomain: "lab.ts.net", Logf: logger.Discard}
+		c.HTTPTestServer = httptest.NewServer(c)
+		t.Cleanup(c.HTTPTestServer.Close)
+		makeNode := func(name string) *tsnet.Server {
+			s := &tsnet.Server{ControlURL: c.HTTPTestServer.URL, Dir: t.TempDir(), Hostname: name, Logf: logger.Discard, UserLogf: logger.Discard}
+			t.Cleanup(func() { s.Close() })
+			if _, e := s.Up(ctx); e != nil {
+				t.Fatal(e)
+			}
+			return s
+		}
+		server := makeNode("shared")
+		ln, e := server.Listen("tcp", ":22")
+		if e != nil {
+			t.Fatal(e)
+		}
+		go func() {
+			for {
+				conn, e := ln.Accept()
+				if e != nil {
+					return
+				}
+				io.WriteString(conn, label)
+				conn.Close()
+			}
+		}()
+		client := makeNode("waypoint")
+		nodes = append(nodes, client)
+		lc, _ := client.LocalClient()
+		if _, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{RouteAll: true, ShieldsUp: true}, RouteAllSet: true, ShieldsUpSet: true}); err != nil {
+			t.Fatal(err)
+		}
+		target, _ := server.TailscaleIPs()
+		for {
+			st, e := lc.Status(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			var id identity
+			if !id.accept(st) {
+				t.Fatal("running test account has no usable identity")
+			}
+			if a, e := resolve(st, target.String()); e == nil && client.Sys().Dialer.Get().UseNetstackForIP(a) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		f, e := open(client, target, "SSH", 22)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(f.stop)
+		links = append(links, f)
+		listener, e := server.Listen("udp", ":161")
+		if e != nil {
+			t.Fatal(e)
+		}
+		go func() {
+			conn, e := listener.Accept()
+			if e != nil {
+				return
+			}
+			defer conn.Close()
+			b := make([]byte, 128)
+			if n, e := conn.Read(b); e == nil && string(b[:n]) == "request" {
+				conn.Write([]byte(label))
+			}
+		}()
+		udp, e := open(client, target, "SNMP", 161)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(udp.stop)
+		sock, e := net.Dial("udp4", fmt.Sprintf("127.0.0.1:%d", udp.Local))
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer sock.Close()
+		b := make([]byte, 128)
+		for {
+			if ctx.Err() != nil {
+				t.Fatal("no UDP reply")
+			}
+			sock.SetDeadline(time.Now().Add(time.Second))
+			sock.Write([]byte("request"))
+			if n, e := sock.Read(b); e == nil {
+				if string(b[:n]) != label {
+					t.Fatal("UDP cross-account response")
+				}
+				break
+			}
+		}
+		if _, e := open(client, netip.MustParseAddr("127.0.0.1"), "SSH", 22); e == nil {
+			t.Fatal("unexpected host route")
+		}
+	}
+	if links[0].Target != links[1].Target || links[0].Local == links[1].Local {
+		t.Fatal("expected same address, distinct forwards")
+	}
+	check := func(f *forward, label string) {
+		conn, e := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", f.Local), time.Second)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(15 * time.Second))
+		b, e := io.ReadAll(conn)
+		if e != nil || strings.TrimSpace(string(b)) != label {
+			t.Fatalf("expected %q got %q (%v)", label, b, e)
+		}
+	}
+	check(links[0], "first")
+	check(links[1], "second")
+	links[0].stop()
+	nodes[0].Close()
+	check(links[1], "second")
+}
+
+func TestInteractiveLoginAndRestart(t *testing.T) {
+	netns.SetEnabled(false)
+	defer netns.SetEnabled(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c := &testcontrol.Server{RequireAuth: true, DERPMap: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"), Logf: logger.Discard}
+	c.HTTPTestServer = httptest.NewServer(c)
+	t.Cleanup(c.HTTPTestServer.Close)
+	dir := t.TempDir()
+	start := func() *tsnet.Server {
+		store, err := openState(dir, make([]byte, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &tsnet.Server{Store: store, Dir: dir, ControlURL: c.HTTPTestServer.URL, Hostname: "waypoint-test", Logf: logger.Discard, UserLogf: logger.Discard}
+	}
+	first := start()
+	defer first.Close()
+	lc, e := first.LocalClient()
+	if e != nil {
+		t.Fatal(e)
+	}
+	for {
+		state, e := lc.Status(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		s := show(state)
+		if s.Login != "" {
+			if !c.CompleteAuth(s.Login) {
+				t.Fatal("could not approve test device")
+			}
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	online, e := first.Up(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if show(online).Login != "" || show(online).IP == "" {
+		t.Fatal("expected signed-in state")
+	}
+	first.Close()
+	second := start()
+	defer second.Close()
+	restored, e := second.Up(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if restored.Self.PublicKey != online.Self.PublicKey {
+		t.Fatal("identity changed after restart")
+	}
+}
+
+func TestPinnedIdentity(t *testing.T) {
+	var pin identity
+	st := &ipnstate.Status{Self: &ipnstate.PeerStatus{ID: "node"}, CurrentTailnet: &ipnstate.TailnetStatus{StableID: "net"}}
+	if !pin.accept(st) || !pin.accept(st) {
+		t.Fatal("unchanged account rejected")
+	}
+	st.CurrentTailnet.StableID = "other"
+	if pin.accept(st) {
+		t.Fatal("different tailnet accepted")
+	}
+	st.CurrentTailnet.StableID = "net"
+	st.Self.ID = "replacement"
+	if pin.accept(st) {
+		t.Fatal("different node accepted")
+	}
+}
+func TestShortcutWithdrawal(t *testing.T) {
+	routes := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")})
+	peer := &ipnstate.PeerStatus{TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}, PrimaryRoutes: &routes}
+	st := &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}
+	for _, service := range []string{"Proxmox", "SNMP", "Windows"} {
+		f := forward{Target: "10.2.1.2", Service: service}
+		peer.PrimaryRoutes = &routes
+		if !f.available(st) {
+			t.Fatal(service)
+		}
+		peer.PrimaryRoutes = nil
+		if f.available(st) {
+			t.Fatal("withdrawn", service)
+		}
+		peer.PrimaryRoutes = &routes
+		f.healthy = func() bool { return false }
+		if f.available(st) {
+			t.Fatal("conflicting", service)
+		}
+	}
+}

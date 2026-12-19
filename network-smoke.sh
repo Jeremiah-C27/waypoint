@@ -15,7 +15,7 @@ i = 0
 rest = []
 while i < len(args):
     a = args[i]
-    if a in ("-w", "--wait", "-e", "--escape"):
+    if a in ("-w", "--wait", "-e", "--escape","-m","--mode"):
         i += 2
         continue
     if a in ("-f", "--fields", "-g", "--get-values"):
@@ -48,7 +48,11 @@ try:
 except FileNotFoundError:
     teams = []
 def save():
-    json.dump(teams, open(teams_path, "w"))
+    # The dashboard polls while the editor saves a team. Publish a complete snapshot.
+    pending = f"{teams_path}.{os.getpid()}"
+    with open(pending, "w") as output:
+        json.dump(teams, output)
+    os.replace(pending, teams_path)
 def team(u):
     return next((c for c in teams if c["uuid"] == u), None)
 def bond_of(c):
@@ -61,6 +65,11 @@ def team_value(c, f):
 def pairs(items):
     return dict(zip(items[0::2], items[1::2]))
 nics = ["eth0", "eth1", "eth2", "eth3"]
+if rest == ["device","lldp","list"]:
+    print(r"eth0:00\:11\:22\:33\:44\:55:Gi1/0/12:Office 12:access-01")
+    print(r"eth1:00\:11\:22\:33\:44\:55:Gi1/0/13:Desk\: west:access-01")
+    print(r"eth2:00\:11\:22\:33\:44\:66:Gi1/0/14:Desk\: east:access-02")
+    sys.exit(0)
 if rest[:2] in (["device", "status"], ["dev", "status"]):
     for d in nics:
         port = next((c for c in teams if c["type"] != "bond" and c["ifname"] == d and c["active"]), None)
@@ -197,5 +206,26 @@ if rest[:1] in (["general"], ["g"]):
 sys.stderr.write("Error: unsupported test double arguments: %s\n" % " ".join(args))
 sys.exit(2)
 MOCK
-chmod +x "$XDG_RUNTIME_DIR/mock/nmcli"
+cat >"$XDG_RUNTIME_DIR/mock/tailscale" <<'MOCK'
+#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+state = Path(os.environ["XDG_RUNTIME_DIR"]) / "tail-account"
+active = state.read_text() if state.exists() else "1a2b"
+args = sys.argv[1:]
+if args == ["switch", "--list", "--json"]:
+    print(json.dumps([
+        dict(id=key, nickname=name, account="me@example.test", tailnet=tail, selected=key == active)
+        for key, name, tail in [("1a2b", "Personal", "home.test"), ("3c4d", "Office", "work.test")]
+    ]))
+elif args == ["status", "--json", "--peers=false"]:
+    print(json.dumps(dict(BackendState="Running", TailscaleIPs=["100.64.1.2"])))
+elif args in (["switch", "1a2b"], ["switch", "3c4d"]):
+    pending = state.with_suffix(f".{os.getpid()}")
+    pending.write_text(args[1])
+    pending.replace(state)
+else:
+    sys.exit(2)
+MOCK
+chmod +x "$XDG_RUNTIME_DIR/mock/nmcli" "$XDG_RUNTIME_DIR/mock/tailscale"
 export PATH="$XDG_RUNTIME_DIR/mock:$PATH"

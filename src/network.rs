@@ -1,8 +1,43 @@
+pub mod destination;
+pub mod intersite;
+pub mod ipmi;
+pub mod lldp;
+pub mod snmp;
+pub mod tailscale;
+pub mod teaming;
+pub mod teleport;
+pub mod vpn;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(any(windows, test))]
+pub mod windows_teaming;
+#[cfg(windows)]
+pub(crate) use windows::counters;
+#[cfg(windows)]
+pub use windows::link;
+#[cfg(windows)]
+use windows::{ping_gateway, resolver};
+
+#[cfg(any(not(windows), test))]
+mod linux;
+#[cfg(not(windows))]
+pub use linux::link;
+#[cfg(any(not(windows), test))]
+use linux::parse_path;
+#[cfg(test)]
+use linux::{
+    band, link_kind, parse_addrs, parse_proc_route, parse_route_get, parse_wifi, pick_addr,
+    proc_wireless,
+};
+
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::VecDeque,
-    fmt, fs,
+    fmt,
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     path::Path,
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver},
@@ -10,7 +45,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub fn vlan_id(input: &str) -> Option<u16> {
+    let id = input.trim();
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok().filter(|n| (1..=4094).contains(n))
+}
+
 const COMMAND_SECS: u32 = 28;
+const NULL_OUTPUT: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 struct Output {
     code: Option<i32>,
@@ -57,7 +101,8 @@ fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|l| !l.is_empty())
 }
 
-fn command(secs: u32, program: &str, args: &[&str]) -> Command {
+#[cfg(not(windows))]
+fn command(secs: u32, program: &str, args: &[&str]) -> Result<Command, RunError> {
     let mut cmd = Command::new("timeout");
     cmd.arg("--kill-after=2")
         .arg(secs.to_string())
@@ -65,10 +110,30 @@ fn command(secs: u32, program: &str, args: &[&str]) -> Command {
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
-    cmd
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+fn command(_: u32, program: &str, args: &[&str]) -> Result<Command, RunError> {
+    use std::os::windows::process::CommandExt;
+    let exe = crate::system::executable(program).ok_or(RunError::Missing)?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null());
+    Ok(cmd)
 }
 
 fn finish(program: &str, out: io::Result<std::process::Output>) -> Result<Output, RunError> {
+    // Match the status that the Linux timeout wrapper returns. Clients need to
+    // distinguish a deadline from a missing service or a rejected operation.
+    if matches!(&out, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
+        return Ok(Output {
+            code: Some(124),
+            stdout: String::new(),
+            stderr: String::new(),
+        });
+    }
     let out = out.map_err(|e| RunError::Failed(format!("Could not run {program}: {e}")))?;
     let code = out.status.code();
     if code == Some(127) {
@@ -82,7 +147,65 @@ fn finish(program: &str, out: io::Result<std::process::Output>) -> Result<Output
 }
 
 fn exec(secs: u32, program: &str, args: &[&str]) -> Result<Output, RunError> {
-    finish(program, command(secs, program, args).output())
+    let mut cmd = command(secs, program, args)?;
+    #[cfg(not(windows))]
+    let output = cmd.output();
+    #[cfg(windows)]
+    let output = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|child| windows::output(child, secs));
+    finish(program, output)
+}
+
+// Helpers receive a single data document on stdin. No target, adapter or
+// site name is interpolated into executable code or the process command line.
+fn desktop_helper(
+    script: &'static str,
+    input: &impl serde::Serialize,
+    secs: u32,
+) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(input)?;
+    #[cfg(windows)]
+    let mut cmd = command(
+        secs,
+        "powershell",
+        &[
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-OutputFormat",
+            "Text",
+            "-Command",
+            script,
+        ],
+    );
+    #[cfg(not(windows))]
+    let mut cmd = command(secs, "/usr/bin/python3", &["-I", "-c", script]);
+    let mut child = cmd
+        .as_mut()
+        .map_err(|_| io::Error::other("Desktop helper unavailable"))?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut writer = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("No input pipe"))?;
+    let send = thread::spawn(move || writer.write_all(&bytes));
+    #[cfg(windows)]
+    let result = windows::output(child, secs);
+    #[cfg(not(windows))]
+    let result = child.wait_with_output();
+    let _ = send.join();
+    let output = result?;
+    if !output.status.success() || output.stdout.len() > 2_000_000 {
+        return Err(io::Error::other("No desktop helper response"));
+    }
+    Ok(output.stdout)
 }
 
 fn exec_with_zeros(
@@ -91,7 +214,7 @@ fn exec_with_zeros(
     args: &[&str],
     len: usize,
 ) -> Result<Output, RunError> {
-    let mut child = command(secs, program, args)
+    let mut child = command(secs, program, args)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -110,13 +233,37 @@ fn exec_with_zeros(
             left -= n;
         }
     });
+    #[cfg(not(windows))]
     let out = child.wait_with_output();
+    #[cfg(windows)]
+    let out = windows::output(child, secs);
     let _ = writer.join();
     finish(program, out)
 }
 
 fn run(program: &str, args: &[&str]) -> Result<String, RunError> {
     exec(COMMAND_SECS, program, args)?.success(program)
+}
+
+pub fn release_feed(base: &str) -> Option<String> {
+    exec(
+        12,
+        "curl",
+        &[
+            "-q",
+            "-fsS",
+            "--proto",
+            "=https",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "65536",
+            &format!("{base}/latest.json"),
+        ],
+    )
+    .ok()?
+    .success("curl")
+    .ok()
 }
 
 fn valid_uuid(id: &str) -> bool {
@@ -128,6 +275,32 @@ fn valid_uuid(id: &str) -> bool {
                 c.is_ascii_hexdigit()
             }
         })
+}
+
+fn unicast(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified() && !ip.is_multicast() && !matches!(ip, IpAddr::V4(v) if v.is_broadcast())
+}
+
+// Run the OS resolver off the calling worker and cap how long a foreground
+// action waits for the system DNS service.
+fn lookup(host: &str) -> Result<Vec<IpAddr>, destination::Issue> {
+    use destination::Issue;
+    use std::net::ToSocketAddrs;
+    let (tx, rx) = mpsc::channel();
+    let name = host.to_owned();
+    thread::spawn(move || {
+        let result = (name.as_str(), 0).to_socket_addrs().map(|addrs| {
+            addrs
+                .map(|a| a.ip().to_canonical())
+                .filter(|ip| unicast(*ip))
+                .collect()
+        });
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(Duration::from_secs(6))
+        .map_err(|_| Issue::DnsTimeout)?
+        .map_err(|_| Issue::Dns)
 }
 
 fn valid_ifname(name: &str) -> bool {
@@ -160,15 +333,17 @@ fn present(value: &str) -> Option<String> {
     (!value.is_empty() && value != "--").then(|| value.to_owned())
 }
 
+#[cfg(not(windows))]
 fn read_counter(device: &str, key: &str) -> Option<u64> {
-    fs::read_to_string(format!("/sys/class/net/{device}/statistics/{key}_bytes"))
+    std::fs::read_to_string(format!("/sys/class/net/{device}/statistics/{key}_bytes"))
         .ok()?
         .trim()
         .parse()
         .ok()
 }
 
-fn counters(device: &str) -> Option<[u64; 2]> {
+#[cfg(not(windows))]
+pub(crate) fn counters(device: &str) -> Option<[u64; 2]> {
     if !valid_ifname(device) {
         return None;
     }
@@ -260,6 +435,9 @@ fn parse_sites(text: &str) -> Vec<Site> {
 }
 
 pub fn profiles() -> Result<Vec<Site>, NmError> {
+    if cfg!(windows) {
+        return Ok(Vec::new());
+    }
     let list = nmcli(&[
         "-w",
         "5",
@@ -274,6 +452,74 @@ pub fn profiles() -> Result<Vec<Site>, NmError> {
     Ok(parse_sites(&list))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Routes {
+    #[default]
+    Unknown,
+    Specific,
+    Default,
+    BothHalves,
+}
+
+impl Routes {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Specific => "Specific routes",
+            Self::Default => "Default route present",
+            Self::BothHalves => "Two complementary /1 routes",
+        }
+    }
+}
+
+#[derive(Default)]
+struct RouteEvidence {
+    default: bool,
+    lower: bool,
+    upper: bool,
+    specific: bool,
+}
+
+impl RouteEvidence {
+    fn record(&mut self, route: &str, v6: bool) {
+        let Some((dst, prefix)) = route_dst(route).and_then(|dst| dst.split_once('/')) else {
+            return;
+        };
+        let (Ok(ip), Ok(bits)) = (dst.parse::<IpAddr>(), prefix.parse::<u8>()) else {
+            return;
+        };
+        if v6 != ip.is_ipv6() || bits > if v6 { 128 } else { 32 } {
+            return;
+        }
+        if bits == 0 && ip.is_unspecified() {
+            self.default = true;
+        } else if bits == 1 && ip.is_unspecified() {
+            self.lower = true;
+        } else if bits == 1
+            && match ip {
+                IpAddr::V4(v) => u32::from(v) == 1 << 31,
+                IpAddr::V6(v) => u128::from(v) == 1 << 127,
+            }
+        {
+            self.upper = true;
+        } else {
+            self.specific = true;
+        }
+    }
+
+    fn routes(self) -> Routes {
+        if self.default {
+            Routes::Default
+        } else if self.lower && self.upper {
+            Routes::BothHalves
+        } else if self.lower || self.upper || self.specific {
+            Routes::Specific
+        } else {
+            Routes::Unknown
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tunnel {
     pub device: Option<String>,
@@ -282,7 +528,8 @@ pub struct Tunnel {
     pub gateway: Option<String>,
     pub dns: Vec<String>,
     pub endpoint: Option<String>,
-    pub full_tunnel: Option<bool>,
+    pub routes4: Routes,
+    pub routes6: Routes,
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
 }
@@ -307,10 +554,8 @@ fn route_dst(route: &str) -> Option<&str> {
 fn parse_tunnel(text: &str) -> Tunnel {
     let mut t = Tunnel::default();
     let mut ip_iface = None;
-    let mut never_default = None;
-    let mut holds_default = false;
-    let mut routes = Vec::new();
-    let mut plugin = false;
+    let mut v4 = RouteEvidence::default();
+    let mut v6 = RouteEvidence::default();
     for line in text.lines() {
         let mut fields = split_escaped(line);
         if fields.len() < 2 {
@@ -328,15 +573,15 @@ fn parse_tunnel(text: &str) -> Tunnel {
                     .map(String::from);
             }
             "GENERAL.IP-IFACE" => ip_iface = present(value).filter(|d| valid_ifname(d)),
-            "GENERAL.DEFAULT" | "GENERAL.DEFAULT6" => holds_default |= value == "yes",
+            "GENERAL.DEFAULT" => v4.default |= value == "yes",
+            "GENERAL.DEFAULT6" => v6.default |= value == "yes",
             "IP4.ADDRESS" if t.address4.is_none() => t.address4 = present(value),
             "IP6.ADDRESS" if t.address6.is_none() => t.address6 = present(value),
             "IP4.GATEWAY" => t.gateway = present(value).or(t.gateway.take()),
             "IP6.GATEWAY" if t.gateway.is_none() => t.gateway = present(value),
             "IP4.DNS" | "IP6.DNS" => t.dns.extend(present(value)),
-            "IP4.ROUTE" | "IP6.ROUTE" => routes.push(value.to_owned()),
-            "ipv4.never-default" => never_default = Some(value == "yes"),
-            "connection.type" => plugin = value == "vpn",
+            "IP4.ROUTE" => v4.record(value, false),
+            "IP6.ROUTE" => v6.record(value, true),
             "vpn.data" if t.endpoint.is_none() => t.endpoint = vpn_remote(value),
             k if k.starts_with("wireguard") && k.ends_with("endpoint") && t.endpoint.is_none() => {
                 t.endpoint = present(value);
@@ -347,21 +592,8 @@ fn parse_tunnel(text: &str) -> Tunnel {
     if ip_iface.is_some() {
         t.device = ip_iface;
     }
-    let default_route = routes.iter().filter_map(|r| route_dst(r)).any(|dst| {
-        matches!(
-            dst,
-            "0.0.0.0/0" | "::/0" | "0.0.0.0/1" | "128.0.0.0/1" | "::/1" | "8000::/1"
-        )
-    });
-    t.full_tunnel = if default_route || holds_default {
-        Some(true)
-    } else if never_default == Some(true) || !routes.is_empty() {
-        Some(false)
-    } else if plugin {
-        never_default.map(|n| !n)
-    } else {
-        None
-    };
+    t.routes4 = v4.routes();
+    t.routes6 = v6.routes();
     t
 }
 
@@ -403,25 +635,15 @@ impl Outcome {
     }
 }
 
-fn find_site(uuid: &str) -> Result<(Site, Vec<Site>), Outcome> {
+fn find_site(uuid: &str) -> Result<Site, Outcome> {
     if !valid_uuid(uuid) {
         return Err(Outcome::Failed("Invalid profile id".into()));
     }
-    let sites = profiles().map_err(|e| Outcome::Failed(e.message()))?;
-    let site = sites
-        .iter()
-        .find(|s| s.uuid == uuid)
-        .cloned()
-        .ok_or_else(|| Outcome::Failed("Profile not found. Refresh and try again.".into()))?;
-    Ok((site, sites))
-}
-
-fn is_active(uuid: &str) -> Option<bool> {
     profiles()
-        .ok()?
-        .iter()
+        .map_err(|e| Outcome::Failed(e.message()))?
+        .into_iter()
         .find(|s| s.uuid == uuid)
-        .map(|s| s.active)
+        .ok_or_else(|| Outcome::Failed("Profile not found. Refresh and try again.".into()))
 }
 
 fn change(site: &Site, up: bool) -> Result<(), String> {
@@ -431,89 +653,16 @@ fn change(site: &Site, up: bool) -> Result<(), String> {
         .map_err(|e| e.message())
 }
 
-pub fn connect(uuid: &str) -> Outcome {
-    let (site, _) = match find_site(uuid) {
-        Ok(found) => found,
-        Err(o) => return o,
-    };
-    if site.active {
-        return Outcome::Done(format!("{} is already connected", site.name));
-    }
-    if let Err(e) = change(&site, true) {
-        return Outcome::Failed(e);
-    }
-    match is_active(uuid) {
-        Some(true) => Outcome::Done(format!("Connected to {}", site.name)),
-        _ => Outcome::Failed(format!("Could not confirm that {} connected", site.name)),
-    }
-}
-
-pub fn disconnect(uuid: &str) -> Outcome {
-    let (site, _) = match find_site(uuid) {
-        Ok(found) => found,
-        Err(o) => return o,
-    };
-    if !site.active {
-        return Outcome::Done(format!("{} is already disconnected", site.name));
-    }
-    if let Err(e) = change(&site, false) {
-        return Outcome::Failed(e);
-    }
-    match is_active(uuid) {
-        Some(false) => Outcome::Done(format!("Disconnected {}", site.name)),
-        _ => Outcome::Failed(format!("Could not confirm that {} disconnected", site.name)),
-    }
-}
-
-pub fn switch_to(uuid: &str) -> Outcome {
-    let (site, sites) = match find_site(uuid) {
-        Ok(found) => found,
-        Err(o) => return o,
-    };
-    let mut down = Vec::new();
-    for other in sites.iter().filter(|s| s.active && s.uuid != site.uuid) {
-        if let Err(e) = change(other, false) {
-            let prefix = if down.is_empty() {
-                String::new()
-            } else {
-                format!("Disconnected {}, but ", down.join(", "))
-            };
-            return Outcome::Failed(format!("{prefix}could not disconnect {}: {e}", other.name));
-        }
-        down.push(other.name.as_str());
-    }
-    if !site.active {
-        if let Err(e) = change(&site, true) {
-            return Outcome::Failed(if down.is_empty() {
-                e
-            } else {
-                format!(
-                    "Disconnected {}, but {} failed: {e}",
-                    down.join(", "),
-                    site.name
-                )
-            });
-        }
-        if is_active(uuid) != Some(true) {
-            return Outcome::Failed(format!("Could not confirm that {} connected", site.name));
-        }
-    }
-    Outcome::Done(if down.is_empty() {
-        format!("Connected to {}", site.name)
-    } else {
-        format!(
-            "Switched to {} (disconnected {})",
-            site.name,
-            down.join(", ")
-        )
-    })
-}
-
 pub fn set_autoconnect(uuid: &str, on: bool) -> Outcome {
-    let (site, _) = match find_site(uuid) {
+    let site = match find_site(uuid) {
         Ok(found) => found,
         Err(o) => return o,
     };
+    if site.kind == VpnKind::Vpn {
+        return Outcome::Failed(
+            "Configure VPN activation on the base connection in NetworkManager.".into(),
+        );
+    }
     let value = if on { "yes" } else { "no" };
     match nmcli(&[
         "-w",
@@ -622,262 +771,23 @@ pub struct Wifi {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Link {
     pub device: String,
+    #[cfg(windows)]
+    pub interface_index: u32,
     pub kind: LinkKind,
     pub address4: Option<String>,
     pub address6: Option<String>,
     pub gateway4: Option<IpAddr>,
-    pub gateway6: Option<IpAddr>,
+    pub has_ipv4: bool,
+    pub route6: Option<Route>,
     pub speed_mbps: Option<u32>,
     pub wifi: Option<Wifi>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Route {
-    device: String,
-    gateway: Option<IpAddr>,
-    src: Option<IpAddr>,
-}
-
-fn parse_route_get(text: &str) -> Option<Route> {
-    let tokens: Vec<&str> = text.lines().next()?.split_whitespace().collect();
-    if matches!(
-        tokens.first(),
-        Some(&("unreachable" | "prohibit" | "blackhole" | "throw"))
-    ) {
-        return None;
-    }
-    let value = |key: &str| {
-        let at = tokens.iter().position(|t| *t == key)?;
-        let next = *tokens.get(at + 1)?;
-        if matches!(next, "inet" | "inet6") {
-            tokens.get(at + 2).copied()
-        } else {
-            Some(next)
-        }
-    };
-    let device = value("dev")?;
-    if !valid_ifname(device) || device == "lo" {
-        return None;
-    }
-    Some(Route {
-        device: device.to_owned(),
-        gateway: value("via")
-            .and_then(|v| v.parse::<IpAddr>().ok())
-            .filter(|ip| !ip.is_unspecified()),
-        src: value("src").and_then(|v| v.parse().ok()),
-    })
-}
-
-fn parse_proc_route(text: &str) -> Option<Route> {
-    text.lines()
-        .filter_map(|line| {
-            let parts: Vec<_> = line.split_whitespace().collect();
-            let flags = u32::from_str_radix(parts.get(3)?, 16).ok()?;
-            if parts.get(1) != Some(&"00000000")
-                || parts.get(7).is_some_and(|mask| *mask != "00000000")
-                || flags & 0x1 == 0
-                || flags & 0x200 != 0
-                || parts[0] == "*"
-                || !valid_ifname(parts[0])
-            {
-                return None;
-            }
-            let gateway =
-                Ipv4Addr::from(u32::from_str_radix(parts.get(2)?, 16).ok()?.to_ne_bytes());
-            let metric = parts.get(6)?.parse::<u32>().ok()?;
-            Some((metric, parts[0], gateway))
-        })
-        .min_by_key(|r| r.0)
-        .map(|(_, device, gateway)| Route {
-            device: device.to_owned(),
-            gateway: (!gateway.is_unspecified()).then_some(IpAddr::V4(gateway)),
-            src: None,
-        })
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Addr {
-    cidr: String,
-    ip: IpAddr,
-    global: bool,
-}
-
-fn parse_addrs(text: &str) -> Vec<Addr> {
-    text.lines()
-        .filter_map(|line| {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            let at = tokens.iter().position(|t| matches!(*t, "inet" | "inet6"))?;
-            let cidr = *tokens.get(at + 1)?;
-            let ip = cidr.split('/').next()?.parse::<IpAddr>().ok()?;
-            let scope = tokens
-                .iter()
-                .position(|t| *t == "scope")
-                .and_then(|i| tokens.get(i + 1));
-            Some(Addr {
-                cidr: cidr.to_owned(),
-                ip,
-                global: scope == Some(&"global") && !tokens.contains(&"deprecated"),
-            })
-        })
-        .collect()
-}
-
-fn pick_addr(addrs: &[Addr], v6: bool, src: Option<IpAddr>) -> Option<String> {
-    let family = || addrs.iter().filter(move |a| a.ip.is_ipv6() == v6);
-    family()
-        .find(|a| Some(a.ip) == src)
-        .or_else(|| family().find(|a| a.global))
-        .or_else(|| family().next().filter(|_| !v6))
-        .map(|a| a.cidr.clone())
-}
-
-fn proc_wireless(text: &str, device: &str) -> (bool, Option<i32>) {
-    text.lines()
-        .find_map(|line| {
-            let (name, rest) = line.split_once(':')?;
-            (name.trim() == device).then(|| {
-                rest.split_whitespace()
-                    .nth(2)
-                    .and_then(|v| v.trim_end_matches('.').parse::<i32>().ok())
-                    .filter(|level| (-120..0).contains(level))
-            })
-        })
-        .map_or((false, None), |dbm| (true, dbm))
-}
-
-fn link_kind(wireless: bool, arphrd: Option<u32>) -> LinkKind {
-    if wireless {
-        LinkKind::Wifi
-    } else if arphrd == Some(1) {
-        LinkKind::Ethernet
-    } else {
-        LinkKind::Other
-    }
-}
-
-fn band(freq: u32) -> Option<&'static str> {
-    match freq {
-        2400..=2500 => Some("2.4 GHz"),
-        4900..=5924 => Some("5 GHz"),
-        5925..=7125 => Some("6 GHz"),
-        _ => None,
-    }
-}
-
-fn leading_number(value: &str) -> Option<u32> {
-    value.split_whitespace().next()?.parse().ok()
-}
-
-fn parse_wifi(text: &str) -> Option<Wifi> {
-    text.lines().find_map(|line| {
-        let fields = split_escaped(line);
-        let [
-            active,
-            ssid,
-            bssid,
-            freq,
-            channel,
-            rate,
-            signal,
-            security,
-            ..,
-        ] = fields.as_slice()
-        else {
-            return None;
-        };
-        if active != "yes" {
-            return None;
-        }
-        let freq_mhz = leading_number(freq);
-        Some(Wifi {
-            ssid: present(ssid).unwrap_or_default(),
-            bssid: present(bssid).unwrap_or_default(),
-            freq_mhz,
-            channel: channel.trim().parse().ok(),
-            band: freq_mhz.and_then(band),
-            rate_mbps: leading_number(rate),
-            signal_pct: signal.trim().parse().ok().filter(|s| *s <= 100),
-            dbm: None,
-            security: present(security).unwrap_or_default(),
-        })
-    })
-}
-
-fn sys(device: &str, key: &str) -> Option<String> {
-    fs::read_to_string(format!("/sys/class/net/{device}/{key}"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-}
-
-pub fn link() -> Link {
-    let v4 = match run("ip", &["route", "get", "1.1.1.1"]) {
-        Ok(text) => parse_route_get(&text),
-        Err(RunError::Missing) => {
-            parse_proc_route(&fs::read_to_string("/proc/net/route").unwrap_or_default())
-        }
-        Err(RunError::Failed(_)) => None,
-    };
-    let v6 = run("ip", &["-6", "route", "get", "2606:4700:4700::1111"])
-        .ok()
-        .and_then(|text| parse_route_get(&text));
-    let Some(device) = v4.as_ref().or(v6.as_ref()).map(|r| r.device.clone()) else {
-        return Link::default();
-    };
-    let v6 = v6.filter(|r| r.device == device);
-    let addrs = run("ip", &["-o", "addr", "show", "dev", &device])
-        .map(|text| parse_addrs(&text))
-        .unwrap_or_default();
-    let (listed, dbm) = proc_wireless(
-        &fs::read_to_string("/proc/net/wireless").unwrap_or_default(),
-        &device,
-    );
-    let wireless = listed || Path::new(&format!("/sys/class/net/{device}/wireless")).exists();
-    let kind = link_kind(wireless, sys(&device, "type").and_then(|t| t.parse().ok()));
-    let speed_mbps = if kind == LinkKind::Ethernet {
-        sys(&device, "speed")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|s| *s > 0)
-            .and_then(|s| u32::try_from(s).ok())
-    } else {
-        None
-    };
-    let wifi = if kind == LinkKind::Wifi {
-        let wifi = run(
-            "nmcli",
-            &[
-                "-w",
-                "5",
-                "-t",
-                "-e",
-                "yes",
-                "-f",
-                "ACTIVE,SSID,BSSID,FREQ,CHAN,RATE,SIGNAL,SECURITY",
-                "device",
-                "wifi",
-                "list",
-                "ifname",
-                &device,
-                "--rescan",
-                "no",
-            ],
-        )
-        .ok()
-        .and_then(|text| parse_wifi(&text))
-        .or_else(|| dbm.map(|_| Wifi::default()));
-        wifi.map(|w| Wifi { dbm, ..w })
-    } else {
-        None
-    };
-    Link {
-        address4: pick_addr(&addrs, false, v4.as_ref().and_then(|r| r.src)),
-        address6: pick_addr(&addrs, true, v6.as_ref().and_then(|r| r.src)),
-        gateway4: v4.as_ref().and_then(|r| r.gateway),
-        gateway6: v6.and_then(|r| r.gateway),
-        device,
-        kind,
-        speed_mbps,
-        wifi,
-    }
+pub struct Route {
+    pub device: String,
+    pub gateway: Option<IpAddr>,
+    pub src: Option<IpAddr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -890,24 +800,43 @@ pub struct Sample {
 
 #[derive(Default)]
 pub struct Traffic {
+    rate: crate::config::SampleRate,
+    retention: crate::config::History,
     device: String,
     prev: Option<(Instant, [u64; 2])>,
     series: VecDeque<Sample>,
     gap: bool,
 }
 
-const WINDOW: Duration = Duration::from_secs(60);
-const MIN_SPACING: Duration = Duration::from_secs(1);
-const MAX_SPACING: Duration = Duration::from_secs(3);
-
 impl Traffic {
-    pub fn sample(&mut self, device: &str) {
-        self.push(Instant::now(), device, counters(device));
+    pub fn dashboard() -> Self {
+        Self {
+            retention: crate::config::History::Long,
+            ..Self::default()
+        }
+    }
+
+    pub fn window(&self, now: Instant, range: crate::config::History) -> Vec<Sample> {
+        let span = Duration::from_secs(range.seconds());
+        let start = self
+            .series
+            .partition_point(|s| now.saturating_duration_since(s.at) > span);
+        self.series.range(start..).copied().collect()
+    }
+
+    pub fn set_rate(&mut self, rate: crate::config::SampleRate) {
+        if self.rate != rate {
+            self.prev = None;
+            self.gap = !self.series.is_empty();
+            self.rate = rate;
+        }
     }
 
     pub fn push(&mut self, now: Instant, device: &str, counters: Option<[u64; 2]>) {
         if device != self.device {
             *self = Self {
+                rate: self.rate,
+                retention: self.retention,
                 device: device.to_owned(),
                 ..Self::default()
             };
@@ -923,11 +852,12 @@ impl Traffic {
             return;
         };
         let elapsed = now.saturating_duration_since(then);
-        if elapsed < MIN_SPACING {
+        let step = self.rate.interval();
+        if elapsed < step {
             return;
         }
         self.prev = Some((now, current));
-        if current[0] < prior[0] || current[1] < prior[1] || elapsed > MAX_SPACING {
+        if current[0] < prior[0] || current[1] < prior[1] || elapsed > step * 3 {
             self.gap = !self.series.is_empty();
             return;
         }
@@ -942,11 +872,9 @@ impl Traffic {
     }
 
     fn prune(&mut self, now: Instant) {
-        while self
-            .series
-            .front()
-            .is_some_and(|s| now.saturating_duration_since(s.at) > WINDOW)
-        {
+        while self.series.front().is_some_and(|s| {
+            now.saturating_duration_since(s.at) > Duration::from_secs(self.retention.seconds())
+        }) {
             self.series.pop_front();
         }
         if let Some(first) = self.series.front_mut() {
@@ -959,7 +887,7 @@ impl Traffic {
     }
 
     pub fn latest(&self) -> Option<&Sample> {
-        self.series.back()
+        self.series.back().filter(|_| !self.gap)
     }
 }
 
@@ -1028,6 +956,7 @@ pub struct Checks {
     pub gateway: Probe<Ping>,
     pub dns_ms: Probe<f32>,
     pub internet_ms: Probe<f32>,
+    pub internet_target: Option<SocketAddr>,
     pub public_ip: Option<Probe<String>>,
     pub at: Instant,
 }
@@ -1039,6 +968,7 @@ pub enum Verdict {
     Offline(String),
 }
 
+#[cfg(any(test, not(windows)))]
 fn parse_ping(stdout: &str, stderr: &str) -> Probe<Ping> {
     let Some(summary) = stdout.lines().find(|l| l.contains("transmitted")) else {
         return Probe::Failed(first_line(stderr).unwrap_or("Ping unavailable").to_owned());
@@ -1091,17 +1021,25 @@ fn parse_ping(stdout: &str, stderr: &str) -> Probe<Ping> {
     }
 }
 
-fn ping_gateway(link: &Link) -> Probe<Ping> {
-    let target = match (link.gateway4, link.gateway6) {
-        (Some(gw), _) => gw.to_string(),
-        (None, Some(IpAddr::V6(gw))) if gw.is_unicast_link_local() => {
-            if !valid_ifname(&link.device) {
-                return Probe::Failed("No gateway".into());
-            }
-            format!("{gw}%{}", link.device)
+impl Link {
+    pub fn gateway_target(&self) -> Option<String> {
+        if let Some(gw) = self.gateway4 {
+            return Some(gw.to_string());
         }
-        (None, Some(gw)) => gw.to_string(),
-        (None, None) => return Probe::Failed("No gateway".into()),
+        let route = self.route6.as_ref()?;
+        match route.gateway? {
+            IpAddr::V6(gw) if gw.is_unicast_link_local() => {
+                valid_ifname(&route.device).then(|| format!("{gw}%{}", route.device))
+            }
+            gw => Some(gw.to_string()),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ping_gateway(link: &Link) -> Probe<Ping> {
+    let Some(target) = link.gateway_target() else {
+        return Probe::Failed("No gateway".into());
     };
     match exec(10, "ping", &["-n", "-c", "4", "-w", "6", &target]) {
         Ok(out) => parse_ping(&out.stdout, &out.stderr),
@@ -1109,9 +1047,10 @@ fn ping_gateway(link: &Link) -> Probe<Ping> {
     }
 }
 
+#[cfg(not(windows))]
 fn resolver() -> Probe<f32> {
     let start = Instant::now();
-    match exec(10, "getent", &["ahostsv4", "example.com"]) {
+    match exec(10, "getent", &["ahosts", "example.com"]) {
         Ok(out) if out.code == Some(0) && !out.stdout.trim().is_empty() => {
             Probe::Ok(start.elapsed().as_secs_f32() * 1000.)
         }
@@ -1144,16 +1083,37 @@ fn io_message(e: &io::Error) -> String {
     }
 }
 
-fn internet() -> Probe<f32> {
-    let mut last = String::from("No connection");
-    for ip in [[1, 1, 1, 1], [8, 8, 8, 8]] {
-        let start = Instant::now();
-        match TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), Duration::from_secs(3)) {
-            Ok(_) => return Probe::Ok(start.elapsed().as_secs_f32() * 1000.),
-            Err(e) => last = io_message(&e),
+fn internet_with(
+    link: &Link,
+    mut connect: impl FnMut(SocketAddr) -> Result<f32, String>,
+) -> (Probe<f32>, Option<SocketAddr>) {
+    let mut last = String::from("No network route");
+    let v6 = std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+    for target in [
+        link.has_ipv4
+            .then_some(SocketAddr::from(([1, 1, 1, 1], 443))),
+        link.route6.as_ref().map(|_| SocketAddr::from((v6, 443))),
+        link.has_ipv4
+            .then_some(SocketAddr::from(([8, 8, 8, 8], 443))),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match connect(target) {
+            Ok(ms) => return (Probe::Ok(ms), Some(target)),
+            Err(e) => last = e,
         }
     }
-    Probe::Failed(last)
+    (Probe::Failed(last), None)
+}
+
+fn internet(link: &Link) -> (Probe<f32>, Option<SocketAddr>) {
+    internet_with(link, |target| {
+        let start = Instant::now();
+        TcpStream::connect_timeout(&target, Duration::from_secs(3))
+            .map(|_| start.elapsed().as_secs_f32() * 1000.)
+            .map_err(|e| io_message(&e))
+    })
 }
 
 fn parse_public_ip(text: &str) -> Probe<String> {
@@ -1167,7 +1127,7 @@ fn public_ip() -> Probe<String> {
     match exec(
         10,
         "curl",
-        &["-fsS", "--max-time", "5", "https://api.ipify.org"],
+        &["-q", "-fsS", "--max-time", "5", "https://api.ipify.org"],
     )
     .and_then(|out| out.success("curl"))
     {
@@ -1186,12 +1146,16 @@ pub fn checks(link: &Link, public_ip: bool) -> Checks {
     thread::scope(|s| {
         let gateway = s.spawn(|| ping_gateway(link));
         let dns = s.spawn(resolver);
-        let net = s.spawn(internet);
+        let net = s.spawn(|| internet(link));
         let ip = public_ip.then(|| s.spawn(self::public_ip));
+        let (internet_ms, internet_target) = net
+            .join()
+            .unwrap_or_else(|_| (Probe::Failed("Check stopped unexpectedly".into()), None));
         Checks {
             gateway: joined(gateway),
             dns_ms: joined(dns),
-            internet_ms: joined(net),
+            internet_ms,
+            internet_target,
             public_ip: ip.map(joined),
             at: Instant::now(),
         }
@@ -1254,7 +1218,17 @@ fn curl_output(out: Result<Output, RunError>, allow_timeout: bool) -> Result<Str
     let out = out.map_err(|e| e.text("curl"))?;
     let partial = allow_timeout && out.code == Some(28) && !out.stdout.trim().is_empty();
     if out.code == Some(0) || partial {
-        Ok(out.stdout)
+        let (status, measurement) = out
+            .stdout
+            .trim()
+            .split_once(' ')
+            .ok_or("Speed test returned no HTTP status")?;
+        if !status.parse::<u16>().is_ok_and(|n| (200..300).contains(&n)) {
+            return Err(format!(
+                "Speed test did not get a successful HTTP response ({status})"
+            ));
+        }
+        Ok(measurement.to_owned())
     } else if out.code == Some(124) {
         Err("Speed test timed out".into())
     } else {
@@ -1262,18 +1236,17 @@ fn curl_output(out: Result<Output, RunError>, allow_timeout: bool) -> Result<Str
     }
 }
 
-fn parse_floats(text: &str) -> Vec<f64> {
-    text.split_whitespace()
-        .filter_map(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .collect()
+fn measurement_pair(text: &str) -> Option<(f64, f64)> {
+    let mut fields = text.split_whitespace();
+    let x = fields.next()?.parse::<f64>().ok()?;
+    let y = fields.next()?.parse::<f64>().ok()?;
+    (fields.next().is_none() && x.is_finite() && y.is_finite() && x >= 0. && y >= 0.)
+        .then_some((x, y))
 }
 
 fn latency_sample(text: &str) -> Option<f64> {
-    match parse_floats(text).as_slice() {
-        [start, pre] if start >= pre => Some((start - pre) * 1000.),
-        _ => None,
-    }
+    let (start, pre) = measurement_pair(text)?;
+    (start >= pre).then_some((start - pre) * 1000.)
 }
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
@@ -1287,30 +1260,32 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
 }
 
 fn throughput(text: &str, what: &str) -> Result<f32, String> {
-    parse_floats(text)
-        .first()
-        .filter(|v| **v > 0.)
-        .map(|v| (v * 8. / 1e6) as f32)
+    measurement_pair(text)
+        .filter(|(rate, bytes)| *rate > 0. && *bytes > 0.)
+        .map(|(rate, _)| (rate * 8. / 1e6) as f32)
+        .filter(|n| n.is_finite())
         .ok_or_else(|| format!("{what} test received no data"))
 }
 
-pub fn speed_test(progress: impl Fn(SpeedPhase) + Send) -> Result<Speed, String> {
-    progress(SpeedPhase::Latency);
+pub fn speed_test(progress: impl Fn(SpeedPhase) -> Result<(), String>) -> Result<Speed, String> {
     let ping_url = format!("{SPEED_HOST}/__down?bytes=0");
     let mut rtts = Vec::new();
     for _ in 0..5 {
+        progress(SpeedPhase::Latency)?;
         let text = curl_output(
             exec(
                 15,
                 "curl",
                 &[
+                    "-q",
+                    "--fail",
                     "-o",
-                    "/dev/null",
+                    NULL_OUTPUT,
                     "-sS",
                     "--max-time",
                     "10",
                     "-w",
-                    "%{time_starttransfer} %{time_pretransfer}",
+                    "%{http_code} %{time_starttransfer} %{time_pretransfer}",
                     &ping_url,
                 ],
             ),
@@ -1319,38 +1294,42 @@ pub fn speed_test(progress: impl Fn(SpeedPhase) + Send) -> Result<Speed, String>
         rtts.extend(latency_sample(&text));
     }
     let latency_ms = median(rtts).ok_or("Latency test returned no timings")? as f32;
-    progress(SpeedPhase::Download);
+    progress(SpeedPhase::Download)?;
     let text = curl_output(
         exec(
             20,
             "curl",
             &[
+                "-q",
+                "--fail",
                 "-o",
-                "/dev/null",
+                NULL_OUTPUT,
                 "-sS",
                 "--max-time",
                 "15",
                 "-w",
-                "%{speed_download}",
+                "%{http_code} %{speed_download} %{size_download}",
                 &format!("{SPEED_HOST}/__down?bytes=50000000"),
             ],
         ),
         true,
     )?;
     let down_mbps = throughput(&text, "Download")?;
-    progress(SpeedPhase::Upload);
+    progress(SpeedPhase::Upload)?;
     let text = curl_output(
         exec_with_zeros(
             20,
             "curl",
             &[
+                "-q",
+                "--fail",
                 "-o",
-                "/dev/null",
+                NULL_OUTPUT,
                 "-sS",
                 "--max-time",
                 "15",
                 "-w",
-                "%{speed_upload}",
+                "%{http_code} %{speed_upload} %{size_upload}",
                 "--data-binary",
                 "@-",
                 &format!("{SPEED_HOST}/__up"),
@@ -1366,8 +1345,3 @@ pub fn speed_test(progress: impl Fn(SpeedPhase) + Send) -> Result<Speed, String>
         latency_ms,
     })
 }
-
-pub mod teaming;
-
-#[cfg(test)]
-mod tests;

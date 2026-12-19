@@ -7,6 +7,9 @@ use std::sync::Arc;
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
+const fn from_rgb([r, g, b]: [u8; 3]) -> Color32 {
+    rgb(r, g, b)
+}
 pub const fn white(alpha: u8) -> Color32 {
     Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
 }
@@ -27,19 +30,19 @@ pub const GRID: Color32 = white(10);
 
 pub const TEXT: Color32 = rgb(237, 238, 240);
 pub const TEXT_2: Color32 = rgb(161, 164, 173);
-pub const TEXT_3: Color32 = rgb(110, 114, 123);
+pub const TEXT_3: Color32 = from_rgb(crate::icon::CHECKING);
 pub const TEXT_DISABLED: Color32 = rgb(75, 78, 86);
 
-pub const ACCENT: Color32 = rgb(110, 106, 224);
+pub const ACCENT: Color32 = from_rgb(crate::icon::ACCENT);
 pub const ACCENT_HOVER: Color32 = rgb(124, 120, 234);
 pub const ACCENT_PRESSED: Color32 = rgb(97, 93, 208);
 pub const ACCENT_TEXT: Color32 = rgb(176, 173, 255);
 pub const ACCENT_SUBTLE: Color32 = Color32::from_rgba_premultiplied(15, 15, 31, 36);
 pub const FOCUS: Color32 = Color32::from_rgba_premultiplied(60, 58, 123, 140);
 
-pub const SUCCESS: Color32 = rgb(76, 183, 130);
-pub const WARNING: Color32 = rgb(226, 179, 64);
-pub const DANGER: Color32 = rgb(229, 72, 77);
+pub const SUCCESS: Color32 = from_rgb(crate::icon::ONLINE);
+pub const WARNING: Color32 = from_rgb(crate::icon::DEGRADED);
+pub const DANGER: Color32 = from_rgb(crate::icon::OFFLINE);
 pub const DANGER_HOVER: Color32 = rgb(238, 94, 99);
 
 pub const SERIES_DOWN: Color32 = rgb(142, 138, 247);
@@ -49,7 +52,7 @@ pub const SIDEBAR_W: f32 = 240.;
 pub const ROW_H: f32 = 28.;
 pub const TOPBAR_H: f32 = 48.;
 pub const STATUSBAR_H: f32 = 30.;
-pub const CONTENT_MAX_W: f32 = 880.;
+pub const CONTENT_MAX_W: f32 = 1440.;
 
 pub const R_SM: u8 = 4;
 pub const R_MD: u8 = 6;
@@ -154,6 +157,7 @@ fn widget(bg: Color32, stroke: Color32, fg: Color32) -> WidgetVisuals {
 }
 
 pub fn install(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
     ctx.set_fonts(fonts());
     let mut v = Visuals::dark();
     v.override_text_color = None;

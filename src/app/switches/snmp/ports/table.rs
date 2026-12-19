@@ -1,0 +1,623 @@
+use super::*;
+use std::cmp::Ordering;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Sort {
+    #[default]
+    Index,
+    Jack,
+    Label,
+    State,
+    Speed,
+    Vlan,
+    In,
+    Out,
+    Errors,
+    Drops,
+    Mode,
+    Tagged,
+    Lacp,
+    Group,
+}
+
+use Sort::*;
+
+fn alias(r: &Reading) -> &str {
+    r.last.as_ref().map_or("", |p| {
+        if p.alias.is_empty() {
+            p.label()
+        } else {
+            &p.alias
+        }
+    })
+}
+
+fn jack(r: &Reading) -> Option<u32> {
+    let p = r.last.as_ref().filter(|p| physical(p))?;
+    identifier(p.label())
+}
+
+fn vlan(r: &Reading) -> Option<u16> {
+    live(r)?.details.pvid
+}
+
+fn totals(r: &Reading, sort: Sort) -> Option<u64> {
+    let p = live(r)?;
+    let values = if sort == Errors { p.errors } else { p.discards };
+    Some(u64::from(values[0]?) + u64::from(values[1]?))
+}
+
+fn compare(a: &Reading, b: &Reading, sort: Sort, reverse: bool) -> Ordering {
+    // Missing measurements sort last in either direction.
+    fn measured<T: PartialOrd>(a: Option<T>, b: Option<T>, reverse: bool) -> Ordering {
+        match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, _) => Ordering::Greater,
+            (_, None) => Ordering::Less,
+            (Some(a), Some(b)) => {
+                let order = a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+                if reverse { order.reverse() } else { order }
+            }
+        }
+    }
+    let order = match sort {
+        Index => measured(Some(a.index), Some(b.index), reverse),
+        Jack => measured(jack(a), jack(b), reverse),
+        Label => measured(
+            Some(alias(a).to_lowercase()),
+            Some(alias(b).to_lowercase()),
+            reverse,
+        ),
+        State => measured(Some(state_text(a)), Some(state_text(b)), reverse),
+        Speed => measured(link_speed(a), link_speed(b), reverse),
+        Vlan => measured(vlan(a), vlan(b), reverse),
+        Mode => measured(
+            live(a).and_then(|p| p.details.mode()),
+            live(b).and_then(|p| p.details.mode()),
+            reverse,
+        ),
+        Tagged => measured(
+            live(a).map(|p| &p.details.vlans.tagged),
+            live(b).map(|p| &p.details.vlans.tagged),
+            reverse,
+        ),
+        Lacp => measured(
+            live(a).and_then(Port::aggregation),
+            live(b).and_then(Port::aggregation),
+            reverse,
+        ),
+        Group => measured(
+            live(a).and_then(Port::lag_index),
+            live(b).and_then(Port::lag_index),
+            reverse,
+        ),
+        In => measured(rate(a, 0), rate(b, 0), reverse),
+        Out => measured(rate(a, 1), rate(b, 1), reverse),
+        Errors | Drops => measured(totals(a, sort), totals(b, sort), reverse),
+    };
+    order.then_with(|| a.index.cmp(&b.index))
+}
+
+fn cell(ui: &Ui, r: Rect, value: &str, col: Color32, numeric: bool, header: bool) {
+    let f = if header {
+        font(11.5, Weight::Medium)
+    } else if numeric {
+        mono(11.5)
+    } else {
+        font(12.5, Weight::Medium)
+    };
+    let galley = ui.fonts(|fonts| {
+        let mut job = egui::text::LayoutJob::simple_singleline(value.to_owned(), f, col);
+        job.wrap.max_width = (r.width() - 9.).max(1.);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        fonts.layout_job(job)
+    });
+    let x = if numeric {
+        r.right() - 5. - galley.size().x
+    } else {
+        r.left() + 4.
+    };
+    ui.painter_at(r)
+        .galley(pos2(x, r.center().y - galley.size().y * 0.5), galley, col);
+}
+
+fn counter(r: &Reading, key: Sort) -> String {
+    totals(r, key).map_or_else(
+        || "—".into(),
+        |total| match total {
+            1_000_000_000.. => format!("{:.1}G", total as f64 / 1e9),
+            1_000_000.. => format!("{:.1}M", total as f64 / 1e6),
+            100_000.. => format!("{:.0}k", total as f64 / 1e3),
+            _ => total.to_string(),
+        },
+    )
+}
+
+const COLUMNS: [(Sort, &str, f32); 10] = [
+    (Jack, "Port", 51.),
+    (Index, "ifIndex", 83.),
+    (Label, "Name", 99.),
+    (State, "State", 85.),
+    (Speed, "Link", 82.),
+    (Vlan, "PVID", 60.),
+    (In, "In", 96.),
+    (Out, "Out", 96.),
+    (Errors, "Errors", 65.),
+    (Drops, "Drops", 60.),
+];
+
+const SWITCHING: [(Sort, &str, f32); 10] = [
+    COLUMNS[0],
+    COLUMNS[1],
+    COLUMNS[2],
+    COLUMNS[3],
+    COLUMNS[4],
+    (Vlan, "PVID", 56.),
+    (Mode, "Mode", 68.),
+    (Tagged, "Tagged", 94.),
+    (Lacp, "LACP / LAG", 105.),
+    (Group, "Group", 77.),
+];
+const BREAK: usize = 5;
+
+fn width_of(cols: &[(Sort, &str, f32)]) -> f32 {
+    cols.iter().map(|c| c.2).sum()
+}
+
+fn compact(width: f32) -> bool {
+    width < width_of(&COLUMNS).max(width_of(&SWITCHING)) + 30.
+}
+
+// Share column positions between the header, click targets and all data rows.
+// In compact mode the second line carries the VLAN and traffic measurements.
+fn columns(rect: Rect, switching: bool) -> impl Iterator<Item = (Sort, &'static str, Rect)> {
+    let cols = if switching { SWITCHING } else { COLUMNS };
+    let narrow = compact(rect.width());
+    let first = if narrow { &cols[..BREAK] } else { &cols[..] };
+    let label_extra = rect.width() - width_of(first);
+    let rate_extra = (rect.width() - width_of(&cols[BREAK..])) / 2.;
+    let height = if narrow {
+        rect.height() / 2.
+    } else {
+        rect.height()
+    };
+    let mut corner = rect.min;
+    cols.into_iter()
+        .enumerate()
+        .map(move |(i, (key, title, mut width))| {
+            if narrow && i == BREAK {
+                corner = rect.left_center();
+            }
+            match key {
+                Label => width += label_extra,
+                In | Out if narrow => width += rate_extra,
+                Tagged if narrow => width += rate_extra * 2.,
+                _ => {}
+            }
+            let cell = Rect::from_min_size(corner, vec2(width, height));
+            corner.x += width;
+            (key, title, cell)
+        })
+}
+
+fn row(ui: &Ui, rect: Rect, r: &Reading, switching: bool) {
+    let state = LinkState::from(r);
+    for (key, _, bounds) in columns(rect, switching) {
+        let mut col = TEXT_2;
+        let text = match key {
+            Index => r.index.to_string(),
+            Jack => {
+                col = TEXT;
+                jack(r).map_or_else(|| "—".into(), |number| number.to_string())
+            }
+            Label => {
+                col = TEXT;
+                let label = alias(r);
+                if label.is_empty() {
+                    "—".into()
+                } else {
+                    label.into()
+                }
+            }
+            State => {
+                col = state.color();
+                state_text(r).into()
+            }
+            Speed => link_speed(r).map_or_else(|| "—".into(), speed_text),
+            Vlan => vlan(r).map_or_else(|| "—".into(), |v| v.to_string()),
+            Mode => live(r).and_then(|p| p.details.mode()).unwrap_or("—").into(),
+            Tagged => live(r).map_or_else(
+                || "—".into(),
+                |p| {
+                    if p.details.vlans.all_reported() {
+                        col = ACCENT_TEXT;
+                    }
+                    tagged(p)
+                },
+            ),
+            Group => live(r)
+                .and_then(Port::lag_index)
+                .map_or_else(|| "—".into(), |g| g.to_string()),
+            Lacp => live(r)
+                .and_then(|p| {
+                    let lag = p.details.lag;
+                    if p.lacp_forwarding() {
+                        col = SUCCESS;
+                    } else if lag.lacp()
+                        || lag.notice.is_some_and(LagNotice::conflict)
+                        || lag.inactive
+                    {
+                        col = WARNING;
+                    }
+                    p.aggregation()
+                })
+                .unwrap_or("—")
+                .into(),
+            In | Out => {
+                let i = usize::from(key == Out);
+                rate(r, i).map_or_else(
+                    || "—".into(),
+                    |value| {
+                        if value > 0. {
+                            col = [SERIES_DOWN, SERIES_UP][i];
+                        }
+                        format_rate(value)
+                    },
+                )
+            }
+            Errors | Drops => {
+                if let Some(d) = &r.delta {
+                    let values = if key == Errors { d.errors } else { d.discards };
+                    if values.iter().flatten().any(|v| *v > 0) {
+                        col = WARNING;
+                    }
+                }
+                counter(r, key)
+            }
+        };
+        cell(
+            ui,
+            bounds,
+            &text,
+            col,
+            !matches!(key, Label | State | Mode | Tagged | Lacp),
+            false,
+        );
+    }
+}
+
+impl View {
+    fn headers(&mut self, ui: &mut Ui, width: f32) {
+        let height = if compact(width) { 52. } else { 28. };
+        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        for (key, caption, rect) in columns(area, self.switching) {
+            let resp = ui.interact(rect, ui.id().with(("sort", key)), Sense::click());
+            let heading = if self.sort == key {
+                format!("{caption} {}", if self.reverse { "↓" } else { "↑" })
+            } else {
+                caption.to_owned()
+            };
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(rect, 3, HOVER);
+            }
+            cell(
+                ui,
+                rect,
+                &heading,
+                if self.sort == key {
+                    ACCENT_TEXT
+                } else {
+                    TEXT_2
+                },
+                !matches!(key, Label | State | Mode | Tagged | Lacp),
+                true,
+            );
+            if resp.clicked() {
+                self.reverse = if self.sort == key {
+                    !self.reverse
+                } else {
+                    matches!(key, In | Out | Errors | Drops | Speed)
+                };
+                self.sort = key;
+            }
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("Sort by {heading}"),
+                )
+            });
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(match key {
+                    Mode => "Observed VLAN membership. A PVID alone is inconclusive.",
+                    Tagged => "Highlighted trunks carry all reported VLANs, including native.",
+                    Lacp => "LAG requires at least two physical members. LACP also requires protocol activity.",
+                    Group => "The aggregate interface index, shared by the group and its members",
+                    Vlan => "Port VLAN ID, when mapped by the bridge",
+                    Errors => "Total inbound and outbound errors",
+                    Drops => "Total inbound and outbound discards",
+                    Label => "Interface alias or name",
+                    Jack => "Number at the end of the physical interface name",
+                    Index => "SNMP interface index",
+                    _ => caption,
+                });
+        }
+    }
+
+    fn vlan_picker(&mut self, ui: &mut Ui, state: &Status) {
+        let mut vlans = std::collections::BTreeSet::new();
+        vlans.extend(state.device.vlans.keys().copied());
+        vlans.extend(state.ports.iter().filter_map(vlan));
+        let caption = |id: u16| {
+            let name = state.device.vlans.get(&id).filter(|s| !s.is_empty());
+            name.map_or_else(
+                || format!("VLAN {id}"),
+                |s| format!("{id} · {}", s.chars().take(36).collect::<String>()),
+            )
+        };
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("vlan-filter")
+                .width(180.)
+                .selected_text(self.vlan_choice.map_or_else(|| "All VLANs".into(), caption))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.vlan_choice, None, "All VLANs");
+                    for id in &vlans {
+                        ui.selectable_value(&mut self.vlan_choice, Some(*id), caption(*id));
+                    }
+                });
+            let mut trunks = 0;
+            let mut forwarding = 0;
+            let mut waiting = 0;
+            let mut tagged = 0;
+            let mut untagged = 0;
+            let mut ingress = 0;
+            for p in state.ports.iter().filter_map(live).filter(|p| physical(p)) {
+                trunks += usize::from(p.details.mode() == Some("Trunk"));
+                if p.lacp_forwarding() {
+                    forwarding += 1;
+                } else if p.details.lag.lacp() {
+                    waiting += 1;
+                }
+                match self.vlan_choice.and_then(|id| mark(p, id)) {
+                    Some(Mark::Tagged) => tagged += 1,
+                    Some(Mark::Untagged) => untagged += 1,
+                    Some(Mark::Ingress) => ingress += 1,
+                    None => {}
+                }
+            }
+            if self.vlan_choice.is_some() {
+                for (marker, count, title) in [
+                    (Mark::Tagged, tagged, "tagged"),
+                    (Mark::Untagged, untagged, "untagged"),
+                    (Mark::Ingress, ingress, "PVID only"),
+                ] {
+                    if marker == Mark::Ingress && count == 0 {
+                        continue;
+                    }
+                    faceplate::legend(ui, marker);
+                    label(
+                        ui,
+                        text(
+                            format!("{count} {title}"),
+                            12.,
+                            Weight::Medium,
+                            marker.color(),
+                        ),
+                    );
+                }
+            } else {
+                let (mark, _) = ui.allocate_exact_size(vec2(13., 13.), Sense::hover());
+                ui.painter().hline(
+                    mark.x_range(),
+                    mark.center().y,
+                    Stroke::new(2_f32, ACCENT_TEXT),
+                );
+                label(
+                    ui,
+                    text(format!("{trunks} trunks"), 12., Weight::Medium, ACCENT_TEXT),
+                );
+                if forwarding > 0 {
+                    pill(ui, &format!("{forwarding} LACP forwarding"), SUCCESS, true);
+                }
+                if waiting > 0 {
+                    pill(
+                        ui,
+                        &format!("{waiting} LACP waiting or down"),
+                        WARNING,
+                        true,
+                    );
+                }
+                description(ui, &format!("{} VLANs reported", vlans.len()));
+            }
+        });
+        if state.device.vlans.is_empty() {
+            description(
+                ui,
+                "The switch did not return VLAN membership. Check read access to Q-BRIDGE-MIB and BRIDGE-MIB.",
+            );
+        }
+    }
+
+    pub(super) fn table(&mut self, ui: &mut Ui, state: &Status) {
+        ui.add_space(6.);
+        let search = |ui: &mut Ui, field: &mut String| {
+            label(ui, text("Interfaces", 15., Weight::Semibold, TEXT));
+            ui.add_sized(
+                vec2(207., 28.),
+                egui::TextEdit::singleline(field)
+                    .hint_text("Name, VLAN, LAG or LACP")
+                    .margin(Margin::symmetric(8, 5))
+                    .font(font(12.5, Weight::Regular)),
+            );
+        };
+        if self.switching {
+            self.vlan_picker(ui, state);
+        }
+        let separate = ui.available_width() < if self.switching { 875. } else { 680. };
+        if separate {
+            ui.horizontal(|ui| search(ui, &mut self.search));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !separate {
+                search(ui, &mut self.search);
+            }
+            widgets::segmented(
+                ui,
+                &mut self.filter,
+                if self.switching {
+                    &[
+                        (Filter::All, "All"),
+                        (Filter::Trunk, "Trunks"),
+                        (Filter::AllVlans, "All reported"),
+                        (Filter::Access, "Access"),
+                        (Filter::Lag, "LAG"),
+                        (Filter::Lacp, "LACP"),
+                        (Filter::Slots, "Slots"),
+                        (Filter::Issues, "Issues"),
+                    ]
+                } else {
+                    &[
+                        (Filter::All, "All"),
+                        (Filter::Up, "Up"),
+                        (Filter::Down, "Down"),
+                        (Filter::Disabled, "Disabled"),
+                        (Filter::Issues, "Issues"),
+                    ]
+                },
+            );
+            if (!self.search.is_empty()
+                || self.filter != Filter::All
+                || self.vlan_choice.is_some()
+                || !self.unifi.highlight.is_empty())
+                && Button::ghost("Clear").size(Size::Small).show(ui).clicked()
+            {
+                self.search.clear();
+                self.unifi.highlight.clear();
+                self.vlan_choice = None;
+                self.filter = Filter::All;
+            }
+        });
+        let query = self.search.trim().to_lowercase();
+        let mut rows: Vec<_> = state
+            .ports
+            .iter()
+            .filter(|p| self.matches(p, &query))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            label(
+                ui,
+                text(
+                    format!("{} of {} interfaces", rows.len(), state.ports.len()),
+                    12.,
+                    Weight::Medium,
+                    TEXT_2,
+                ),
+            );
+            let note = if self.filter == Filter::AllVlans {
+                "All reported VLANs are present. Check Allow All in the controller."
+            } else if self.switching {
+                "Group shows the aggregate ifIndex. A dash means unknown."
+            } else {
+                "In / Out are switch rates. Errors and drops are totals."
+            };
+            ui.add(egui::Label::new(text(note, 12., Weight::Regular, TEXT_2)).wrap());
+        });
+        if rows.is_empty() {
+            description(
+                ui,
+                "No matching interfaces. Clear the search or choose All.",
+            );
+            return;
+        }
+        let table_width = ui.available_width();
+        Frame::new()
+            .fill(RAISED)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(R_LG)
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                let visible = (table_width - 18.).max(1.);
+                ui.set_width(visible);
+                let width = visible
+                    .max(width_of(&COLUMNS[..BREAK]))
+                    .max(width_of(&COLUMNS[BREAK..]));
+                let row_height = if compact(width) { 52. } else { 32. };
+                ScrollArea::horizontal()
+                    .id_salt("switch-rows")
+                    .max_width(visible)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        self.headers(ui, width);
+                        rows.sort_by(|a, b| compare(a, b, self.sort, self.reverse));
+                        for r in rows {
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(width, row_height), Sense::hover());
+                            let resp =
+                                ui.interact(rect, ui.id().with(("if", r.index)), Sense::click());
+                            let selected = self.selected == Some(r.index);
+                            if resp.clicked() {
+                                self.select(r.index, true);
+                            }
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    selected,
+                                    tooltip(r),
+                                )
+                            });
+                            if ui.is_rect_visible(rect) {
+                                if selected || resp.hovered() || resp.has_focus() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        3,
+                                        if selected { tint(ACCENT, 39) } else { HOVER },
+                                    );
+                                }
+                                ui.painter().hline(
+                                    rect.x_range(),
+                                    rect.top(),
+                                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                );
+                                if loss(r) {
+                                    ui.painter().vline(
+                                        rect.left(),
+                                        rect.shrink(6.).y_range(),
+                                        Stroke::new(2.0_f32, WARNING),
+                                    );
+                                }
+                                row(ui, rect, r, self.switching);
+                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tooltip(r));
+                            }
+                        }
+                    });
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_measurement_fits_in_the_header_and_all_compact_rows() {
+        for (w, switching) in (400..=1550).flat_map(|w| [(w, false), (w, true)]) {
+            let width = w as f32;
+            let rect = Rect::from_min_size(pos2(270., 300.), vec2(width, 56.));
+            let cells = columns(rect, switching).collect::<Vec<_>>();
+            assert_eq!(cells.len(), 10);
+            for (i, (_, _, current)) in cells.iter().enumerate() {
+                assert!(rect.expand(0.01).contains_rect(*current), "{w} {current:?}");
+                assert!(current.width() >= 47.);
+                assert!(current.height() >= 26.);
+                for (_, _, earlier) in &cells[..i] {
+                    assert!(!current.shrink(0.1).intersects(*earlier));
+                }
+            }
+        }
+    }
+}

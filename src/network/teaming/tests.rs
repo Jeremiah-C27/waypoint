@@ -27,7 +27,7 @@ Active Aggregator Info:
 \tNumber of ports: 1
 \tActor Key: 9
 \tPartner Key: 1
-\tPartner Mac Address: 00:00:00:00:00:00
+\tPartner Mac Address: 02:00:00:00:00:aa
 
 Slave Interface: eth1
 MII Status: up
@@ -43,7 +43,7 @@ details actor lacp pdu:
     port state: 61
 details partner lacp pdu:
     system priority: 65535
-    port state: 1
+    port state: 61
 
 Slave Interface: eth2
 MII Status: up
@@ -53,6 +53,10 @@ Link Failure Count: 0
 Permanent HW addr: 52:54:00:12:34:57
 Slave queue ID: 0
 Aggregator ID: 2
+details actor lacp pdu:
+    port state: 61
+details partner lacp pdu:
+    port state: 61
 ";
 
 const AB_PROC: &str = "Ethernet Channel Bonding Driver: v6.8.0
@@ -228,7 +232,7 @@ fn options_tolerate_numeric_and_missing_values() {
 fn proc_parser_reads_lacp_aggregates() {
     let k = parse_proc(LACP_PROC);
     assert_eq!(k.mode, Some(Mode::Lacp));
-    assert!(k.up);
+    assert_eq!(k.up, Some(true));
     assert_eq!(k.aggregator, Some(1));
     assert_eq!(k.lacp_rate.as_deref(), Some("fast"));
     assert_eq!(k.hash.as_deref(), Some("layer3+4"));
@@ -276,6 +280,24 @@ fn adapters_list_managed_ethernet_with_team_and_route_flags() {
     let free: Vec<&str> = s.free().map(|a| a.device.as_str()).collect();
     assert_eq!(free, ["eth0", "eth3"]);
     assert_eq!(s.adapters[3].sys.speed, Some(1000));
+}
+
+#[test]
+fn lacp_must_have_a_negotiated_partner_before_counting_the_link() {
+    let mut input = raw();
+    let original = LACP_PROC.replace("02:00:00:00:00:aa", "00:00:00:00:00:00");
+    for proc in [
+        original,
+        LACP_PROC.replace("port state: 61", "port state: 1"),
+        LACP_PROC.replace("port state: 61", "port state: 125"),
+        LACP_PROC.replace("port state: 61", "port state: 189"),
+        LACP_PROC.replace("port state: 61", "port state: 13"),
+    ] {
+        input.kernel.insert("bond0".into(), parse_proc(&proc));
+        let team = assemble(&input).teams.remove(0);
+        assert_eq!(team.capacity(), None, "{proc}");
+        assert_ne!(team.health(), Health::Up);
+    }
 }
 
 #[test]
@@ -425,7 +447,7 @@ fn validation_rejects_bad_specs() {
 #[test]
 fn manual_addresses_are_validated() {
     let manual = |a: &str, g: Option<&str>, d: &[&str]| Ipv4::Manual {
-        address: a.into(),
+        addresses: vec![a.into()],
         gateway: g.map(Into::into),
         dns: d.iter().map(|x| (*x).to_owned()).collect(),
     };
@@ -470,7 +492,7 @@ fn manual_addresses_are_validated() {
 fn ipv4_settings_map_to_nmcli_arguments() {
     assert_eq!(
         Ipv4::Manual {
-            address: "10.9.0.1/24".into(),
+            addresses: vec!["10.9.0.1/24".into()],
             gateway: None,
             dns: vec!["1.1.1.1".into(), "9.9.9.9".into()],
         }
@@ -514,7 +536,7 @@ fn ipv4_reads_manual_settings_from_nmcli_fields() {
     assert_eq!(
         Ipv4::from_fields(&f),
         Ipv4::Manual {
-            address: "10.9.0.1/24".into(),
+            addresses: vec!["10.9.0.1/24".into(), "10.9.0.2/24".into()],
             gateway: None,
             dns: vec!["1.1.1.1".into(), "9.9.9.9".into()],
         }
@@ -604,7 +626,7 @@ fn real_networkmanager_bond_lifecycle() {
     let mut options = Options::new(Mode::ActiveBackup);
     options.primary = Some(devs[0].clone());
     let ipv4 = Ipv4::Manual {
-        address: "10.231.0.1/24".into(),
+        addresses: vec!["10.231.0.1/24".into()],
         gateway: None,
         dns: vec!["10.231.0.53".into()],
     };
@@ -642,7 +664,7 @@ fn real_networkmanager_bond_lifecycle() {
     let mut lacp = Options::new(Mode::Lacp);
     lacp.lacp_rate = LacpRate::Fast;
     lacp.hash = Hash::Layer34;
-    done(update(&uuid, &lacp, Some(&Ipv4::Disabled)));
+    done(update(&uuid, &lacp, Some(&Ipv4::Disabled), None));
     let s = wait_until("the team to switch to LACP with both members", |s| {
         s.team("wpbond0").is_some_and(|t| {
             t.kernel.as_ref().and_then(|k| k.mode) == Some(Mode::Lacp)
@@ -677,7 +699,7 @@ fn real_networkmanager_bond_lifecycle() {
 #[test]
 fn manual_addresses_reject_network_broadcast_and_off_subnet_gateways() {
     let manual = |a: &str, g: Option<&str>| Ipv4::Manual {
-        address: a.into(),
+        addresses: vec![a.into()],
         gateway: g.map(Into::into),
         dns: Vec::new(),
     };
@@ -697,7 +719,7 @@ fn manual_addresses_reject_network_broadcast_and_off_subnet_gateways() {
             .is_err()
     );
     let v6dns = Ipv4::Manual {
-        address: "10.1.0.2/24".into(),
+        addresses: vec!["10.1.0.2/24".into()],
         gateway: None,
         dns: vec!["2606:4700::1111".into()],
     };
@@ -888,7 +910,7 @@ fn real_networkmanager_profile_lifecycle() {
     assert_eq!(t.ipv4, Ipv4::Disabled);
     let mut ab = t.options.clone();
     ab.primary = Some(devs[1].clone());
-    let o = update(&uuid, &ab, None);
+    let o = update(&uuid, &ab, None, None);
     let kept = snapshot()
         .unwrap()
         .team(&uuid)
@@ -910,15 +932,53 @@ fn real_networkmanager_profile_lifecycle() {
     let mut lacp = Options::new(Mode::Lacp);
     lacp.lacp_rate = LacpRate::Fast;
     let manual = Ipv4::Manual {
-        address: "10.231.1.1/24".into(),
+        addresses: vec!["10.231.1.1/24".into(), "10.231.1.2/24".into()],
         gateway: Some("10.231.1.254".into()),
         dns: vec!["10.231.1.53".into()],
     };
-    done(update(&uuid, &lacp, Some(&manual)));
+    done(update(&uuid, &lacp, Some(&manual), None));
     let t = snapshot().unwrap().team(&uuid).cloned().unwrap();
     assert_eq!(t.options.mode, Mode::Lacp);
     assert_eq!(t.options.lacp_rate, LacpRate::Fast);
     assert_eq!(t.ipv4, manual);
+    let mut edited = manual.clone();
+    if let Ipv4::Manual { dns, .. } = &mut edited {
+        dns.push("10.231.1.54".into());
+    }
+    let original = Some((&t.options, &t.ipv4));
+    done(update(&uuid, &t.options, Some(&edited), original));
+    let raw = nm(&["-g", "ipv4.addresses", "connection", "show", "uuid", &uuid]);
+    assert!(
+        raw.contains("10.231.1.1/24") && raw.contains("10.231.1.2/24"),
+        "{raw}"
+    );
+    assert!(matches!(
+        update(&uuid, &t.options, Some(&manual), original),
+        Outcome::Failed(_)
+    ));
+    assert_eq!(snapshot().unwrap().team(&uuid).unwrap().ipv4, edited);
+    let mac_port = parse_added(&nm(&[
+        "connection",
+        "add",
+        "type",
+        "ethernet",
+        "con-name",
+        "Waypoint MAC port",
+        "ifname",
+        "*",
+        "master",
+        &uuid,
+        "slave-type",
+        "bond",
+        "connection.autoconnect",
+        "no",
+        "802-3-ethernet.mac-address",
+        "02:00:00:00:00:49",
+    ]))
+    .unwrap();
+    let s = snapshot().unwrap();
+    assert!(!s.orphans.iter().any(|o| o.uuid == mac_port));
+    delete(&mac_port).unwrap();
     let six = nm(&[
         "-t",
         "-e",
@@ -968,4 +1028,400 @@ fn real_networkmanager_create_rolls_back() {
     }
     let left = nm(&["-t", "-f", "NAME", "connection", "show"]);
     assert!(!left.contains("Waypoint rollback"), "{left}");
+}
+
+#[test]
+fn live_controller_with_unbound_port_is_not_orphaned() {
+    let mut r = raw();
+    let row = r.connections.iter_mut().find(|c| c.uuid == PORT1).unwrap();
+    row.device = None;
+    row.active = false;
+    r.details.insert(
+        PORT1.into(),
+        fields(&[
+            ("connection.master", BOND),
+            ("connection.slave-type", "bond"),
+            ("802-3-ethernet.mac-address", "52:54:00:00:00:03"),
+        ]),
+    );
+    let s = assemble(&r);
+    assert!(s.team(BOND).is_some());
+    assert!(
+        !s.orphans.iter().any(|p| p.uuid == PORT1),
+        "present controller, orphans = {:?}",
+        s.orphans
+    );
+}
+
+#[test]
+fn dns_only_edit_preserves_secondary_address() {
+    let f = fields(&[
+        ("ipv4.method", "manual"),
+        ("ipv4.addresses", "192.0.2.5/24, 192.0.2.6/24"),
+    ]);
+    let before = Ipv4::from_fields(&f);
+    let mut ip = before.clone();
+    if let Ipv4::Manual { dns, .. } = &mut ip {
+        dns.push("192.0.2.53".into())
+    }
+    assert_eq!(ip.changes_from(&before), ["ipv4.dns", "192.0.2.53"]);
+    assert!(
+        ip.args().join(" ").contains("192.0.2.6/24"),
+        "emitted {:?}",
+        ip.args()
+    );
+}
+
+#[test]
+fn mismatched_mac_is_not_restorable() {
+    let mut s = assemble(&raw());
+    s.standalone = vec![Standalone {
+        uuid: WIRED.into(),
+        interface: Some("eth3".into()),
+        mac: Some("52:54:00:00:00:04".into()),
+    }];
+    assert!(!s.restorable("eth3"));
+}
+
+#[test]
+fn gateway_excludes_network_and_broadcast() {
+    for gateway in ["192.0.2.255", "192.0.2.0"] {
+        let m = Ipv4::Manual {
+            addresses: vec!["192.0.2.1/24".into()],
+            gateway: Some(gateway.into()),
+            dns: vec![],
+        };
+        assert!(m.validate().is_err(), "accepted {gateway}");
+    }
+}
+
+#[test]
+fn bond_requires_carrier_even_with_a_linked_lacp_member() {
+    let mut r = raw();
+    let k = r.kernel.get_mut("bond0").unwrap();
+    k.up = Some(false);
+    let t = assemble(&r).teams.remove(0);
+    assert_eq!(t.health(), Health::Down);
+    assert_eq!(t.capacity(), None);
+    assert!(!t.members.iter().any(|m| t.carrying(m)));
+}
+
+#[test]
+fn incomplete_kernel_data_is_not_reported_as_a_carrier_failure() {
+    let mut r = raw();
+    r.kernel.get_mut("bond0").unwrap().up = None;
+    let t = assemble(&r).teams.remove(0);
+    assert_eq!(t.health(), Health::Active);
+    assert_eq!(t.capacity(), None);
+}
+
+#[test]
+fn every_manual_address_is_validated_and_a_gateway_can_use_the_second_subnet() {
+    let mut m = Ipv4::Manual {
+        addresses: vec!["192.0.2.4/24".into(), "198.51.100.4/24".into()],
+        gateway: Some("198.51.100.1".into()),
+        dns: vec![],
+    };
+    assert_eq!(m.validate(), Ok(()));
+    if let Ipv4::Manual { addresses, .. } = &mut m {
+        addresses.push("10.0.0.256/24".into());
+    }
+    assert!(m.validate().is_err());
+}
+
+#[test]
+#[ignore = "needs a disposable NetworkManager with virtual Ethernet pairs and no LACP partner"]
+fn real_networkmanager_no_carrier() {
+    let devs = team_devices();
+    let options = Options::parse("mode=802.3ad,miimon=100,min_links=2,lacp_rate=fast");
+    done(create(&Spec {
+        name: "Waypoint minimum links".into(),
+        interface: "wpbond6".into(),
+        members: devs[..2].to_vec(),
+        ipv4: Ipv4::Disabled,
+        options,
+    }));
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let t = snapshot().unwrap().team("wpbond6").unwrap().clone();
+    let carrier = std::fs::read_to_string("/sys/class/net/wpbond6/carrier").unwrap();
+    let threshold = std::fs::read_to_string("/sys/class/net/wpbond6/bonding/min_links").unwrap();
+    done(remove(t.uuid.as_deref().unwrap()));
+    assert_eq!(threshold.trim(), "2");
+    assert_eq!(carrier.trim(), "0");
+    assert_eq!(t.kernel.as_ref().unwrap().up, Some(false));
+    assert_eq!(t.health(), Health::Down);
+    assert!(t.capacity().is_none_or(|c| c == 0));
+}
+
+#[test]
+fn missing_link_speed_or_active_port_cannot_use_a_standby_speed() {
+    let mut t = assemble(&raw()).teams.remove(0);
+    t.kernel = Some(parse_proc(AB_PROC));
+    for member in &mut t.members {
+        member.link = Some(true);
+        member.current = member.device == "eth2";
+        member.speed = (!member.current).then_some(10_000);
+    }
+    assert_eq!(t.capacity(), None);
+    for member in &mut t.members {
+        member.current = false;
+        member.speed = Some(10_000);
+    }
+    assert_eq!(t.capacity(), None);
+}
+
+#[test]
+fn a_partial_speed_sum_is_not_the_link_capacity() {
+    let mut t = assemble(&raw()).teams.remove(0);
+    t.members[1].aggregator = t.members[0].aggregator;
+    t.members[1].speed = None;
+    assert_eq!(t.health(), Health::Up);
+    assert_eq!(t.capacity(), None);
+}
+
+#[test]
+fn a_down_carrier_overrides_older_up_details() {
+    let mut fixture = raw();
+    fixture.sys.entry("bond0".into()).or_default().carrier = Some(false);
+    let t = assemble(&fixture).teams.remove(0);
+    assert_eq!(t.health(), Health::Down);
+    assert_eq!(t.capacity(), None);
+}
+
+#[cfg(not(windows))]
+#[test]
+#[ignore = "requires the isolated veth pair and tagged peer in teaming-nm-check.sh"]
+fn real_networkmanager_vlan_lifecycle() {
+    use vlans::{Change, Spec};
+    let devices = team_devices();
+    assert_eq!(devices[2], "wpp3");
+    assert_eq!(
+        std::env::var("WAYPOINT_VLAN_PEER").as_deref(),
+        Ok("wpq3.300")
+    );
+    let parent_id = parse_added(&nm(&[
+        "connection",
+        "add",
+        "type",
+        "ethernet",
+        "ifname",
+        "wpp3",
+        "con-name",
+        "Waypoint VLAN parent",
+        "connection.autoconnect",
+        "no",
+        "ipv4.method",
+        "disabled",
+        "ipv6.method",
+        "disabled",
+    ]))
+    .unwrap();
+    up(&parent_id).unwrap();
+    let initial = vlans::load().unwrap();
+    let parent = initial
+        .parents
+        .iter()
+        .find(|p| p.name == "wpp3")
+        .unwrap()
+        .clone();
+    assert!(parent.active);
+    let add = Spec {
+        parent: parent.clone(),
+        tag: 300,
+        interface: "wpp3.300".into(),
+        address: Ipv4::Manual {
+            addresses: vec!["192.0.2.1/30".into()],
+            gateway: None,
+            dns: vec![],
+        },
+        activate: true,
+    };
+    done(Change::Add(add.clone()).apply());
+    assert!(matches!(
+        Change::Add(add.clone()).apply(),
+        Outcome::Failed(_)
+    ));
+    let link = run("ip", &["-d", "link", "show", "wpp3.300"]).unwrap();
+    assert!(link.contains("802.1Q id 300"), "{link}");
+    check_vlan_datagram();
+    done(
+        Change::Add(Spec {
+            tag: 31,
+            interface: "wpp3.31".into(),
+            address: Ipv4::Auto,
+            activate: false,
+            ..add
+        })
+        .apply(),
+    );
+    let state = vlans::load().unwrap();
+    let saved = state.profiles.iter().find(|p| p.tag == 31).unwrap().clone();
+    let active = state
+        .profiles
+        .iter()
+        .find(|p| p.tag == 300)
+        .unwrap()
+        .clone();
+    assert!(!saved.active && active.active && !active.route);
+    assert_eq!(active.ipv4(), "192.0.2.1/30");
+    assert_eq!(saved.ipv4(), "auto");
+    let refused = create(&super::Spec {
+        name: "Protected parent".into(),
+        interface: "wpbusy".into(),
+        options: Options::new(Mode::ActiveBackup),
+        ipv4: Ipv4::Disabled,
+        members: vec![parent.name.clone(), "wpp2".into()],
+    });
+    assert!(
+        matches!(&refused, Outcome::Failed(e) if e.contains("VLAN")),
+        "{refused:?}"
+    );
+    let uuid = active.uuid.clone();
+    done(Change::Stop(active.clone()).apply());
+    assert!(matches!(Change::Remove(active).apply(), Outcome::Failed(_)));
+    let current = || {
+        vlans::load()
+            .unwrap()
+            .profiles
+            .into_iter()
+            .find(|p| p.uuid == uuid)
+            .unwrap()
+    };
+    assert!(!current().active);
+    done(Change::Start(current()).apply());
+    done(Change::Remove(current()).apply());
+    nm(&[
+        "connection",
+        "modify",
+        "uuid",
+        &saved.uuid,
+        "connection.id",
+        "Waypoint renamed VLAN",
+    ]);
+    assert!(matches!(Change::Remove(saved).apply(), Outcome::Failed(_)));
+    let renamed = vlans::load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.tag == 31)
+        .unwrap();
+    done(Change::Remove(renamed).apply());
+    assert_eq!(
+        vlans::load()
+            .unwrap()
+            .parents
+            .iter()
+            .find(|p| p.name == "wpp3"),
+        Some(&parent)
+    );
+    delete(&parent_id).unwrap();
+}
+
+#[cfg(not(windows))]
+fn check_vlan_datagram() {
+    let client = std::net::UdpSocket::bind("192.0.2.1:0").unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(4)))
+        .unwrap();
+    client
+        .send_to(b"Waypoint VLAN 300", "192.0.2.2:34000")
+        .unwrap();
+    let mut buffer = [0; 40];
+    let (len, peer) = client.recv_from(&mut buffer).unwrap();
+    assert_eq!(&buffer[..len], b"Waypoint VLAN 300");
+    assert_eq!(peer.to_string(), "192.0.2.2:34000");
+    drop(client);
+    eprintln!("VLAN 300 packet round trip verified");
+}
+
+#[cfg(not(windows))]
+#[test]
+#[ignore = "requires the isolated two-link LACP peer in teaming-nm-check.sh"]
+fn real_networkmanager_lacp_vlan() {
+    use std::os::unix::process::CommandExt;
+    assert_eq!(
+        std::env::var("WAYPOINT_VLAN_PEER").as_deref(),
+        Ok("wplag.300")
+    );
+    assert_eq!(std::env::var("WAYPOINT_DISPOSABLE_VM").as_deref(), Ok("1"));
+    let devs = team_devices();
+    assert_eq!(devs[..2], ["wpp1", "wpp2"]);
+    if std::env::var_os("WAYPOINT_READ_ONLY_LACP").is_some() {
+        let data = snapshot().unwrap();
+        let team = data.team("wpbond2").unwrap();
+        assert!(
+            team.capacity().is_some() && team.health() == Health::Up,
+            "{team:#?}"
+        );
+        eprintln!("Non-admin read confirmed a negotiated two-port aggregate");
+        return;
+    }
+    let mut options = Options::new(Mode::Lacp);
+    options.lacp_rate = LacpRate::Fast;
+    done(create(&Spec {
+        name: "Waypoint two link check".into(),
+        interface: "wpbond2".into(),
+        options,
+        ipv4: Ipv4::Disabled,
+        members: devs[..2].to_vec(),
+    }));
+    let active = wait_until("two ports negotiating LACP", |s| {
+        s.team("wpbond2").is_some_and(|t| {
+            t.members.len() == 2 && t.health() == Health::Up && t.capacity().is_some()
+        })
+    });
+    let t = active.team("wpbond2").unwrap();
+    assert_eq!(
+        t.kernel.as_ref().unwrap().partner_mac.as_deref(),
+        Some("02:00:00:00:30:01")
+    );
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "network::teaming::tests::real_networkmanager_lacp_vlan",
+            "--nocapture",
+        ])
+        .uid(65534)
+        .gid(65534)
+        .env("WAYPOINT_READ_ONLY_LACP", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "unprivileged team read failed");
+    let state = vlans::load().unwrap();
+    assert!(!state.parents.iter().any(|n| devs[..2].contains(&n.name)));
+    let parent = state
+        .parents
+        .into_iter()
+        .find(|n| n.name == "wpbond2" && n.bond)
+        .unwrap();
+    done(
+        vlans::Change::Add(vlans::Spec {
+            parent,
+            tag: 300,
+            interface: "wpbond2.300".into(),
+            address: Ipv4::Manual {
+                addresses: vec!["192.0.2.1/30".into()],
+                gateway: None,
+                dns: vec![],
+            },
+            activate: true,
+        })
+        .apply(),
+    );
+    let blocked = remove(t.uuid.as_ref().unwrap());
+    assert!(
+        matches!(&blocked, Outcome::Failed(e) if e.contains("VLAN 300")),
+        "{blocked:?}"
+    );
+    eprintln!("Refused to remove a team with a dependent VLAN");
+    check_vlan_datagram();
+    let row = vlans::load()
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.interface == "wpbond2.300")
+        .unwrap();
+    done(vlans::Change::Remove(row).apply());
+    done(remove(t.uuid.as_ref().unwrap()));
 }

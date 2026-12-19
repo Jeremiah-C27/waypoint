@@ -278,12 +278,21 @@ impl Options {
 pub enum Ipv4 {
     Auto,
     Manual {
-        address: String,
+        addresses: Vec<String>,
         gateway: Option<String>,
         dns: Vec<String>,
     },
     Disabled,
     Other(String),
+}
+
+fn usable_host(ip: Ipv4Addr, mask: u32) -> bool {
+    let host_mask = !mask;
+    let host = u32::from(ip) & host_mask;
+    !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && (host_mask <= 1 || (host != 0 && host != host_mask))
 }
 
 impl Ipv4 {
@@ -293,8 +302,8 @@ impl Ipv4 {
             Some("auto") | None => Ipv4::Auto,
             Some("disabled") => Ipv4::Disabled,
             Some("manual") => Ipv4::Manual {
-                address: get("ipv4.addresses")
-                    .map(|a| a.split(',').next().unwrap_or_default().trim().to_owned())
+                addresses: get("ipv4.addresses")
+                    .map(|a| a.split(',').map(|ip| ip.trim().to_owned()).collect())
                     .unwrap_or_default(),
                 gateway: get("ipv4.gateway"),
                 dns: get("ipv4.dns")
@@ -312,41 +321,53 @@ impl Ipv4 {
 
     pub fn validate(&self) -> Result<(), String> {
         let Ipv4::Manual {
-            address,
+            addresses,
             gateway,
             dns,
         } = self
         else {
             return Ok(());
         };
-        let (ip, prefix) = address
-            .trim()
-            .split_once('/')
-            .ok_or("Enter the address with a prefix, like 192.168.1.20/24.")?;
-        let ip: Ipv4Addr = ip
-            .parse()
-            .map_err(|_| format!("{ip} is not an IPv4 address."))?;
-        let prefix: u8 = prefix
-            .parse()
-            .ok()
-            .filter(|p| (1..=32).contains(p))
-            .ok_or("The prefix must be between 1 and 32.")?;
-        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-        let host = u32::from(ip) & !mask;
-        if ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || (prefix <= 30 && (host == 0 || host == !mask))
-        {
-            return Err(format!("{ip}/{prefix} can't be assigned to an interface."));
+        if addresses.is_empty() {
+            return Err("Enter at least one IPv4 address and prefix.".into());
+        }
+        let mut hosts = HashSet::new();
+        let mut networks = Vec::new();
+        for address in addresses {
+            let (ip, prefix) = address
+                .trim()
+                .split_once('/')
+                .ok_or("Enter each address with a prefix, like 192.168.1.20/24.")?;
+            let ip: Ipv4Addr = ip
+                .parse()
+                .map_err(|_| format!("{ip} is not an IPv4 address."))?;
+            let prefix: u8 = prefix
+                .parse()
+                .ok()
+                .filter(|p| (1..=32).contains(p))
+                .ok_or("The prefix must be between 1 and 32.")?;
+            let mask = u32::MAX << (32 - prefix);
+            if !usable_host(ip, mask) {
+                return Err(format!("{ip}/{prefix} can't be assigned to an interface."));
+            }
+            if !hosts.insert(ip) {
+                return Err(format!("Address {ip} appears more than once."));
+            }
+            networks.push((u32::from(ip) & mask, mask));
         }
         if let Some(g) = gateway {
             let gw = g
                 .trim()
                 .parse::<Ipv4Addr>()
                 .map_err(|_| format!("Gateway {g} is not an IPv4 address."))?;
-            if gw == ip || (prefix < 32 && u32::from(gw) & mask != u32::from(ip) & mask) {
-                return Err(format!("Gateway {gw} isn't reachable from {ip}/{prefix}."));
+            if hosts.contains(&gw)
+                || !networks.iter().any(|&(net, mask)| {
+                    (mask == u32::MAX || u32::from(gw) & mask == net) && usable_host(gw, mask)
+                })
+            {
+                return Err(format!(
+                    "Gateway {gw} isn't reachable from the configured addresses."
+                ));
             }
         }
         for d in dns {
@@ -355,6 +376,37 @@ impl Ipv4 {
                 .map_err(|_| format!("DNS server {d} is not an IPv4 address."))?;
         }
         Ok(())
+    }
+
+    // A DNS or gateway edit must not replace NetworkManager's address list
+    // (including address attributes that nmcli doesn't print in terse mode).
+    fn changes_from(&self, previous: &Self) -> Vec<String> {
+        let (
+            Self::Manual {
+                addresses,
+                gateway,
+                dns,
+            },
+            Self::Manual {
+                addresses: old_addresses,
+                gateway: old_gateway,
+                dns: old_dns,
+            },
+        ) = (self, previous)
+        else {
+            return self.args();
+        };
+        let mut args = Vec::new();
+        if addresses != old_addresses {
+            args.extend(["ipv4.addresses".into(), addresses.join(",")]);
+        }
+        if gateway != old_gateway {
+            args.extend(["ipv4.gateway".into(), gateway.clone().unwrap_or_default()]);
+        }
+        if dns != old_dns {
+            args.extend(["ipv4.dns".into(), dns.join(",")]);
+        }
+        args
     }
 
     fn args(&self) -> Vec<String> {
@@ -381,14 +433,14 @@ impl Ipv4 {
                 "",
             ]),
             Ipv4::Manual {
-                address,
+                addresses,
                 gateway,
                 dns,
             } => vec![
                 "ipv4.method".into(),
                 "manual".into(),
                 "ipv4.addresses".into(),
-                address.trim().into(),
+                addresses.join(","),
                 "ipv4.gateway".into(),
                 gateway.as_deref().unwrap_or("").trim().into(),
                 "ipv4.dns".into(),
@@ -432,15 +484,18 @@ pub struct Slave {
     pub duplex: Option<String>,
     pub failures: u32,
     pub aggregator: Option<u32>,
+    actor_state: Option<u8>,
+    partner_state: Option<u8>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Kernel {
     pub mode: Option<Mode>,
-    pub up: bool,
+    pub up: Option<bool>,
     pub active: Option<String>,
     pub aggregator: Option<u32>,
     pub lacp_rate: Option<String>,
+    pub partner_mac: Option<String>,
     pub hash: Option<String>,
     pub slaves: Vec<Slave>,
 }
@@ -448,6 +503,7 @@ pub struct Kernel {
 pub fn parse_proc(text: &str) -> Kernel {
     let mut k = Kernel::default();
     let mut slave: Option<Slave> = None;
+    let mut partner_pdu = false;
     let mut seen: HashSet<String> = HashSet::new();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -467,8 +523,27 @@ pub fn parse_proc(text: &str) -> Kernel {
                 duplex: None,
                 failures: 0,
                 aggregator: None,
+                actor_state: None,
+                partner_state: None,
             });
+            partner_pdu = false;
             continue;
+        }
+        if let Some(s) = &mut slave {
+            match key {
+                "details actor lacp pdu" => partner_pdu = false,
+                "details partner lacp pdu" => partner_pdu = true,
+                "port state" => {
+                    let target = if partner_pdu {
+                        &mut s.partner_state
+                    } else {
+                        &mut s.actor_state
+                    };
+                    *target = value.parse().ok();
+                    continue;
+                }
+                _ => {}
+            }
         }
         if !seen.insert(key.to_owned()) {
             continue;
@@ -486,10 +561,17 @@ pub fn parse_proc(text: &str) -> Kernel {
             },
             None => match key {
                 "Bonding Mode" => k.mode = Mode::from_kernel(value),
-                "MII Status" => k.up = value == "up",
+                "MII Status" => {
+                    k.up = match value {
+                        "up" => Some(true),
+                        "down" => Some(false),
+                        _ => None,
+                    }
+                }
                 "Currently Active Slave" => k.active = present(value).filter(|v| v != "None"),
                 "Aggregator ID" => k.aggregator = value.parse().ok(),
                 "LACP rate" => k.lacp_rate = present(value),
+                "Partner Mac Address" => k.partner_mac = present(value),
                 "Transmit Hash Policy" => {
                     k.hash = value.split_whitespace().next().map(str::to_owned);
                 }
@@ -525,6 +607,7 @@ pub struct Team {
     pub ipv4: Ipv4,
     pub active: bool,
     pub members: Vec<Member>,
+    unbound_ports: Vec<(String, bool)>,
     pub kernel: Option<Kernel>,
 }
 
@@ -532,12 +615,17 @@ pub struct Team {
 pub enum Health {
     Inactive,
     Active,
+    Waiting,
     Up,
     Degraded { up: usize, total: usize },
     Down,
 }
 
 impl Team {
+    pub fn key(&self) -> &str {
+        self.uuid.as_deref().unwrap_or(&self.interface)
+    }
+
     pub fn managed(&self) -> bool {
         self.uuid.is_some()
     }
@@ -549,24 +637,55 @@ impl Team {
             .unwrap_or(self.options.mode)
     }
 
-    fn carrying(&self, m: &Member) -> bool {
-        m.link == Some(true)
-            && match (self.mode(), &self.kernel) {
-                (Mode::Lacp, Some(k)) => k.aggregator.is_some() && m.aggregator == k.aggregator,
-                _ => true,
-            }
+    pub fn carrying(&self, m: &Member) -> bool {
+        if m.link != Some(true) {
+            return false;
+        }
+        if self.mode() != Mode::Lacp {
+            return true;
+        }
+        let Some(k) = &self.kernel else {
+            return false;
+        };
+        if !self.active
+            || k.up != Some(true)
+            || k.aggregator.is_none()
+            || m.aggregator != k.aggregator
+            || k.partner_mac.as_deref() == Some("00:00:00:00:00:00")
+        {
+            return false;
+        }
+        let Some(link) = k.slaves.iter().find(|s| s.device == m.device) else {
+            return false;
+        };
+        // Kernel LACP bit numbers use the least significant bit first,
+        // unlike the wire representation of an SNMP BITS value.
+        const AGGREGATING_SYNCED: u8 = 0x04 | 0x08;
+        const COLLECT_DISTRIBUTE: u8 = 0x10 | 0x20;
+        const DEFAULTED_EXPIRED: u8 = 0x40 | 0x80;
+        let required = AGGREGATING_SYNCED | COLLECT_DISTRIBUTE;
+        link.actor_state
+            .is_some_and(|v| v & (required | DEFAULTED_EXPIRED) == required)
+            && link
+                .partner_state
+                .is_some_and(|v| v & (AGGREGATING_SYNCED | DEFAULTED_EXPIRED) == AGGREGATING_SYNCED)
     }
 
     pub fn health(&self) -> Health {
         if !self.active {
             return Health::Inactive;
         }
-        if self.kernel.is_none() {
-            return Health::Active;
+        match self.kernel.as_ref().and_then(|k| k.up) {
+            Some(false) => return Health::Down,
+            None => return Health::Active,
+            Some(true) => {}
         }
-        let total = self.members.len();
+        let total = self.members.len() + self.unbound_ports.len();
         let up = self.members.iter().filter(|m| self.carrying(m)).count();
         match up {
+            0 if self.mode() == Mode::Lacp && self.members.iter().any(|m| m.link == Some(true)) => {
+                Health::Waiting
+            }
             0 => Health::Down,
             n if n == total => Health::Up,
             n => Health::Degraded { up: n, total },
@@ -574,27 +693,26 @@ impl Team {
     }
 
     pub fn capacity(&self) -> Option<u32> {
-        if matches!(self.health(), Health::Inactive | Health::Active) {
+        if matches!(
+            self.health(),
+            Health::Inactive | Health::Active | Health::Down | Health::Waiting
+        ) {
             return None;
         }
-        let speeds: Vec<u32> = self
-            .members
-            .iter()
-            .filter(|m| self.carrying(m))
-            .filter_map(|m| m.speed)
-            .collect();
-        if speeds.is_empty() {
-            return None;
+        let mut carrying = self.members.iter().filter(|m| self.carrying(m));
+        let speed = |m: &Member| m.speed.filter(|s| *s > 0);
+        if self.mode() == Mode::ActiveBackup {
+            return carrying.find(|m| m.current).and_then(speed);
         }
-        Some(match self.mode() {
-            Mode::ActiveBackup => self
-                .members
-                .iter()
-                .find(|m| m.current)
-                .and_then(|m| m.speed)
-                .unwrap_or(speeds[0]),
-            Mode::Broadcast => speeds.iter().copied().min().unwrap_or(0),
-            _ => speeds.iter().sum(),
+        let first = speed(carrying.next()?)?;
+        let broadcast = self.mode() == Mode::Broadcast;
+        carrying.try_fold(first, |capacity, member| {
+            let mbps = speed(member)?;
+            if broadcast {
+                Some(capacity.min(mbps))
+            } else {
+                capacity.checked_add(mbps)
+            }
         })
     }
 
@@ -603,7 +721,14 @@ impl Team {
         if !self.active {
             return out;
         }
-        if self.members.is_empty() {
+        if self.kernel.as_ref().and_then(|k| k.up) == Some(false) {
+            out.push(
+                "The team has no carrier. Check the active group and minimum link count.".into(),
+            );
+        }
+        if !self.unbound_ports.is_empty() {
+            out.push("Some port profiles are waiting for a matching adapter.".into());
+        } else if self.members.is_empty() {
             out.push("This team has no adapters. Add one to bring it up.".into());
         }
         for m in &self.members {
@@ -618,10 +743,18 @@ impl Team {
                     m.device
                 ));
             } else if self.mode() == Mode::Lacp && m.link == Some(true) && !self.carrying(m) {
-                out.push(format!(
-                    "{} is up but outside the LACP aggregate. Put its switch port in the same LACP group.",
-                    m.device
-                ));
+                if self
+                    .kernel
+                    .as_ref()
+                    .is_some_and(|k| k.aggregator.is_some() && m.aggregator != k.aggregator)
+                {
+                    out.push(format!(
+                        "{} is up but outside the LACP aggregate. Check the switch port group.",
+                        m.device
+                    ));
+                } else {
+                    out.push(format!("{} has link. LACP forwarding is unconfirmed. Check the partner and the switch group.",m.device));
+                }
             }
         }
         if self.mode() == Mode::Lacp {
@@ -678,13 +811,10 @@ impl Snapshot {
             .find(|a| a.device == device)
             .and_then(|a| a.sys.mac.as_deref())
             .map(str::to_ascii_lowercase);
-        self.standalone
-            .iter()
-            .any(|p| match (&p.interface, &p.mac) {
-                (Some(i), _) => i == device,
-                (None, Some(m)) => mac.as_deref() == Some(m.as_str()),
-                (None, None) => true,
-            })
+        self.standalone.iter().any(|p| {
+            p.interface.as_deref().is_none_or(|i| i == device)
+                && p.mac.as_deref().is_none_or(|m| Some(m) == mac.as_deref())
+        })
     }
 
     pub fn team(&self, key: &str) -> Option<&Team> {
@@ -789,16 +919,16 @@ pub fn parse_added(text: &str) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
-fn is_ethernet_type(kind: &str) -> bool {
+pub(super) fn is_ethernet_type(kind: &str) -> bool {
     matches!(kind, "802-3-ethernet" | "ethernet")
 }
 
 fn field<'a>(f: &'a HashMap<String, String>, names: &[&str]) -> Option<&'a str> {
     names
         .iter()
-        .find_map(|n| f.get(*n))
+        .filter_map(|n| f.get(*n))
         .map(String::as_str)
-        .filter(|v| !v.is_empty() && *v != "--")
+        .find(|v| !v.is_empty() && *v != "--")
 }
 
 pub struct Raw {
@@ -836,6 +966,7 @@ pub fn assemble(raw: &Raw) -> Snapshot {
                     .flatten(),
                 interface,
                 members: Vec::new(),
+                unbound_ports: Vec::new(),
             }
         })
         .collect();
@@ -876,12 +1007,21 @@ pub fn assemble(raw: &Raw) -> Snapshot {
                 .find(|i| teams[*i].active)
                 .or_else(|| (named.len() == 1).then(|| named[0]))
         };
-        let (Some(i), Some(device)) = (by_uuid.or_else(by_name), device.clone()) else {
+        let Some(i) = by_uuid.or_else(by_name) else {
+            if teams.iter().any(|t| t.interface == controller) {
+                continue; // Ambiguous controller, never offer to delete this profile.
+            }
             orphans.push(Orphan {
                 uuid: c.uuid.clone(),
                 name: c.name.clone(),
                 device,
             });
+            continue;
+        };
+        let Some(device) = device else {
+            teams[i]
+                .unbound_ports
+                .push((c.uuid.clone(), by_uuid.is_some()));
             continue;
         };
         teams[i].members.push(Member {
@@ -911,10 +1051,16 @@ pub fn assemble(raw: &Raw) -> Snapshot {
             ipv4: Ipv4::Other("external".into()),
             active: true,
             members: Vec::new(),
+            unbound_ports: Vec::new(),
             kernel: Some(k.clone()),
         });
     }
     for t in &mut teams {
+        // sysfs is sampled after /proc. A carrier loss in either reading
+        // precludes reporting useful capacity on this refresh.
+        if t.active && raw.sys.get(&t.interface).and_then(|s| s.carrier) == Some(false) {
+            t.kernel.get_or_insert_default().up = Some(false);
+        }
         let Some(k) = &t.kernel else { continue };
         for s in &k.slaves {
             if !t.members.iter().any(|m| m.device == s.device) {
@@ -1101,12 +1247,17 @@ fn up(uuid: &str) -> Result<(), String> {
         .map_err(|e| e.message())
 }
 
-fn restore(snap: &Snapshot, device: &str, previous: Option<&str>) {
-    if let Some(p) = previous.filter(|p| valid_uuid(p)) {
-        let _ = nmcli(&["-w", "10", "connection", "up", "uuid", p]);
+fn restore(snap: &Snapshot, device: &str, previous: Option<&str>) -> Result<(), String> {
+    let result = if let Some(p) = previous.filter(|p| valid_uuid(p)) {
+        nmcli(&["-w", "10", "connection", "up", "uuid", p])
     } else if valid_ifname(device) && snap.restorable(device) {
-        let _ = nmcli(&["-w", "10", "device", "connect", device]);
-    }
+        nmcli(&["-w", "10", "device", "connect", device])
+    } else {
+        return Ok(());
+    };
+    result
+        .map(drop)
+        .map_err(|e| format!("Could not reconnect {device}. {}", e.message()))
 }
 
 const PRIMARY_DROPPED: &str =
@@ -1125,6 +1276,23 @@ fn load() -> Result<Snapshot, Outcome> {
     snapshot().map_err(|e| Outcome::Failed(e.message()))
 }
 
+// A team change can strand a stopped VLAN as well as an active one.
+// Resolve both UUID and interface references from the same profile list.
+fn load_reassigning<'a>(parents: impl IntoIterator<Item = &'a str>) -> Result<Snapshot, Outcome> {
+    let raw = raw_snapshot().map_err(|e| Outcome::Failed(e.message()))?;
+    let snap = assemble(&raw);
+    #[cfg(not(windows))]
+    if raw.connections.iter().any(|row| row.kind == "vlan") {
+        let inv = vlans::from_raw(&raw, &snap).map_err(Outcome::Failed)?;
+        for key in parents {
+            inv.check_parent(key).map_err(Outcome::Failed)?;
+        }
+    }
+    #[cfg(windows)]
+    let _ = parents;
+    Ok(snap)
+}
+
 fn managed_team(snap: &Snapshot, uuid: &str) -> Result<Team, Outcome> {
     snap.team(uuid)
         .filter(|t| t.managed())
@@ -1133,7 +1301,7 @@ fn managed_team(snap: &Snapshot, uuid: &str) -> Result<Team, Outcome> {
 }
 
 pub fn create(spec: &Spec) -> Outcome {
-    let snap = match load() {
+    let snap = match load_reassigning(spec.members.iter().map(String::as_str)) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1197,10 +1365,7 @@ pub fn create(spec: &Spec) -> Outcome {
             .filter_map(|(p, m)| up(p).err().map(|e| format!("{m}: {e}")))
             .collect();
         if !failed.is_empty() {
-            problem = Some(format!(
-                "{name} didn't come up, so it was removed. {}",
-                failed.join(" ")
-            ));
+            problem = Some(format!("{name} didn't come up. {}", failed.join(" ")));
         }
     }
     if problem.is_none() {
@@ -1227,22 +1392,47 @@ pub fn create(spec: &Spec) -> Outcome {
                     primary_note(&spec.options, Some(&t))
                 ));
             }
-            _ => problem = Some(format!("{name} didn't become active, so it was removed.")),
+            _ => problem = Some(format!("{name} didn't become active.")),
         }
     }
-    for p in &ports {
-        let _ = delete(p);
+    let mut message = problem.unwrap_or_default();
+    let mut failed = Vec::new();
+    for (port, device) in ports.iter().zip(&spec.members) {
+        if let Err(e) = delete(port) {
+            failed.push(format!("{device}: {e}"));
+        }
     }
-    let _ = delete(&team);
+    // Keep the controller when a member couldn't be removed. Otherwise the
+    // failed member would become an orphan and lose its team association.
+    if failed.is_empty()
+        && let Err(e) = delete(&team)
+    {
+        failed.push(e);
+    }
+    if failed.is_empty() {
+        message.push_str(" The new team was removed.");
+    } else {
+        message.push_str(&format!(
+            " Cleanup incomplete. Check the Teaming page. {}",
+            failed.join(" ")
+        ));
+    }
     if activated {
         for (m, prev) in spec.members.iter().zip(&previous) {
-            restore(&snap, m, prev.as_deref());
+            if let Err(e) = restore(&snap, m, prev.as_deref()) {
+                message.push_str(&format!(" {e}"));
+            }
         }
     }
-    Outcome::Failed(problem.unwrap_or_default())
+    Outcome::Failed(message)
 }
 
-pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
+pub fn update(
+    uuid: &str,
+    options: &Options,
+    ipv4: Option<&Ipv4>,
+    original: Option<(&Options, &Ipv4)>,
+) -> Outcome {
     let snap = match load() {
         Ok(s) => s,
         Err(o) => return o,
@@ -1251,6 +1441,14 @@ pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
         Ok(t) => t,
         Err(o) => return o,
     };
+    if let Some((before_options, before_ip)) = original
+        && (before_options != &team.options || (ipv4.is_some() && before_ip != &team.ipv4))
+    {
+        return Outcome::Failed(
+            "The profile changed while you were editing it. Reopen the editor and try again."
+                .into(),
+        );
+    }
     let members: Vec<String> = team.members.iter().map(|m| m.device.clone()).collect();
     if let Err(e) = validate_options(options, &members) {
         return Outcome::Failed(e);
@@ -1271,7 +1469,7 @@ pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
         args.push(options.to_nm());
     }
     if let Some(ip) = ipv4.filter(|_| ip_changed) {
-        args.extend(ip.args());
+        args.extend(ip.changes_from(&team.ipv4));
     }
     if let Err(e) = nm_owned(&args) {
         return Outcome::Failed(format!("Could not update {}: {e}", team.name));
@@ -1296,16 +1494,27 @@ pub fn update(uuid: &str, options: &Options, ipv4: Option<&Ipv4>) -> Outcome {
             ));
         }
     }
-    let after = snapshot().ok().and_then(|s| s.team(uuid).cloned());
+    let Some(after) = snapshot().ok().and_then(|s| s.team(uuid).cloned()) else {
+        return Outcome::Failed(format!(
+            "Saved {}, but could not confirm the settings. Refresh the team.",
+            team.name
+        ));
+    };
+    if ipv4.unwrap_or(&team.ipv4) != &after.ipv4 {
+        return Outcome::Failed(format!(
+            "Saved {}, but the IPv4 settings differ. Review the team before continuing.",
+            team.name
+        ));
+    }
     Outcome::Done(format!(
         "Updated {}.{}",
         team.name,
-        primary_note(options, after.as_ref())
+        primary_note(options, Some(&after))
     ))
 }
 
 pub fn add_member(uuid: &str, device: &str) -> Outcome {
-    let snap = match load() {
+    let snap = match load_reassigning([device]) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1323,9 +1532,14 @@ pub fn add_member(uuid: &str, device: &str) -> Outcome {
     match up(&port) {
         Ok(()) => Outcome::Done(format!("Added {device} to {}", team.name)),
         Err(e) => {
-            let _ = delete(&port);
-            restore(&snap, device, adapter.profile.as_deref());
-            Outcome::Failed(format!("{device} couldn't join {}: {e}", team.name))
+            let mut message = format!("{device} couldn't join {}: {e}", team.name);
+            if let Err(e) = delete(&port) {
+                message.push_str(&format!(" Cleanup incomplete. {e}"));
+            }
+            if let Err(e) = restore(&snap, device, adapter.profile.as_deref()) {
+                message.push_str(&format!(" {e}"));
+            }
+            Outcome::Failed(message)
         }
     }
 }
@@ -1352,12 +1566,14 @@ pub fn remove_member(uuid: &str, device: &str) -> Outcome {
     if let Err(e) = delete(&port) {
         return Outcome::Failed(format!("Could not remove {device}: {e}"));
     }
-    restore(&snap, device, None);
-    Outcome::Done(format!("Removed {device} from {}", team.name))
+    match restore(&snap, device, None) {
+        Ok(()) => Outcome::Done(format!("Removed {device} from {}", team.name)),
+        Err(e) => Outcome::Failed(format!("Removed {device} from {}. {e}", team.name)),
+    }
 }
 
 pub fn remove(uuid: &str) -> Outcome {
-    let snap = match load() {
+    let snap = match load_reassigning([uuid]) {
         Ok(s) => s,
         Err(o) => return o,
     };
@@ -1381,9 +1597,18 @@ pub fn remove(uuid: &str) -> Outcome {
             }
         }
     }
+    for (uuid, by_uuid) in &team.unbound_ports {
+        if (*by_uuid || unique)
+            && let Err(e) = delete(uuid)
+        {
+            failed.push(e);
+        }
+    }
     let gone = failed.is_empty() && delete(uuid).map_err(|e| failed.push(e)).is_ok();
     for d in &detached {
-        restore(&snap, d, None);
+        if let Err(e) = restore(&snap, d, None) {
+            failed.push(e);
+        }
     }
     if !gone {
         return Outcome::Failed(format!(
@@ -1392,7 +1617,11 @@ pub fn remove(uuid: &str) -> Outcome {
             failed.join(" ")
         ));
     }
-    Outcome::Done(format!("Deleted {}", team.name))
+    if failed.is_empty() {
+        Outcome::Done(format!("Deleted {}", team.name))
+    } else {
+        Outcome::Failed(format!("Deleted {}. {}", team.name, failed.join(" ")))
+    }
 }
 
 pub fn delete_leftover(uuid: &str) -> Outcome {
@@ -1405,8 +1634,10 @@ pub fn delete_leftover(uuid: &str) -> Outcome {
     };
     match delete(uuid) {
         Ok(()) => {
-            if let Some(d) = &o.device {
-                restore(&snap, d, None);
+            if let Some(d) = &o.device
+                && let Err(e) = restore(&snap, d, None)
+            {
+                return Outcome::Failed(format!("Deleted {}. {e}", o.name));
             }
             Outcome::Done(format!("Deleted {}", o.name))
         }
@@ -1418,7 +1649,7 @@ fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-fn sys_info(device: &str) -> SysInfo {
+pub(super) fn sys_info(device: &str) -> SysInfo {
     let base = format!("/sys/class/net/{device}");
     SysInfo {
         mac: read(&format!("{base}/address")).and_then(|s| present(&s)),
@@ -1426,7 +1657,11 @@ fn sys_info(device: &str) -> SysInfo {
             .and_then(|s| s.trim().parse::<i64>().ok())
             .filter(|s| *s > 0)
             .and_then(|s| u32::try_from(s).ok()),
-        carrier: read(&format!("{base}/carrier")).map(|s| s.trim() == "1"),
+        carrier: read(&format!("{base}/carrier")).and_then(|s| match s.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        }),
         master: std::fs::read_link(format!("{base}/master"))
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
@@ -1434,6 +1669,10 @@ fn sys_info(device: &str) -> SysInfo {
 }
 
 pub fn snapshot() -> Result<Snapshot, NmError> {
+    raw_snapshot().map(|raw| assemble(&raw))
+}
+
+fn raw_snapshot() -> Result<Raw, NmError> {
     let devices = parse_devices(&nmcli(&[
         "-t",
         "-e",
@@ -1461,7 +1700,7 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
         } else {
             continue;
         };
-        if let Ok(text) = nmcli(&[
+        let text = nmcli(&[
             "-t",
             "-e",
             "no",
@@ -1471,9 +1710,15 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
             "show",
             "uuid",
             &c.uuid,
-        ]) {
-            details.insert(c.uuid.clone(), parse_fields(&text));
+        ])?;
+        let values = parse_fields(&text);
+        if values.is_empty() {
+            return Err(NmError::Unavailable(format!(
+                "Incomplete profile for {}. Refresh before editing.",
+                c.name
+            )));
         }
+        details.insert(c.uuid.clone(), values);
     }
     let kernel_bonds: Vec<String> = read("/sys/class/net/bonding_masters")
         .map(|s| {
@@ -1496,7 +1741,31 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
         .iter()
         .filter(|n| valid_ifname(n))
         .filter_map(|n| {
-            read(&format!("/proc/net/bonding/{n}")).map(|t| (n.clone(), parse_proc(&t)))
+            read(&format!("/proc/net/bonding/{n}")).map(|t| {
+                let mut k = parse_proc(&t);
+                if k.mode == Some(Mode::Lacp) {
+                    // /proc hides PDU records from unprivileged applications.
+                    // The read-only bonding attributes expose each port's state.
+                    let numeric =
+                        |path: String| read(&path).and_then(|v| v.trim().parse::<u32>().ok());
+                    if k.aggregator.is_none() {
+                        k.aggregator = numeric(format!("/sys/class/net/{n}/bonding/ad_aggregator"))
+                            .filter(|id| *id > 0);
+                    }
+                    for slave in k.slaves.iter_mut().filter(|s| valid_ifname(&s.device)) {
+                        let base = format!("/sys/class/net/{}/bonding_slave", slave.device);
+                        let state = |name| {
+                            numeric(format!("{base}/ad_{name}_oper_port_state"))
+                                .and_then(|s| u8::try_from(s).ok())
+                        };
+                        slave.actor_state = state("actor").or(slave.actor_state);
+                        slave.partner_state = state("partner").or(slave.partner_state);
+                        slave.aggregator =
+                            numeric(format!("{base}/ad_aggregator_id")).or(slave.aggregator);
+                    }
+                }
+                (n.clone(), k)
+            })
         })
         .collect();
     let sys = devices
@@ -1509,7 +1778,7 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
             default_devices.extend(parse_default_devices(&t));
         }
     }
-    Ok(assemble(&Raw {
+    Ok(Raw {
         devices,
         connections,
         details,
@@ -1517,8 +1786,11 @@ pub fn snapshot() -> Result<Snapshot, NmError> {
         sys,
         kernel_bonds,
         default_devices,
-    }))
+    })
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(not(windows))]
+pub mod vlans;

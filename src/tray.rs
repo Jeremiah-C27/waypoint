@@ -1,69 +1,23 @@
+#[cfg(not(windows))]
+use crate::monitor::Op;
 use crate::{
-    monitor::{Monitor, Op, State},
-    network::Verdict,
+    monitor::{Inventory, Monitor, State},
+    network::{Verdict, tailscale},
     theme,
 };
 use eframe::egui::{Color32, Context, ViewportCommand};
+#[cfg(not(windows))]
 use ksni::blocking::TrayMethods;
-use std::sync::{Arc, Weak};
+#[cfg(windows)]
+mod windows;
+use std::sync::Arc;
+#[cfg(not(windows))]
+use std::sync::Weak;
+#[cfg(windows)]
+pub use windows::NativeTray;
 
 pub fn app_icon(size: u32, status: Option<Color32>) -> Vec<u8> {
-    let n = size as f32;
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    let radius = n * 0.24;
-    let seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| {
-        let (dx, dy) = (bx - ax, by - ay);
-        let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
-        ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
-    };
-    for y in 0..size {
-        for x in 0..size {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let qx = (px - n / 2.).abs() - (n / 2. - radius);
-            let qy = (py - n / 2.).abs() - (n / 2. - radius);
-            let outside =
-                (qx.max(0.).powi(2) + qy.max(0.).powi(2)).sqrt() + qx.max(qy).min(0.) - radius;
-            let cover = (0.5 - outside).clamp(0., 1.);
-            let mut c = [
-                theme::ACCENT.r() as f32,
-                theme::ACCENT.g() as f32,
-                theme::ACCENT.b() as f32,
-            ];
-            let w = n * 0.085;
-            let pts = [
-                (0.24, 0.34),
-                (0.37, 0.70),
-                (0.5, 0.42),
-                (0.63, 0.70),
-                (0.76, 0.34),
-            ];
-            let d = pts
-                .windows(2)
-                .map(|p| seg(px, py, p[0].0 * n, p[0].1 * n, p[1].0 * n, p[1].1 * n))
-                .fold(f32::MAX, f32::min);
-            let ink = (w / 2. + 0.5 - d).clamp(0., 1.);
-            for ch in &mut c {
-                *ch = *ch * (1. - ink) + 255. * ink;
-            }
-            let mut alpha = cover;
-            if let Some(s) = status {
-                let (cx, cy, r) = (n * 0.8, n * 0.8, n * 0.2);
-                let dd = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-                let ring = (r + n * 0.06 + 0.5 - dd).clamp(0., 1.);
-                let dot = (r + 0.5 - dd).clamp(0., 1.);
-                for ch in &mut c {
-                    *ch *= 1. - ring;
-                }
-                alpha = alpha.max(ring);
-                let sc = [s.r() as f32, s.g() as f32, s.b() as f32];
-                for (ch, v) in c.iter_mut().zip(sc) {
-                    *ch = *ch * (1. - dot) + v * dot;
-                }
-            }
-            out.extend_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (alpha * 255.) as u8]);
-        }
-    }
-    out
+    crate::icon::pixels(size, status.map(|s| [s.r(), s.g(), s.b()]))
 }
 
 pub fn verdict_color(v: Option<&Verdict>) -> Color32 {
@@ -89,6 +43,10 @@ struct Snapshot {
     status: String,
     color: [u8; 3],
     sites: Vec<(String, String, bool, bool)>,
+    parallel: Vec<(String, String, bool)>,
+    accounts: Option<tailscale::Snapshot>,
+    destinations: Vec<crate::network::destination::Target>,
+    changing: bool,
 }
 
 impl Snapshot {
@@ -99,11 +57,30 @@ impl Snapshot {
         }
         let active: Vec<_> = s.active().map(|a| a.name.clone()).collect();
         if !active.is_empty() {
-            status = format!("{status} · VPN {}", active.join(", "));
+            let kind = if matches!(s.inventory, Inventory::Ready) {
+                "VPN"
+            } else {
+                "VPN (last known)"
+            };
+            status = format!("{status} · {kind} {}", active.join(", "));
+        }
+        let accounts = s.tailscale.current().cloned();
+        if let Some(t) = &accounts
+            && let Some(account) = t.selected()
+        {
+            status = format!(
+                "{status} · Tailscale {} ({})",
+                account.name(),
+                t.connection.label()
+            );
         }
         let c = verdict_color(s.verdict.as_ref());
         Self {
             status,
+            parallel: s.tailnet_menu.clone(),
+            accounts,
+            destinations: s.destinations.clone(),
+            changing: s.changing,
             color: [c.r(), c.g(), c.b()],
             sites: s
                 .sites
@@ -113,7 +90,7 @@ impl Snapshot {
                         x.uuid.clone(),
                         x.name.clone(),
                         x.active,
-                        s.busy.contains(&x.uuid),
+                        s.changing || !matches!(s.inventory, Inventory::Ready),
                     )
                 })
                 .collect(),
@@ -121,6 +98,7 @@ impl Snapshot {
     }
 }
 
+#[cfg(not(windows))]
 struct Tray {
     ctx: Context,
     monitor: Weak<Monitor>,
@@ -142,6 +120,7 @@ pub fn quit(ctx: &Context, monitor: &Monitor) {
     ctx.request_repaint();
 }
 
+#[cfg(not(windows))]
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
         "waypoint".into()
@@ -169,7 +148,7 @@ impl ksni::Tray for Tray {
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            title: "Waypoint".into(),
+            title: crate::DISPLAY_NAME.into(),
             description: self.snap.status.clone(),
             ..Default::default()
         }
@@ -219,6 +198,111 @@ impl ksni::Tray for Tray {
                 .into(),
             );
         }
+        if let Some(accounts) = &self.snap.accounts {
+            let mut children: Vec<MenuItem<Self>> = vec![
+                StandardItem {
+                    label: accounts.connection.label().into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            ];
+            for account in &accounts.accounts {
+                let switch = accounts.switch_to(account);
+                children.push(
+                    CheckmarkItem {
+                        label: account.label().replace('_', "__"),
+                        checked: account.selected,
+                        enabled: !account.selected && !self.snap.changing,
+                        activate: Box::new(move |t: &mut Self| {
+                            let request = switch.clone();
+                            let ctx = t.ctx.clone();
+                            detach(&t.monitor, move |m| {
+                                m.request_switch(request);
+                                show_window(&ctx);
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+            items.push(
+                SubMenu {
+                    label: accounts.selected().map_or_else(
+                        || "Tailscale".into(),
+                        |a| format!("Tailscale · {}", a.name().replace('_', "__")),
+                    ),
+                    submenu: children,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if !self.snap.parallel.is_empty() {
+            let submenu = self
+                .snap
+                .parallel
+                .iter()
+                .map(|(id, name, started)| {
+                    let request = (id.clone(), !*started);
+                    StandardItem {
+                        label: format!(
+                            "{} {}",
+                            if *started { "Disconnect" } else { "Connect" },
+                            name.replace('_', "__")
+                        ),
+                        activate: Box::new(move |t: &mut Self| {
+                            if let Some(m) = t.monitor.upgrade() {
+                                m.lock().tailnet_request = Some(request.clone());
+                                show_window(&t.ctx);
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+            items.push(
+                SubMenu {
+                    label: "Waypoint tailnets".into(),
+                    submenu,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if !self.snap.destinations.is_empty() {
+            let mut submenu = Vec::new();
+            for target in &self.snap.destinations {
+                let target = target.clone();
+                submenu.push(
+                    StandardItem {
+                        label: target.label().replace('_', "__"),
+                        enabled: !self.snap.changing,
+                        activate: Box::new(move |t: &mut Self| {
+                            let target = target.clone();
+                            let ctx = t.ctx.clone();
+                            detach(&t.monitor, move |m| {
+                                m.lock().requested_destination = Some(target);
+                                show_window(&ctx);
+                            });
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(
+                SubMenu {
+                    label: "Check destination".into(),
+                    submenu,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         items.extend([
             MenuItem::Separator,
             StandardItem {
@@ -247,12 +331,14 @@ impl ksni::Tray for Tray {
     }
 }
 
+#[cfg(not(windows))]
 fn detach(monitor: &Weak<Monitor>, f: impl FnOnce(&Arc<Monitor>) + Send + 'static) {
     if let Some(m) = monitor.upgrade() {
         std::thread::spawn(move || f(&m));
     }
 }
 
+#[cfg(not(windows))]
 pub fn start(ctx: Context, monitor: &Arc<Monitor>) -> bool {
     let tray = Tray {
         ctx,

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(feature = "dev-vault")]
 
 use astra_kms_core::{SecretBytes, SecretKey};
 use astra_kms_streaming::{EnvelopeIdentity, decrypt_single_shot, encrypt_single_shot};

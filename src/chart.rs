@@ -6,30 +6,65 @@ use eframe::egui::{
     Align2, Color32, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, epaint::Vertex, pos2,
     vec2,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub fn scale(samples: &[Sample]) -> f32 {
-    nice_ceiling(
-        samples
-            .iter()
-            .map(|s| s.down_mbps.max(s.up_mbps))
-            .fold(0., f32::max),
-    )
+    let peak = samples
+        .iter()
+        .map(|s| s.down_mbps.max(s.up_mbps))
+        .fold(0., f32::max);
+    if peak > 0. && peak < 1. {
+        nice_ceiling(peak * 1_000_000.) / 1_000_000.
+    } else {
+        nice_ceiling(peak)
+    }
 }
 
-fn runs(points: &[(Pos2, bool)]) -> Vec<Vec<Pos2>> {
-    let mut out: Vec<Vec<Pos2>> = Vec::new();
-    for &(p, gap) in points {
-        if gap || out.is_empty() {
-            out.push(Vec::new());
-        }
-        out.last_mut().unwrap().push(p);
+fn visible(samples: &[Sample], now: Instant, seconds: u64) -> &[Sample] {
+    let window = Duration::from_secs(seconds);
+    let first = samples.partition_point(|s| now.saturating_duration_since(s.at) > window);
+    &samples[first..]
+}
+
+fn precise(mbps: f32) -> String {
+    if mbps == 0. {
+        return "0 bps".to_string();
     }
-    out
+    if mbps < 0.001 {
+        format!("{:.0} bps", mbps * 1_000_000.)
+    } else if mbps < 1. {
+        format!("{:.2} kbps", mbps * 1000.)
+    } else if mbps < 1000. {
+        format!("{mbps:.2} Mbps")
+    } else {
+        format!("{:.3} Gbps", mbps / 1000.)
+    }
+}
+
+fn rate_label(mbps: f32) -> String {
+    if mbps > 0. && mbps < 0.01 {
+        precise(mbps)
+    } else {
+        format_rate(mbps)
+    }
+}
+
+fn time_label(secs: f32) -> String {
+    if secs == 0. {
+        "now".into()
+    } else if secs >= 60. {
+        format!("{}m {:02}s", secs as u64 / 60, secs as u64 % 60)
+    } else if secs.fract() > 0. {
+        format!("{secs:.2}s")
+    } else {
+        format!("{secs:.0}s")
+    }
 }
 
 fn fill(points: &[Pos2], base: f32, color: Color32) -> Shape {
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(points.len() * 2);
+    mesh.indices.reserve(points.len().saturating_sub(1) * 6);
     for p in points {
         let i = mesh.vertices.len() as u32;
         mesh.vertices.push(Vertex {
@@ -51,17 +86,27 @@ fn fill(points: &[Pos2], base: f32, color: Color32) -> Shape {
 }
 
 pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
+    plot_window(ui, height, samples, 60);
+}
+
+pub fn plot_window(ui: &mut Ui, height: f32, samples: &[Sample], seconds: u64) {
+    let now = Instant::now();
+    let samples = visible(samples, now, seconds);
     let width = ui.available_width();
     let (outer, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    if !ui.is_rect_visible(outer) {
+        return;
+    }
     let p = ui.painter_at(outer.expand(1.));
-    let label_w = 64.;
+    let label_w = 82.;
     let r = Rect::from_min_max(
         pos2(outer.left() + label_w, outer.top() + 6.),
         pos2(outer.right(), outer.bottom() - 18.),
     );
     let peak = scale(samples);
-    for i in 0..=4 {
-        let y = r.bottom() - r.height() * i as f32 / 4.;
+    let steps = if height > 250. { 8 } else { 4 };
+    for i in 0..=steps {
+        let y = r.bottom() - r.height() * i as f32 / steps as f32;
         p.hline(
             r.x_range(),
             y,
@@ -71,7 +116,7 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
             p.text(
                 pos2(r.left() - 10., y),
                 Align2::RIGHT_CENTER,
-                format_rate(peak * i as f32 / 4.),
+                rate_label(peak * i as f32 / steps as f32),
                 mono(10.5),
                 TEXT_3,
             );
@@ -80,7 +125,7 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
     p.text(
         pos2(r.left(), r.bottom() + 10.),
         Align2::LEFT_CENTER,
-        "60s ago",
+        format!("{} ago", time_label(seconds as f32)),
         font(11., Weight::Regular),
         TEXT_3,
     );
@@ -91,11 +136,24 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
         font(11., Weight::Regular),
         TEXT_3,
     );
-    let now = Instant::now();
-    let x_of =
-        |s: &Sample| r.right() - (now.duration_since(s.at).as_secs_f32() / 60.).min(1.) * r.width();
+    let divisions = if r.width() > 480. { 4 } else { 2 };
+    for i in 1..divisions {
+        let fraction = i as f32 / divisions as f32;
+        let x = r.right() - fraction * r.width();
+        p.vline(x, r.y_range(), Stroke::new(1_f32, GRID));
+        p.text(
+            pos2(x, r.bottom() + 10.),
+            Align2::CENTER_CENTER,
+            time_label(seconds as f32 * fraction),
+            font(11., Weight::Regular),
+            TEXT_3,
+        );
+    }
+    let x_of = |s: &Sample| {
+        r.right() - now.saturating_duration_since(s.at).as_secs_f32() / seconds as f32 * r.width()
+    };
     let y_of = |v: f32| r.bottom() - (v / peak).clamp(0., 1.) * r.height();
-    if samples.len() < 2 {
+    if samples.is_empty() {
         p.text(
             r.center(),
             Align2::CENTER_CENTER,
@@ -106,14 +164,16 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
         return;
     }
     for (series, color, area) in [(0, SERIES_DOWN, true), (1, SERIES_UP, false)] {
-        let pts: Vec<(Pos2, bool)> = samples
-            .iter()
-            .map(|s| {
-                let v = if series == 0 { s.down_mbps } else { s.up_mbps };
-                (pos2(x_of(s), y_of(v)), s.gap_before)
-            })
-            .collect();
-        for run in runs(&pts) {
+        for segment in samples.chunk_by(|_, next| !next.gap_before) {
+            let run: Vec<_> = segment
+                .iter()
+                .map(|s| {
+                    pos2(
+                        x_of(s),
+                        y_of(if series == 0 { s.down_mbps } else { s.up_mbps }),
+                    )
+                })
+                .collect();
             if area && run.len() > 1 {
                 p.add(fill(&run, r.bottom(), tint(color, 40)));
             }
@@ -125,27 +185,31 @@ pub fn plot(ui: &mut Ui, height: f32, samples: &[Sample]) {
         }
     }
     if let Some(hover) = resp.hover_pos().filter(|h| r.contains(*h)) {
-        let Some(s) = samples.iter().min_by(|a, b| {
-            (x_of(a) - hover.x)
-                .abs()
-                .total_cmp(&(x_of(b) - hover.x).abs())
-        }) else {
+        let index = samples.partition_point(|s| x_of(s) < hover.x);
+        let Some(s) = samples[index.saturating_sub(1)..(index + 1).min(samples.len())]
+            .iter()
+            .min_by(|a, b| {
+                (x_of(a) - hover.x)
+                    .abs()
+                    .total_cmp(&(x_of(b) - hover.x).abs())
+            })
+        else {
             return;
         };
         let x = x_of(s);
         p.vline(x, r.y_range(), Stroke::new(1.0_f32, BORDER_STRONG));
         p.circle_filled(pos2(x, y_of(s.down_mbps)), 3.5, SERIES_DOWN);
         p.circle_filled(pos2(x, y_of(s.up_mbps)), 3.5, SERIES_UP);
-        let ago = now.duration_since(s.at).as_secs();
+        let ago = now.saturating_duration_since(s.at).as_secs_f32();
         let lines = [
-            (format!("{ago}s ago"), TEXT_3, None),
+            (format!("{ago:.2}s ago"), TEXT_3, None),
             (
-                format!("Down  {}", format_rate(s.down_mbps)),
+                format!("Down  {}", precise(s.down_mbps)),
                 TEXT,
                 Some(SERIES_DOWN),
             ),
             (
-                format!("Up    {}", format_rate(s.up_mbps)),
+                format!("Up    {}", precise(s.up_mbps)),
                 TEXT,
                 Some(SERIES_UP),
             ),
@@ -190,7 +254,7 @@ pub fn legend(ui: &mut Ui, latest: Option<&Sample>) {
             .layout_no_wrap(name.into(), font(12., Weight::Regular), TEXT_3);
         let val =
             ui.painter()
-                .layout_no_wrap(v.map_or_else(|| "—".into(), format_rate), mono(12.), TEXT);
+                .layout_no_wrap(v.map_or_else(|| "—".into(), rate_label), mono(12.), TEXT);
         (color, n, val)
     })
     .collect();
@@ -212,5 +276,36 @@ pub fn legend(ui: &mut Ui, latest: Option<&Sample>) {
         let vw = v.size().x;
         ui.painter().galley(pos2(x, cy - v.size().y / 2.), v, TEXT);
         x += vw + 16.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zoom_excludes_old_peaks_and_preserves_quiet_traffic() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(60);
+        let samples = [
+            Sample {
+                at: start,
+                down_mbps: 212.,
+                up_mbps: 100.,
+                gap_before: false,
+            },
+            Sample {
+                at: start + Duration::from_secs(45),
+                down_mbps: 0.002,
+                up_mbps: 0.00008,
+                gap_before: false,
+            },
+        ];
+        assert_eq!(visible(&samples, now, 15).len(), 1);
+        assert!(scale(visible(&samples, now, 15)) < 0.01);
+        assert!(scale(visible(&samples, now, 60)) >= 212.);
+        assert_eq!(precise(0.00008), "80 bps");
+        assert_eq!(precise(0.125), "125.00 kbps");
+        assert_eq!(time_label(3.75), "3.75s");
+        assert!(visible(&samples, now + Duration::from_millis(1), 15).is_empty());
     }
 }
