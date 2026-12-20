@@ -270,7 +270,15 @@ def main():
             policy = ROOT / "src/app/lock/com.astra.waypoint.unlock.policy"
             shutil.copy2(policy, folder / policy.name)
             shutil.copy2(policy.with_name("README.md"), folder / "App lock.md")
-        shutil.copy2(ROOT / "README.md", folder / "README.md")
+        # The portable archive has a flat checksum manifest. Inline the setup guides.
+        guide = (ROOT / "GUIDE.md").read_text(encoding="utf-8")
+        for source, anchor in (("docs/mark-vii-usb.md", "mark-vii-health-on-windows"),
+                               ("src/app/lock/README.md", "waypoint-app-lock")):
+            guide = guide.replace(f"]({source})", f"](#{anchor})")
+            guide += "\n" + (ROOT / source).read_text(encoding="utf-8")
+        guide = guide.replace("[release instructions](distribution/README.md)",
+                              "distribution/README.md in the source repository")
+        (folder / "README.md").write_text(guide, encoding="utf-8")
         shutil.copy2(ROOT / "LICENSE", folder / "LICENSE")
         (folder / "Third-party notices.txt").write_text(licenses(target, env, folder / "dependencies.json"), encoding="utf-8")
         (folder / "Start here.txt").write_text(
