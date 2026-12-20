@@ -9,12 +9,12 @@
 *Switches · 52 physical ports on a simulated switch. The amber dot on port 7 flags a change in its counters. Select the port to inspect its traffic.*
 
 > [!IMPORTANT]
-> **0.3.12 preview** · Windows x64 and Linux x64. Preview builds are unsigned. Native hardware qualification and [release checks](GUIDE.md#release-criteria) are still in progress.
+> **Preview software** · Windows x64 and Linux x64. The source on this branch is 0.3.1. Screenshots show the 0.3.12 preview, which adds Mark VII monitoring. Preview builds are unsigned.
 
 ## Quick start
 
 1. **Extract the complete package** into a new folder. Quit any running copy with **Ctrl+Q** first. Keep the helpers beside the application.
-2. **Launch Waypoint.** On Windows, open `Waypoint-0.3.12.exe`. On Linux, run `./waypoint` from the extracted folder in a graphical session. Check the [runtime requirements](GUIDE.md#runtime-dependencies) if it fails to open.
+2. **Launch Waypoint.** On Windows, open the versioned Waypoint executable. On Linux, run `./waypoint` from the extracted folder in a graphical session. Check the [runtime requirements](GUIDE.md#runtime-dependencies) if it fails to open.
 3. **Establish a baseline.** On **Home**, choose **Run checks**. Look at Internet, Gateway and Resolver separately. No VPN account or switch login is required.
 4. **Check a server.** Press **Ctrl+8**, enter a hostname or IP you manage and leave the port blank to inspect the route. Add the service port to test whether it accepts TCP connections.
 
@@ -31,20 +31,6 @@ Press **Ctrl+K** to find a page, site or command. Press **?** for [keyboard shor
 | Investigate a dropout | [Wi-Fi and Monitoring](docs/tour.md#wi-fi-and-monitoring) | Signal changes, gateway replies and outage times |
 | Inspect server hardware | [IPMI](GUIDE.md#ipmi) | Sensors, event log and power state |
 | Manage saved connections | [VPNs](GUIDE.md#vpns) | OS profile, active connection and destination route |
-
-### Which path will my application use?
-
-A Tailscale account can reach a private host while your browser still uses the ordinary system route. For a Proxmox node, select the account in **Simultaneous accounts**, enter the node's private address and choose **Ping host**. Then try the **Proxmox** shortcut on TCP 8006. Use **Diagnostics → Destination** to compare the OS route.
-
-[Account-specific access and Windows host routes →](GUIDE.md#proxmox-and-routed-hosts)
-
-### What changed on the switch?
-
-![VLAN and LACP view showing four trunks, three VLANs and one forwarding LACP group](docs/images/vlans.png)
-
-The same switch reports four trunks and one forwarding LACP group. Port 1 carries tagged VLANs 20 and 300 with PVID 10. Choose **VLANs & LACP** to compare other ports, then return to **Traffic** to check for rising errors.
-
-[How Waypoint interprets VLAN and aggregation data →](GUIDE.md#detecting-trunks-access-ports-and-lacp)
 
 ## Operations and development
 

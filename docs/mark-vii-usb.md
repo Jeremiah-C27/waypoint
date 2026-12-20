@@ -1,5 +1,7 @@
 # Mark VII health on Windows
 
+> Mark VII monitoring requires the 0.3.12 Windows preview. The 0.3.1 source build does not include it.
+
 1. Extract the entire ZIP. Quit older versions and open Waypoint.
 2. Connect USB. In Wi-Fi, choose Pair device if prompted.
 3. Verify the device fingerprint before approval. If your existing SSH key works, the panel connects automatically.

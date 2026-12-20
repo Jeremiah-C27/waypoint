@@ -25,6 +25,8 @@ Compare the VPN and account directory counts. A console name can arrive without 
 
 ## Only one radio shows signal
 
+> Mark VII monitoring requires the 0.3.12 Windows preview. The 0.3.1 source build does not include it.
+
 A connected client interface can report its link signal. An idle radio or access point may still have useful packet and byte counters. In **Wi-Fi → Interfaces**, wait for two samples. See [Mark VII health](mark-vii-usb.md) for gaps, resets and reporting intervals.
 
 ## Protect local data

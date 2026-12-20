@@ -4,9 +4,9 @@
 
 Waypoint is a desktop app for Windows and Linux. Check the route to a server, switch Tailscale accounts, find the switch port for a cable, watch port traffic and manage servers over IPMI.
 
-## 0.3.12 preview
+## 0.3.1 preview
 
-Wi-Fi includes device health, interface traffic, host connection quality and local reports. See [Mark VII setup and monitoring](docs/mark-vii-usb.md) for pairing, saved-password reconnect and reporting limits.
+The separate 0.3.12 Windows preview adds Mark VII support. Its Wi-Fi page includes device health, interface traffic, host connection quality and local reports. See [Mark VII setup and monitoring](docs/mark-vii-usb.md) for pairing, saved-password reconnect and reporting limits.
 
 - **Wi-Fi** follows the first connected radio. Leave the page to pause sampling. Windows uses English netsh output. Linux uses iw or cached NetworkManager data. Missing driver readings remain blank. The channel view uses cached Linux access-point counts where available or samples from your own connection. Gateway latency is shown only for recent checks matching the current adapter.
 - **Monitoring** uses existing checks, traffic, switch and relay data. Optional history stores 24 hours of minute summaries and up to 256 events. A clean exit flushes pending measurements. A crash can still lose the last minute. Reachability counts completed checks, excluding gaps.
@@ -18,7 +18,7 @@ Wi-Fi includes device health, interface traffic, host connection quality and loc
 
 ## Get started
 
-- **Windows x64** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.3.12.exe`. Keep all five helper executables and `wintun.dll` alongside it.
+- **Windows x64** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.3.1.exe`. Keep all four helper executables and `wintun.dll` alongside it.
 - **Linux x64** — Extract the tar.gz or tar.xz archive. Open `waypoint` in the versioned folder and keep `waypoint-tailnets`, `waypoint-ipmi` and `waypoint-teleport` alongside it.
 - **Check which copy is running.** The version is beside Waypoint in the sidebar. Settings shows the full path. If another startup command is saved, choose **Use this copy** to start this build at sign-in. Existing startup settings stay unchanged until you choose to update them.
 - **Open a tool.** Home opens **UniFi port map** and **VLANs & LACP** directly. Use **Teaming & VLANs** for local interfaces and **UniFi Teleport** to sign in and manage sites.
