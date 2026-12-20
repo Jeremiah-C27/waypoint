@@ -2,6 +2,7 @@
 """Build and verify a portable Waypoint desktop package, including its platform helpers."""
 
 import argparse
+import base64
 import gzip
 import hashlib
 import io
@@ -178,6 +179,35 @@ def pack(folder, archive):
                     raise SystemExit("Tar integrity check failed.")
 
 
+def write_picture_guide(folder):
+    """Embed the screenshots so the portable guide works offline in a flat archive."""
+    source = (ROOT / "GUIDE.md").read_text(encoding="utf-8")
+    # The final Markdown navigation links point to repository-only pages.
+    body = source.split("\n[More screenshots]", 1)[0]
+    body = re.sub(r"^# (.+)$", r"<h1>\1</h1>", body, flags=re.MULTILINE)
+    body = re.sub(r"^## (.+)$", r"<h2>\1</h2>", body, flags=re.MULTILINE)
+
+    def embed(match):
+        image = (ROOT / match[1]).read_bytes()
+        return 'src="data:image/png;base64,' + base64.b64encode(image).decode("ascii") + '"'
+
+    body = re.sub(r'src="(docs/images/[a-z-]+\.png)"', embed, body)
+    page = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waypoint in pictures</title>
+<style>
+body{font:16px/1.55 system-ui;background:#101113;color:#eee;margin:auto;max-width:960px;padding:4vw}
+h2{font-size:1.1rem;margin-top:2em;color:#babaff}
+details{border-top:1px solid #36363a;padding:1em 0}
+summary{cursor:pointer}summary:hover,a{color:#babaff}
+img{display:block;width:100%;height:auto;border-radius:10px}
+</style><body>"""
+    (folder / "Guide.html").write_text(
+        page + body + '<p><a href="README.md">Technical reference</a></p></body></html>',
+        encoding="utf-8",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("system", choices=("linux", "windows"))
@@ -270,8 +300,9 @@ def main():
             policy = ROOT / "src/app/lock/com.astra.waypoint.unlock.policy"
             shutil.copy2(policy, folder / policy.name)
             shutil.copy2(policy.with_name("README.md"), folder / "App lock.md")
+        write_picture_guide(folder)
         # The portable archive has a flat checksum manifest. Inline the setup guides.
-        guide = (ROOT / "GUIDE.md").read_text(encoding="utf-8")
+        guide = (ROOT / "REFERENCE.md").read_text(encoding="utf-8")
         for source, anchor in (("docs/mark-vii-usb.md", "mark-vii-health-on-windows"),
                                ("src/app/lock/README.md", "waypoint-app-lock")):
             guide = guide.replace(f"]({source})", f"](#{anchor})")
@@ -286,6 +317,7 @@ def main():
             f"Quit any older copy with Ctrl+Q. Extract the whole archive and open {executable}.\n"
             f"Check for v{release} beside Waypoint in the sidebar. Settings shows the running file.\n"
             "If the login command points elsewhere, choose Use this copy in Settings to change it.\n"
+            "Open Guide.html for illustrated steps. README.md contains the technical reference.\n"
             "Home includes shortcuts to the UniFi port map and VLANs & LACP.\n"
             f"Keep waypoint-tailnets{suffix} beside Waypoint for concurrent Tailscale connections.\n"
             f"Keep waypoint-ipmi{suffix} in this folder. Waypoint starts it when needed.\n{extra}\n"

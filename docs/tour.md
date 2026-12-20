@@ -1,6 +1,6 @@
 # A visual tour of Waypoint
 
-[Quick start](../README.md) · [Operator guide](../GUIDE.md) · [Troubleshooting](troubleshooting.md)
+[Quick start](../README.md) · [Picture guide](../GUIDE.md) · [Troubleshooting](troubleshooting.md)
 
 These screenshots show the Windows 0.3.12 preview running under Wine in an isolated lab. The switch uses synthetic data. Offline indicators, missing adapters and empty account lists reflect the lab environment. Select any image for a larger view.
 
@@ -30,7 +30,7 @@ Press **Ctrl+K**, type part of a command and press **Enter**. Use **Esc** to ret
 
 ![UniFi Teleport with Direct selected and WiFiman available](images/teleport.png)
 
-[VPN profiles](../GUIDE.md#vpns) · [Tailscale routing](../GUIDE.md#proxmox-and-routed-hosts) · [UniFi discovery](../GUIDE.md#finding-all-your-sites-and-switches)
+[VPN profiles](../REFERENCE.md#vpns) · [Tailscale routing](../REFERENCE.md#proxmox-and-routed-hosts) · [UniFi discovery](../REFERENCE.md#finding-all-your-sites-and-switches)
 
 ## Ethernet
 
@@ -42,7 +42,7 @@ Use **Adapters** to identify the link, speed and addresses of the physical inter
 
 ![Teaming showing the Windows configuration read failure and Try again action](images/teaming.png)
 
-[Windows teaming](../GUIDE.md#windows) · [Linux VLANs](../GUIDE.md#tagged-interfaces-on-linux)
+[Windows teaming](../REFERENCE.md#windows) · [Linux VLANs](../REFERENCE.md#tagged-interfaces-on-linux)
 
 ## Switches
 
@@ -58,7 +58,7 @@ Switch to **VLANs & LACP**. Compare the tagged membership of **Lobby AP** with *
 
 ![Lobby AP shown as a trunk with tagged VLANs 20 and 300 and Reception as an access port](images/vlans.png)
 
-[Port monitoring](../GUIDE.md#snmpv3-monitor) · [Cable lookup](../GUIDE.md#locate-a-cable-with-snmpv3)
+[Port monitoring](../REFERENCE.md#snmpv3-monitor) · [Cable lookup](../REFERENCE.md#locate-a-cable-with-snmpv3)
 
 ## IPMI
 
@@ -66,7 +66,7 @@ Use the server's management controller address. Connect to read sensors, events 
 
 ![IPMI management address, authentication and optional saved server settings](images/ipmi.png)
 
-[IPMI reference](../GUIDE.md#ipmi)
+[IPMI reference](../REFERENCE.md#ipmi)
 
 ## Wi-Fi and Monitoring
 
@@ -88,4 +88,4 @@ Use **Monitoring** to compare an outage with recent traffic and health checks. C
 
 ![Settings with app lock, inventory protection, recovery and running version](images/settings.png)
 
-[Destination checks](../GUIDE.md#check-a-destination) · [Keyboard reference](../GUIDE.md#keyboard)
+[Destination checks](../REFERENCE.md#check-a-destination) · [Keyboard reference](../REFERENCE.md#keyboard)

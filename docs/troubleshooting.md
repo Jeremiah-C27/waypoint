@@ -1,6 +1,6 @@
 # Troubleshooting Waypoint
 
-[Quick start](../README.md) · [Visual tour](tour.md) · [Operator guide](../GUIDE.md)
+[Quick start](../README.md) · [Visual tour](tour.md) · [Picture guide](../GUIDE.md)
 
 ## The wrong version opens
 
@@ -11,17 +11,17 @@ Quit with **Ctrl+Q**. Closing the window can leave a copy running in the tray. E
 1. In **Tailscale → Simultaneous accounts**, check the selected account and subnet. **Ping host** checks the destination. A peer ping only checks the path to the Tailscale peer.
 2. Press **Ctrl+8**. Check the same IP with the port blank. Compare the selected interface and gateway with the expected route. Overlapping office and home subnets can send traffic to different machines.
 3. Test the actual service port. ICMP can be blocked even when TCP works. For Proxmox, try the account's HTTPS shortcut on port 8006. If the certificate name differs, use the trusted hostname that matches the certificate.
-4. If another Windows program needs the original address, review the [experimental single-host route limits](../GUIDE.md#proxmox-and-routed-hosts) first. A route applies to one node. Remove it when finished.
+4. If another Windows program needs the original address, review the [experimental single-host route limits](../REFERENCE.md#proxmox-and-routed-hosts) first. A route applies to one node. Remove it when finished.
 
 **Settings → Repair Waypoint networking** closes temporary links across accounts. This can interrupt other work. Use it only after checking which links are active.
 
 ## A UniFi site has no networks or switches
 
-Compare the VPN and account directory counts. A console name can arrive without its LAN list. Verify the exact site in UniFi Network, including the server type and site path. Use the [inventory guide](../GUIDE.md#background-inventory) to check available sources. Only enter a subnet you have confirmed belongs to that site.
+Compare the VPN and account directory counts. A console name can arrive without its LAN list. Verify the exact site in UniFi Network, including the server type and site path. Use the [inventory guide](../REFERENCE.md#background-inventory) to check available sources. Only enter a subnet you have confirmed belongs to that site.
 
 ## A switch shows blanks or a surprising port count
 
-**Preview port map** takes one reading. Use **Monitor all ports** and wait for another sample to calculate rates. The table can include logical interfaces alongside physical ports. Missing VLAN or LACP fields mean the switch supplied insufficient evidence. Check [how membership is determined](../GUIDE.md#detecting-trunks-access-ports-and-lacp) before changing a team.
+**Preview port map** takes one reading. Use **Monitor all ports** and wait for another sample to calculate rates. The table can include logical interfaces alongside physical ports. Missing VLAN or LACP fields mean the switch supplied insufficient evidence. Check [how membership is determined](../REFERENCE.md#detecting-trunks-access-ports-and-lacp) before changing a team.
 
 ## Only one radio shows signal
 
