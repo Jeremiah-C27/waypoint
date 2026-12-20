@@ -4,7 +4,7 @@
 
 Waypoint is a desktop app for Windows and Linux. Check the route to a server, switch Tailscale accounts, find the switch port for a cable, watch port traffic and manage servers over IPMI.
 
-## 0.3.12 preview
+## 0.3.26
 
 Wi-Fi includes device health, interface traffic, host connection quality and local reports. See [Mark VII setup and monitoring](docs/mark-vii-usb.md) for pairing, saved-password reconnect and reporting limits.
 
@@ -19,7 +19,7 @@ Wi-Fi includes device health, interface traffic, host connection quality and loc
 ## Get started
 
 - **Windows x64 Setup** — Run the new setup executable, choose **Install**, then approve closing Waypoint. Setup updates your Start menu copy and opens it. When moving from 0.3.18 or earlier, press **Ctrl+Q** in the old window once and click **Retry**. Save your work first. Waypoint-managed tunnels, temporary routes and monitoring can stop.
-- **Windows portable** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.3.20.exe`. Keep all five helper executables and `wintun.dll` alongside it.
+- **Windows portable** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.3.26.exe`. Keep all five helper executables and `wintun.dll` alongside it.
 - **Linux x64** — Extract the tar.gz or tar.xz archive. Open `waypoint` in the versioned folder and keep `waypoint-tailnets`, `waypoint-ipmi` and `waypoint-teleport` alongside it.
 - **Check which copy is running.** The version is beside Waypoint in the sidebar. Settings shows the full path. If another startup command is saved, choose **Use this copy** to start this build at sign-in. On Windows, approving the switch also moves Start at login if it pointed to the running copy. Other startup commands stay unchanged.
 - **Open a tool.** Home opens **UniFi port map** and **VLANs & LACP** directly. Use **Teaming & VLANs** for local interfaces and **UniFi Teleport** to sign in and manage sites.
@@ -335,7 +335,7 @@ Open **Diagnostics → Destination** with Ctrl+8. Enter one hostname or IP addre
 - The system resolver returns up to six distinct unicast addresses for testing. An IP literal skips DNS. For each address Waypoint asks the kernel for the selected route, interface, source address and gateway.
 - An optional required Tailscale account is checked before name resolution and again before results are accepted. Selecting an account suggests `Tailscale` on Windows or `tailscale0` on Linux. The interface requirement applies to TCP. DNS uses the system resolver.
 - If the path uses the wrong interface, Waypoint skips the TCP connection. With an interface requirement, it binds to that interface on Linux or the matching local source address on Windows. Windows routing policy can change after this check. The TCP timeout is three seconds. A successful result confirms a TCP handshake only. Waypoint sends no application data. A timeout cannot by itself identify a firewall or an offline host.
-- Ctrl+S saves or removes a destination. Up to 32 saved entries appear in the tray. They include the host, port and optional interface and account details in `destinations.json` in the configuration directory. The last 20 results stay in memory. **What changed?** compares with the last success for the same target. Preview the summary before copying it. It omits hostnames, addresses, ports, interfaces and account names.
+- Ctrl+S saves a destination (repeating Ctrl+S keeps it saved). Up to 32 saved entries appear in the tray. They include the host, port and optional interface and account details in `destinations.json` in the configuration directory. The last 20 results stay in memory. **What changed?** compares with the last success for the same target. Preview the summary before copying it. It omits hostnames, addresses, ports, interfaces and account names.
 
 ## Tray and notifications
 
@@ -402,7 +402,7 @@ Inter 4.1 and JetBrains Mono 2.304 are bundled under `assets/fonts` with their S
 
 ## Build on a dedicated machine
 
-Use the pinned Rust toolchain, Go 1.27.4 or later, Python 3.9 or later and CMake. Run from the repository root. The packaging script builds the app and its platform helpers, includes dependency notices, checks the versioned archive and writes it and a SHA-256 file to `target/`. Override the output directory with `--out`. Use `--compact` for smaller archives. The compact Windows build needs 7-Zip on the build machine. Windows packaging verifies the official [Wintun](https://www.wintun.net/) 0.14.1 archive. Set `WAYPOINT_WINTUN_ZIP` to its local path for an offline build. The package binds the Tailscale and Teleport helpers by SHA-256. For development, build tools/waypoint-tailnets into the app folder and set WAYPOINT_TAILNETS_SHA256 to its hex digest before compiling Rust. To use Direct with a development build, build the helper in `tools/waypoint-teleport`, put it beside the debug binary and set `WAYPOINT_TELEPORT_SHA256` to its SHA-256 hex digest when compiling the Rust app.
+Use the pinned Rust toolchain, Go 1.27.4 or later, Python 3.11 or later and CMake. Run from the repository root. The packaging script builds the app and its platform helpers, includes dependency notices, checks the versioned archive and writes it and a SHA-256 file to `target/`. Override the output directory with `--out`. Use `--compact` for smaller archives. The compact Windows build needs 7-Zip on the build machine. Windows packaging verifies the official [Wintun](https://www.wintun.net/) 0.14.1 archive. Set `WAYPOINT_WINTUN_ZIP` to its local path for an offline build. The package binds the Tailscale and Teleport helpers by SHA-256. For development, build tools/waypoint-tailnets into the app folder and set WAYPOINT_TAILNETS_SHA256 to its hex digest before compiling Rust. To use Direct with a development build, build the helper in `tools/waypoint-teleport`, put it beside the debug binary and set `WAYPOINT_TELEPORT_SHA256` to its SHA-256 hex digest when compiling the Rust app.
 
 - **Windows x64** — Install Visual Studio C++ Build Tools, a Windows SDK and NASM for a native MSVC build. Run `python scripts/build-desktop.py windows`. To cross-compile from Linux, install MinGW-w64 with windres and NASM, add the target with `rustup target add x86_64-pc-windows-gnu`, then run `python3 scripts/build-desktop.py windows`.
 - **Linux x64** — Install a C compiler, pkg-config and D-Bus development headers. Run `python3 scripts/build-desktop.py linux`.

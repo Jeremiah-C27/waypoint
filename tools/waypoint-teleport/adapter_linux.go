@@ -33,7 +33,11 @@ func routesFor(dev tun.Device) ([]routeRecord, error) {
 		}
 	}
 	var out []routeRecord
-	for _, family := range []string{"-4", "-6"} {
+	families := []string{"-4"}
+	if _, err := os.Stat("/proc/sys/net/ipv6"); err == nil {
+		families = append(families, "-6")
+	}
+	for _, family := range families {
 		raw, err := ipCommand("-j", family, "route", "show", "table", "all")
 		var rows []struct {
 			Dst, Dev, Type string
@@ -71,6 +75,10 @@ func createAdapter(name string, p plan) (tun.Device, error) {
 	for _, addr := range p.addresses {
 		params := []string{"address", "add", addr.String(), "dev", name}
 		if addr.Addr().Is6() {
+			if _, err := os.Stat("/proc/sys/net/ipv6"); err != nil {
+				continue
+			}
+			_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+name+"/disable_ipv6", []byte("0\n"), 0o644)
 			params = append(params, "nodad")
 		}
 		if _, err = ipCommand(params...); err != nil {

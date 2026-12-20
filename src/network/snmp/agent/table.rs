@@ -110,7 +110,7 @@ impl Session {
     ) -> Result<(BTreeMap<[u32; N], T>, bool), Problem> {
         let mut rows = BTreeMap::new();
         let mut cursor = Oid::from(root).map_err(|_| Problem::Format)?;
-        let mut last = [0; N];
+        let mut last: Option<[u32; N]> = None;
         let mut repeats = if root == DESCR || root == NAME {
             12
         } else {
@@ -146,14 +146,14 @@ impl Session {
                     return Err(Problem::Format);
                 }
                 let index = std::array::from_fn(|i| suffix[i] as u32);
-                if index <= last {
+                if last.is_some_and(|prev| index <= prev) {
                     return Err(Problem::Format);
                 }
                 if seen == limit {
                     return Ok((rows, true));
                 }
                 seen += 1;
-                last = index;
+                last = Some(index);
                 cursor = Oid::from(&numbers).map_err(|_| Problem::Format)?;
                 if let Some(v) = parse(value) {
                     rows.insert(index, v);

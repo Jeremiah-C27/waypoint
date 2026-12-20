@@ -13,7 +13,7 @@ function Invoke-Setup([string]$File) {
 }
 Invoke-Setup $setup
 $files = @('Waypoint.exe','waypoint-ipmi.exe','waypoint-lbfo.exe','waypoint-tailnets.exe',
-           'waypoint-health.exe', 'waypoint-teleport.exe','wintun.dll','Third-party notices.txt','dependencies.json','LICENSE.txt','Uninstall.exe')
+           'waypoint-health.exe', 'waypoint-teleport.exe','wintun.dll','Wintun license.txt','Third-party notices.txt','dependencies.json','LICENSE.txt','Uninstall.exe')
 foreach ($name in $files) {
     if (!(Test-Path (Join-Path $dir $name))) { throw "Missing $name" }
 }
@@ -27,5 +27,12 @@ try {
 }
 if ($before -ne (Get-FileHash "$dir\Waypoint.exe").Hash) { throw 'Aborted installation changed the app' }
 Invoke-Setup $setup
-Invoke-Setup "$dir\Uninstall.exe"
+$uninstaller = Join-Path $env:TEMP "Waypoint-uninstall-$Version.exe"
+Copy-Item -Path "$dir\Uninstall.exe" -Destination $uninstaller -Force
+try {
+    $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
+    if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exited with $($uninstall.ExitCode)" }
+} finally {
+    Remove-Item -Path $uninstaller -Force -ErrorAction SilentlyContinue
+}
 if ((Test-Path $dir) -or (Test-Path $shortcut)) { throw 'Uninstall left application files behind' }

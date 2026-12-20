@@ -27,8 +27,19 @@ fn open() -> Result<Vault> {
     let dirs = directories::ProjectDirs::from("com", "Astra", "Waypoint")
         .ok_or("No application data directory.")?;
     let dir = dirs.data_local_dir();
-    std::fs::create_dir_all(dir).map_err(|_| "Cannot create application directory.")?;
-    Vault::open(&dir.join("profiles.sqlite3"), &Device::new()?)
+    crate::config::create_private_dir(dir).map_err(|_| "Cannot create application directory.")?;
+    let db = dir.join("profiles.sqlite3");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&db);
+    }
+    Vault::open(&db, &Device::new()?)
 }
 
 impl VaultPage {
@@ -55,11 +66,12 @@ impl VaultPage {
 
     pub fn tick(&mut self, ctx: &egui::Context, m: &Monitor) {
         if let Some(last) = self.activity {
-            if last.elapsed() >= Duration::from_secs(300) {
+            let elapsed = last.elapsed();
+            if elapsed >= Duration::from_secs(300) {
                 self.lock();
                 m.info("Vault locked after 5 minutes of inactivity", Tone::Info);
             } else {
-                ctx.request_repaint_after(Duration::from_secs(1));
+                ctx.request_repaint_after(Duration::from_secs(300).saturating_sub(elapsed));
             }
         }
     }

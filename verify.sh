@@ -9,6 +9,7 @@ apt-get install -qy --no-install-recommends libglx-mesa0 libxrandr2 libxi6 libxc
     go mod verify
     CGO_ENABLED=0 go build -mod=readonly -o ../../target/debug/waypoint-ipmi .
 )
+export WAYPOINT_IPMI_SHA256="$(sha256sum target/debug/waypoint-ipmi | cut -d ' ' -f 1)"
 (
     cd tools/waypoint-lbfo
     test -z "$(gofmt -l *.go)"

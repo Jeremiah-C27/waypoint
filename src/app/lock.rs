@@ -39,7 +39,7 @@ fn read(path: &Path) -> io::Result<u8> {
 
 fn save(path: &Path, minutes: u8) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(dir)?;
+    crate::config::create_private_dir(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(file, "{minutes}")?;
     file.as_file().sync_all()?;

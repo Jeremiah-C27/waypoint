@@ -111,6 +111,8 @@ def assemble(build, site, key, previous):
         shutil.copy2(str(source) + ".sha256", str(staged) + ".sha256")
         verify_installer(staged, require_signature=bool(base))
         downloads.append((f"windows/{setup}", "Windows · Setup"))
+    elif base:
+        raise ValueError(f"Missing Windows installer: {build / 'windows' / setup}")
     (site / "changes").mkdir(exist_ok=True)
     (site / "changes" / f"{version}.txt").write_text(notes + "\n")
     feed = json.dumps(dict(version=version, notes=notes), ensure_ascii=False) + "\n"

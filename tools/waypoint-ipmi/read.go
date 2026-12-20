@@ -129,7 +129,9 @@ func sensors(ctx context.Context, c *client.Client) reply {
 	if info.RecordCount == 0 {
 		return r
 	}
-	for entry := range c.GetSensorsStream(ctx) {
+	streamCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	for entry := range c.GetSensorsStream(streamCtx) {
 		if entry.Err != nil {
 			if len(r.Sensors) == 0 {
 				return reply{Error: problem(entry.Err)}
@@ -180,7 +182,9 @@ func events(ctx context.Context, c *client.Client) reply {
 	// SEL handles can have gaps. Follow the BMC's next-record pointers,
 	// retain the latest 64 entries and bound both time and records read.
 	seen := map[uint16]bool{}
-	for entry := range c.GetSELEntriesStream(ctx, 0) {
+	streamCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	for entry := range c.GetSELEntriesStream(streamCtx, 0) {
 		if entry.Err != nil {
 			if len(r.Events) == 0 {
 				return reply{Error: problem(entry.Err)}

@@ -73,7 +73,7 @@ Architecture: $arch
 Section: net
 Priority: optional
 Maintainer: Waypoint maintainers
-Depends: ${libs#shlibs:Depends=}, apt, curl, coreutils, libc-bin, iproute2, iputils-ping, libgl1, libegl1, libx11-6, libxi6, libxrandr2, libxcursor1, libxkbcommon-x11-0, libwayland-client0
+Depends: ${libs#shlibs:Depends=}, apt, curl, gnupg | gpg, coreutils, libc-bin, iproute2, iputils-ping, libgl1, libegl1, libx11-6, libxi6, libxrandr2, libxcursor1, libxkbcommon-x11-0, libwayland-client0
 Recommends: network-manager
 Suggests: network-manager-gnome, libgtk-3-bin, iperf3, zenity | kdialog, pkexec
 Description: $summary
@@ -90,7 +90,7 @@ Version: $version
 Release: 1
 Summary: $summary
 License: MIT
-Requires: curl, coreutils, glibc-common, iproute, iputils, libglvnd-glx, libglvnd-egl, libX11, libXi, libXrandr, libXcursor, libxkbcommon-x11, libwayland-client
+Requires: curl, gnupg2, coreutils, glibc-common, iproute, iputils, libglvnd-glx, libglvnd-egl, libX11, libXi, libXrandr, libXcursor, libxkbcommon-x11, libwayland-client
 Recommends: NetworkManager, dnf
 Suggests: nm-connection-editor, gtk3, dnf-plugins-core, iperf3, zenity, polkit
 

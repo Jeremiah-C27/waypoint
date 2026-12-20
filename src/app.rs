@@ -749,7 +749,7 @@ impl Desktop {
         if consume(shortcut(cmd, Key::Q)) {
             return self.exec(ctx, v, Cmd::Quit);
         }
-        if consume(shortcut(cmd, Key::W)) {
+        if !typing && consume(shortcut(cmd, Key::W)) {
             return self.exec(ctx, v, Cmd::HideToTray);
         }
         if consume(shortcut(cmd, Key::R)) {
@@ -758,7 +758,7 @@ impl Desktop {
         if consume(shortcut(cmd, Key::Comma)) {
             return self.go(Page::Settings);
         }
-        if consume(shortcut(cmd | Modifiers::SHIFT, Key::D)) {
+        if !typing && consume(shortcut(cmd | Modifiers::SHIFT, Key::D)) {
             return self.exec(ctx, v, Cmd::DisconnectAll);
         }
         for (k, p) in [

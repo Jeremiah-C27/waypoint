@@ -24,6 +24,8 @@ pub(super) struct Switches {
     cables: Option<Map>,
     error: Option<String>,
     loading: Job<Result<Map, String>>,
+    revision: Option<u64>,
+    loading_revision: Option<u64>,
 }
 
 impl Switches {
@@ -108,16 +110,25 @@ impl Switches {
             self.port_tab = true;
             return;
         }
+        let revision = m.lock().revision;
+        if self.revision != Some(revision) {
+            self.revision = Some(revision);
+            self.cables = None;
+            self.last = None;
+        }
         if let Some(result) = self.loading.poll() {
-            self.last = Some(Instant::now());
-            match result {
-                Ok(map) => {
-                    self.cables = Some(map);
-                    self.error = None;
-                }
-                Err(e) => {
-                    self.error = Some(e);
-                    self.cables = None;
+            let matches = self.loading_revision.take() == Some(revision);
+            if matches {
+                self.last = Some(Instant::now());
+                match result {
+                    Ok(map) => {
+                        self.cables = Some(map);
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.cables = None;
+                    }
                 }
             }
         }
@@ -126,6 +137,7 @@ impl Switches {
                 .last
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
         {
+            self.loading_revision = Some(revision);
             self.loading.start(lldp::read);
         }
         if self.loading.busy() {

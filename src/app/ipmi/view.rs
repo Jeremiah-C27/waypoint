@@ -246,7 +246,7 @@ impl Panel {
         }
         ui.add_space(6.);
         let mut tab = self.tab;
-        ui.add_enabled_ui(!busy && allowed, |ui| {
+        ui.add_enabled_ui(!busy && allowed && !self.overlay(), |ui| {
             widgets::segmented(
                 ui,
                 &mut tab,

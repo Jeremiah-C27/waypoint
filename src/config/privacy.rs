@@ -26,7 +26,7 @@ const INVALID: &str =
     "Cannot verify local inventory. Check the file and its original keyring before retrying.";
 const BUSY: &str = "Another inventory update is in progress. Try saving again.";
 
-static KEY: OnceLock<Result<Bytes, String>> = OnceLock::new();
+static KEY: OnceLock<Bytes> = OnceLock::new();
 static STARTUP: Mutex<Option<mpsc::Receiver<Result<Bytes, String>>>> = Mutex::new(None);
 static STATUS: Mutex<State> = Mutex::new(State::Off);
 enum State {
@@ -146,7 +146,16 @@ fn lock(dir: &Path, name: &str) -> Result<InventoryLock, String> {
         .truncate(false)
         .open(dir.join(name))
         .map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|_| BUSY)?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return Err(BUSY.into()),
+        }
+    }
     #[cfg(unix)]
     let lock = InventoryLock(lock);
     Ok(lock)
@@ -283,26 +292,39 @@ pub fn prepare() {
 }
 
 fn active_key() -> Result<&'static [u8], String> {
-    KEY.get_or_init(|| {
-        STARTUP
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or(LOCKED)?
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| LOCKED)?
-    })
-    .as_ref()
-    .map(|v| v.as_slice())
-    .map_err(Clone::clone)
+    if let Some(key) = KEY.get() {
+        return Ok(key.as_slice());
+    }
+    let rx = STARTUP.lock().unwrap().take();
+    if let Some(rx) = rx {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(key)) => {
+                let _ = KEY.set(key);
+                return KEY.get().map(|k| k.as_slice()).ok_or_else(|| LOCKED.into());
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Keep the receiver so a slower keyring prompt can still complete.
+                *STARTUP.lock().unwrap() = Some(rx);
+                return Err(LOCKED.into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+    let key = keyring_key(false)?;
+    let _ = KEY.set(key);
+    KEY.get().map(|k| k.as_slice()).ok_or_else(|| LOCKED.into())
 }
 
 fn enable() -> Result<(), String> {
     let dir = config_dir().ok_or("No configuration directory")?;
     let _guard = lock(&dir, ".inventory-enable.lock")?;
     let key = keyring_key(read(&dir.join(MARKER), 64)?.is_none())?;
-    KEY.set(Ok(key)).map_err(|_| LOCKED)?;
-    migrate(&dir, active_key()?)
+    let result = migrate(&dir, &key);
+    if result.is_ok() || read(&dir.join(MARKER), 64)?.is_some() {
+        let _ = KEY.set(key);
+    }
+    result
 }
 
 pub fn inventory_protected() -> bool {
@@ -312,7 +334,7 @@ pub fn settings(ui: &mut eframe::egui::Ui) {
     let mut status = STATUS.lock().unwrap();
     ui.horizontal_wrapped(|ui| {
         ui.label("Local inventory").on_hover_text(
-            "IPMI profiles, destinations, Tailscale profiles, WiFiman path, monitoring history, Wi-Fi client assessments, UniFi bookmarks and inventory"
+            "IPMI profiles, destinations, Tailscale profiles, monitoring history, Wi-Fi client assessments, UniFi bookmarks and inventory"
         );
         match &*status {
             State::Off => {

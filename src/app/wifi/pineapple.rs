@@ -147,7 +147,7 @@ impl Sensor {
                     if matches!(
                         event,
                         Err(Issue::Usb | Issue::Transport | Issue::SessionEnded)
-                    ) && matches!(self.last, Some(Ok(_)))
+                    ) && (matches!(self.last, Some(Ok(_))) || self.identity.is_some())
                         && self.alerts.reconnect()
                     {
                         self.reconnect = self.identity;
@@ -165,13 +165,14 @@ impl Sensor {
         let focused = ctx.input(|i| i.focused);
         self.returned(focused);
         let now = Instant::now();
-        if let Some((at, result)) = self.job.poll()
-            && self.enabled == Some(true)
-            && now.saturating_duration_since(at) <= INTERVAL
-        {
-            self.record(at, result);
-            if let Some(settings) = self.should_open(visible && focused) {
-                ctx.open_url(egui::OpenUrl::new_tab(settings.url()));
+        if let Some((at, result)) = self.job.poll() {
+            if self.enabled == Some(true) && now.saturating_duration_since(at) <= INTERVAL {
+                self.record(at, result);
+                if let Some(settings) = self.should_open(visible && focused) {
+                    ctx.open_url(egui::OpenUrl::new_tab(settings.url()));
+                }
+            } else {
+                self.approval = Approval::Idle;
             }
         }
         #[cfg(windows)]

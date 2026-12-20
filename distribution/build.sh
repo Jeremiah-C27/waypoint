@@ -8,9 +8,15 @@ cd "$source_dir"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
 notes="$root/distribution/notes/$version.txt"
 [[ -s $notes && ! -e $out ]] || { echo "Need $notes and a fresh output directory" >&2; exit 1; }
-if [[ -n ${WAYPOINT_RELEASE_URL:-} && ! ${WAYPOINT_RELEASE_FINGERPRINT:-} =~ ^[A-Fa-f0-9]{40}$ ]]; then
-    echo "Set WAYPOINT_RELEASE_FINGERPRINT to the primary OpenPGP fingerprint" >&2
-    exit 1
+if [[ -n ${WAYPOINT_RELEASE_URL:-} ]]; then
+    if [[ ! ${WAYPOINT_RELEASE_URL} =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*$ ]]; then
+        echo "WAYPOINT_RELEASE_URL must be an HTTPS origin and optional path without a trailing slash" >&2
+        exit 1
+    fi
+    if [[ ! ${WAYPOINT_RELEASE_FINGERPRINT:-} =~ ^[A-Fa-f0-9]{40}$ ]]; then
+        echo "Set WAYPOINT_RELEASE_FINGERPRINT to the primary OpenPGP fingerprint" >&2
+        exit 1
+    fi
 fi
 mkdir -p "$out"
 printf '%s\n' "${WAYPOINT_RELEASE_FINGERPRINT:-}" > "$out/fingerprint"

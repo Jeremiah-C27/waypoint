@@ -74,6 +74,8 @@ fn clean(s: &str) -> String {
         .map(|c| {
             if matches!(c, '·' | '—' | '–') {
                 '-'
+            } else if matches!(c, '\t' | '\r' | '\n') {
+                ' '
             } else if c.is_ascii_graphic() || c == ' ' || winansi(c).is_some() {
                 c
             } else {

@@ -36,7 +36,10 @@ VIAddVersionKey "LegalCopyright" "AstraRMM"
   FileClose $0
 !macroend
 
-!macro Preflight
+!macro Preflight retries
+  StrCpy $6 0
+  retry:
+  ClearErrors
   !insertmacro CheckClosed "Waypoint.exe"
   !insertmacro CheckClosed "waypoint-ipmi.exe"
   !insertmacro CheckClosed "waypoint-lbfo.exe"
@@ -46,12 +49,17 @@ VIAddVersionKey "LegalCopyright" "AstraRMM"
   !insertmacro CheckClosed "wintun.dll"
   Return
   busy:
+  IntOp $6 $6 + 1
+  IntCmp $6 ${retries} +3 +1 +3
+  Sleep 500
+  Goto retry
   MessageBox MB_OK|MB_ICONSTOP "Quit Waypoint with Ctrl+Q and close all its helpers, then retry." /SD IDOK
   Abort
 !macroend
 
 Function .onInit
   ${IfNot} ${RunningX64}
+    MessageBox MB_OK|MB_ICONSTOP "Waypoint requires 64-bit Windows." /SD IDOK
     Abort
   ${EndIf}
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\AstraRMM\Waypoint"
@@ -66,11 +74,11 @@ Function .onInit
 FunctionEnd
 
 Function CheckReady
-  !insertmacro Preflight
+  !insertmacro Preflight 10
 FunctionEnd
 
 Function un.onInit
-  !insertmacro Preflight
+  !insertmacro Preflight 0
 FunctionEnd
 
 Section
@@ -116,6 +124,7 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$SMPROGRAMS\Waypoint.lnk"
+  ClearErrors
   Delete "$INSTDIR\Waypoint.exe"
   Delete "$INSTDIR\waypoint-ipmi.exe"
   Delete "$INSTDIR\waypoint-lbfo.exe"
@@ -127,7 +136,15 @@ Section "Uninstall"
   Delete "$INSTDIR\Third-party notices.txt"
   Delete "$INSTDIR\dependencies.json"
   Delete "$INSTDIR\LICENSE.txt"
+  IfErrors 0 +3
+    MessageBox MB_OK|MB_ICONSTOP "Some Waypoint files are still in use. Close Waypoint and retry uninstall." /SD IDOK
+    Abort
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Waypoint"
+  ${If} $0 == '"$INSTDIR\Waypoint.exe" --hidden'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Waypoint"
+  ${EndIf}
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
+  RMDir "$LOCALAPPDATA\Programs\AstraRMM"
   DeleteRegKey HKCU "${REGKEY}"
 SectionEnd

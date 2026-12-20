@@ -107,7 +107,19 @@ func share(client, network string) error {
 	defer cancel()
 	lc := new(local.Client)
 	st, err := lc.Status(ctx)
-	if err != nil || st.BackendState != "Running" || len(st.TailscaleIPs) == 0 || !st.TailscaleIPs[0].Is4() {
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	var tsIP netip.Addr
+	for _, ip := range st.TailscaleIPs {
+		if ip.Is4() && cgnat.Contains(ip) {
+			tsIP = ip
+			break
+		}
+	}
+	if err != nil || st.BackendState != "Running" || !tsIP.IsValid() {
+		return errors.New("Start the Tailscale client on this router first.")
+	}
+	tsIface, err := lanInterface(netip.PrefixFrom(tsIP, 32))
+	if err != nil {
 		return errors.New("Start the Tailscale client on this router first.")
 	}
 	peer, err := lc.WhoIs(ctx, allowed.String())
@@ -116,12 +128,12 @@ func share(client, network string) error {
 	}
 	cfg := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
 		var bindErr error
-		if err := raw.Control(func(fd uintptr) { bindErr = unix.BindToDevice(int(fd), "tailscale0") }); err != nil {
+		if err := raw.Control(func(fd uintptr) { bindErr = unix.BindToDevice(int(fd), tsIface.Name) }); err != nil {
 			return err
 		}
 		return bindErr
 	}}
-	socket, err := cfg.Listen(ctx, "tcp4", netip.AddrPortFrom(st.TailscaleIPs[0], inventoryPort).String())
+	socket, err := cfg.Listen(ctx, "tcp4", netip.AddrPortFrom(tsIP, inventoryPort).String())
 	if err != nil {
 		return err
 	}

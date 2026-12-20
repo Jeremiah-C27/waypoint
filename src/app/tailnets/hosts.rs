@@ -130,11 +130,6 @@ pub(super) fn can_open(status: &Status, value: &str, filter: &str) -> bool {
         return false;
     }
     let addr = value.parse::<std::net::IpAddr>().ok();
-    if let Some(std::net::IpAddr::V4(ip)) = addr
-        && ip.is_private()
-    {
-        return route(status, ip).is_some_and(|(net, _)| filter.is_empty() || filter == net);
-    }
     let mut matches = status.peers.iter().filter(|p| {
         if let Some(ip) = addr {
             return p.ip == value || p.addresses.contains(&ip);
@@ -144,10 +139,15 @@ pub(super) fn can_open(status: &Status, value: &str, filter: &str) -> bool {
                 .split_once('.')
                 .is_some_and(|(short, _)| short.eq_ignore_ascii_case(value))
     });
-    matches
-        .next()
-        .is_some_and(|p| p.online && !p.router_id.is_empty())
-        && matches.next().is_none()
+    if let Some(peer) = matches.next() {
+        return peer.online && !peer.router_id.is_empty() && matches.next().is_none();
+    }
+    if let Some(std::net::IpAddr::V4(ip)) = addr
+        && ip.is_private()
+    {
+        return route(status, ip).is_some_and(|(net, _)| filter.is_empty() || filter == net);
+    }
+    false
 }
 
 fn pasted(s: &str) -> impl Iterator<Item = Ipv4Addr> + '_ {

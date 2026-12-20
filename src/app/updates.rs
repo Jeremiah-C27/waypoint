@@ -4,7 +4,9 @@ use serde::Deserialize;
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 fn base() -> Option<&'static str> {
-    option_env!("WAYPOINT_RELEASE_URL").filter(|url| url.starts_with("https://"))
+    option_env!("WAYPOINT_RELEASE_URL")
+        .map(|url| url.trim_end_matches('/'))
+        .filter(|url| url.starts_with("https://"))
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -44,7 +46,7 @@ fn available(json: &str, installed: &str) -> Result<Option<Release>, ()> {
 fn record_version(dir: &std::path::Path, candidate: &str) -> Result<(), ()> {
     use std::fs;
     let number = version(candidate).ok_or(())?;
-    fs::create_dir_all(dir).map_err(|_| ())?;
+    crate::config::create_private_dir(dir).map_err(|_| ())?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -64,7 +66,7 @@ fn persist_version(dir: &std::path::Path, candidate: &str, number: [u32; 3]) -> 
     use std::{fs, io::Write};
     let path = dir.join("release.version");
     match fs::read_to_string(&path) {
-        Ok(previous) => match number.cmp(&version(&previous).ok_or(())?) {
+        Ok(previous) => match number.cmp(&version(previous.trim()).ok_or(())?) {
             std::cmp::Ordering::Less => return Err(()),
             std::cmp::Ordering::Equal => return Ok(()),
             std::cmp::Ordering::Greater => {}

@@ -61,7 +61,7 @@ impl Layout {
         let fit = (((width - gap + 4.) / (min + 4.)).floor() as usize).max(1);
         let banks = columns.div_ceil(fit);
         let cols = columns.div_ceil(banks);
-        let size = (((width - gap + 4.) / cols as f32).floor() - 4.).min(52.);
+        let size = (((width - gap + 4.) / cols as f32).floor() - 4.).clamp(20., 52.);
         let height = banks as f32 * (rows as f32 * (size + 4.) + 6.) - 10.;
         Self {
             rows,
@@ -125,8 +125,8 @@ fn indicator(
     }
     let mid = rect.center();
     let caption = number.to_string();
-    let size = ((rect.width() - 6.) / (caption.len() as f32 * 0.64))
-        .clamp(9., (rect.width() * 0.45).min(16.));
+    let max_font = (rect.width() * 0.45).clamp(9., 16.);
+    let size = ((rect.width() - 6.) / (caption.len() as f32 * 0.64)).clamp(9., max_font);
     painter.text(
         mid,
         Align2::CENTER_CENTER,

@@ -431,8 +431,8 @@ impl Monitor {
 
     fn run(self: Arc<Self>) {
         let mut pending_checks = false;
-        let mut last_link = Instant::now() - Duration::from_secs(60);
-        let mut last_profiles = Instant::now() - Duration::from_secs(60);
+        let mut last_link: Option<Instant> = None;
+        let mut last_profiles: Option<Instant> = None;
         let mut last_checks: Option<Instant> = None;
         loop {
             let (want_profiles, want_checks) = {
@@ -452,8 +452,10 @@ impl Monitor {
             self.refresh_tailscale(want_profiles);
             let now = Instant::now();
             let mut link_changed = false;
-            if now.duration_since(last_link) >= Duration::from_secs(3) || want_checks {
-                last_link = now;
+            if last_link.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3))
+                || want_checks
+            {
+                last_link = Some(now);
                 let link = network::link();
                 let mut s = self.lock();
                 let changed_adapter = s.link.device != link.device;
@@ -479,9 +481,11 @@ impl Monitor {
                 }
             }
             if !cfg!(windows)
-                && (want_profiles || now.duration_since(last_profiles) >= Duration::from_secs(5))
+                && (want_profiles
+                    || last_profiles
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)))
             {
-                last_profiles = now;
+                last_profiles = Some(now);
                 // Profile details may require several nmcli calls. Keep sampling
                 // link changes and traffic even when one of those calls stalls.
                 let m = self.clone();
@@ -678,6 +682,21 @@ impl Monitor {
     }
 
     pub fn op(self: &Arc<Self>, op: Op) -> bool {
+        if let Op::Undo(undo) = &op {
+            let mut s = self.lock();
+            if s.changing {
+                s.toast("A network change is still in progress.", Tone::Info, None);
+                drop(s);
+                self.changed();
+                return false;
+            }
+            if s.last_undo.as_ref() != Some(undo) {
+                s.toast("This Undo has expired.", Tone::Info, None);
+                drop(s);
+                self.changed();
+                return false;
+            }
+        }
         let routes = op.changes_connections();
         let Some(permit) = self.begin_change(routes) else {
             return false;

@@ -1649,10 +1649,22 @@ fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+fn perm_mac(base: &str) -> Option<String> {
+    for rel in ["bonding_slave/perm_hwaddr", "perm_addr", "address"] {
+        if let Some(mac) = read(&format!("{base}/{rel}"))
+            .and_then(|s| present(&s))
+            .filter(|s| s != "00:00:00:00:00:00")
+        {
+            return Some(mac);
+        }
+    }
+    None
+}
+
 pub(super) fn sys_info(device: &str) -> SysInfo {
     let base = format!("/sys/class/net/{device}");
     SysInfo {
-        mac: read(&format!("{base}/address")).and_then(|s| present(&s)),
+        mac: perm_mac(&base),
         speed: read(&format!("{base}/speed"))
             .and_then(|s| s.trim().parse::<i64>().ok())
             .filter(|s| *s > 0)

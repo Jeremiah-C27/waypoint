@@ -24,21 +24,29 @@ pub fn listen(ctx: eframe::egui::Context, monitor: &Arc<Monitor>) {
             while signal.WaitForSingleObject(None) == Ok(co::WAIT::OBJECT_0)
                 && let Some(monitor) = weak.upgrade()
             {
-                let mut state = monitor.lock();
-                if state.changing || !state.busy.is_empty() {
-                    continue;
+                loop {
+                    let mut state = monitor.lock();
+                    if state.quitting {
+                        return;
+                    }
+                    if !state.changing && state.busy.is_empty() {
+                        state.quitting = true;
+                        drop(state);
+                        tray::quit(&ctx, &monitor);
+                        return;
+                    }
+                    drop(state);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                state.quitting = true;
-                drop(state);
-                tray::quit(&ctx, &monitor);
-                break;
             }
         });
 }
 
 struct Running {
     window: w::HWND,
+    pid: u32,
     process: w::guard::CloseHandleGuard<w::HPROCESS>,
+    can_wait: bool,
     path: String,
     version: [u16; 4],
 }
@@ -48,12 +56,18 @@ impl Running {
         if pid == std::process::id() || window.GetWindowText().ok()? != "Waypoint" {
             return None;
         }
-        let process = w::HPROCESS::OpenProcess(
+        let (process, can_wait) = match w::HPROCESS::OpenProcess(
             co::PROCESS::QUERY_LIMITED_INFORMATION | co::PROCESS::SYNCHRONIZE,
             false,
             pid,
-        )
-        .ok()?;
+        ) {
+            Ok(p) => (p, true),
+            Err(_) => (
+                w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid)
+                    .ok()?,
+                false,
+            ),
+        };
         let path = process
             .QueryFullProcessImageName(co::PROCESS_NAME::WIN32)
             .ok()?;
@@ -67,41 +81,63 @@ impl Running {
         let version = info.version_info().ok()?.dwFileVersion();
         Some(Self {
             window,
+            pid,
             process,
+            can_wait,
             path,
             version,
         })
     }
 
+    fn exited(&self, timeout_ms: u32) -> bool {
+        if self.can_wait {
+            return self.process.WaitForSingleObject(Some(timeout_ms)) == Ok(co::WAIT::OBJECT_0);
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.into());
+        loop {
+            match self.process.GetExitCodeProcess() {
+                Ok(code) if code != 259 => return true, // STILL_ACTIVE == 259
+                Err(_) => return true,
+                Ok(_) if std::time::Instant::now() >= deadline => return false,
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+    }
+
+    fn signal_quit(&self) -> bool {
+        if let Ok(request) =
+            w::HEVENT::NULL.OpenEvent(co::EVENT_RIGHTS::MODIFY_STATE, false, &event(self.pid))
+        {
+            request.SetEvent().is_ok()
+        } else {
+            false
+        }
+    }
+
     fn reveal(&self) {
-        if self.process.WaitForSingleObject(Some(0)) == Ok(co::WAIT::TIMEOUT) {
+        if !self.exited(0) {
             let _ = self.window.ShowWindowAsync(co::SW::RESTORE);
             self.window.SetForegroundWindow();
         }
     }
 
     fn close(&self) -> bool {
-        if self.process.WaitForSingleObject(Some(0)) == Ok(co::WAIT::OBJECT_0) {
+        if self.exited(0) {
             return true;
         }
         self.reveal();
-        let Ok(pid) = self.process.GetProcessId() else {
-            return false;
-        };
-        if let Ok(request) =
-            w::HEVENT::NULL.OpenEvent(co::EVENT_RIGHTS::MODIFY_STATE, false, &event(pid))
-            && request.SetEvent().is_ok()
-            && self.process.WaitForSingleObject(Some(15000)) == Ok(co::WAIT::OBJECT_0)
-        {
+        if self.signal_quit() && self.exited(15000) {
             return true;
         }
         loop {
-            if self.process.WaitForSingleObject(Some(0)) == Ok(co::WAIT::OBJECT_0) {
+            if self.exited(0) {
                 return true;
             }
             self.reveal();
             if w::HWND::NULL.MessageBox("This copy could not close automatically. In the old Waypoint window press Ctrl+Q or choose Quit Waypoint from the tray, then click Retry.","Waypoint update",co::MB::RETRYCANCEL | co::MB::ICONINFORMATION) != Ok(co::DLGID::RETRY) {return false}
-            if self.process.WaitForSingleObject(Some(1500)) == Ok(co::WAIT::OBJECT_0) {
+            let _ = self.signal_quit();
+            if self.exited(1500) {
                 return true;
             }
         }

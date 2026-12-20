@@ -401,9 +401,7 @@ impl Panel {
                 Action::Load(Ok(mut form), revision, reason) => {
                     if !m.current_network(revision) {
                         self.message = Some(Notice::Problem(Problem::Changed));
-                        return;
-                    }
-                    if reason == LoadReason::Resume
+                    } else if reason == LoadReason::Resume
                         && self.target.is_none()
                         && (self.form.address != form.address
                             || self.form.port != form.port
@@ -414,18 +412,18 @@ impl Panel {
                             "The manual keyring login changed. Review it with Load saved.",
                             WARNING,
                         ));
-                        return;
+                    } else {
+                        self.saved_revision = Some(revision);
+                        self.focus_user = false;
+                        self.remember = false;
+                        restore_selection(&self.form, &mut form, reason, self.cable.is_some());
+                        self.form = form;
+                        self.discovered = None;
+                        self.message = Some(Notice::Text(
+                            "Loaded the saved switch login. Review the destination before starting.",
+                            SUCCESS,
+                        ));
                     }
-                    self.saved_revision = Some(revision);
-                    self.focus_user = false;
-                    self.remember = false;
-                    restore_selection(&self.form, &mut form, reason, self.cable.is_some());
-                    self.form = form;
-                    self.discovered = None;
-                    self.message = Some(Notice::Text(
-                        "Loaded the saved switch login. Review the destination before starting.",
-                        SUCCESS,
-                    ));
                 }
                 Action::Forget(Ok(())) => {
                     self.saved_revision = None;
