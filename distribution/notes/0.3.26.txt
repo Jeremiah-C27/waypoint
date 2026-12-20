@@ -1,0 +1,7 @@
+Waypoint 0.3.26 for Windows
+
+Diagnostics keeps saved destinations when you press Ctrl+S again and preserves changes from other copies.
+Tailscale rejects stale inventory results and checks peer availability for IPv6 addresses.
+Inter-site results distinguish completed watches from those still waiting for recovery.
+Update reminders survive failed checks for the same version.
+Setup closes Waypoint and stops its tunnels. This installer is unsigned.

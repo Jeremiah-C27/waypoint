@@ -85,16 +85,19 @@ impl Desktop {
             description(
                 ui,
                 if cfg!(windows) {
-                    "Install with Windows Package Manager or download the official installer. Windows may ask for administrator approval."
+                    "WinGet may request administrator approval."
                 } else {
-                    "Run the official installer from tailscale.com in a terminal. It may add the stable package repository and ask for administrator approval."
+                    "The installer opens a terminal and may add the Tailscale repository with administrator approval."
                 },
             );
             ui.add_space(6.);
-            if Button::primary("Install Tailscale")
-                .icon(Icon::External)
-                .show(ui)
-                .clicked()
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.tailscale_install.is_none()
+                && Button::primary("Install Tailscale")
+                    .icon(Icon::External)
+                    .show(ui)
+                    .clicked()
             {
                 if !installer::start() {
                     ui.ctx()
@@ -107,18 +110,18 @@ impl Desktop {
                 }
                 self.tailscale_install = Some(InstallWatch::new(Problem::Missing));
             }
-        }
-        if Button::ghost(external)
-            .size(Size::Small)
-            .icon(Icon::External)
-            .show(ui)
-            .clicked()
-        {
-            ui.ctx()
-                .open_url(egui::OpenUrl::new_tab(installer::DOWNLOAD));
-            self.tailscale_install
-                .get_or_insert_with(|| InstallWatch::new(Problem::Missing));
-        }
+            if Button::ghost(external)
+                .size(Size::Small)
+                .icon(Icon::External)
+                .show(ui)
+                .clicked()
+            {
+                ui.ctx()
+                    .open_url(egui::OpenUrl::new_tab(installer::DOWNLOAD));
+                self.tailscale_install
+                    .get_or_insert_with(|| InstallWatch::new(Problem::Missing));
+            }
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -172,7 +175,7 @@ impl Desktop {
             return self.parallel_accounts(ui);
         }
         if let Some(problem) = state.problem
-            && !(problem == Problem::Missing && self.tailscale_install.is_some())
+            && problem != Problem::Missing
         {
             banner(ui, WARNING, problem.message());
             ui.add_space(6.);
@@ -183,6 +186,8 @@ impl Desktop {
                     ("Switching…", ACCENT)
                 } else if self.tailscale_install.is_some() {
                     ("Setup", ACCENT)
+                } else if state.problem == Some(Problem::Missing) && snapshot.is_none() {
+                    ("Not installed", TEXT_2)
                 } else if state.problem.is_some() {
                     (
                         if snapshot.is_some() {

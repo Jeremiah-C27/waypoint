@@ -359,3 +359,102 @@ func TestPeerReplacementAndPrivateRouteBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestPeerAddressReassignmentOverlap(t *testing.T) {
+	addr := netip.MustParseAddr("100.64.0.7")
+	oldKey, newKey := key.NewNode().Public(), key.NewNode().Public()
+	st := &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+		oldKey: {ID: "old", Online: true, TailscaleIPs: []netip.Addr{addr}},
+	}}
+	path, err := resolve(st, addr.String())
+	if err != nil || !path.valid(st) {
+		t.Fatal("initial peer missing")
+	}
+	st.Peer[newKey] = &ipnstate.PeerStatus{ID: "new", Online: true, TailscaleIPs: []netip.Addr{addr}}
+	if _, err = resolve(st, addr.String()); err == nil || path.valid(st) {
+		t.Fatal("accepted overlapping direct peer addresses")
+	}
+	delete(st.Peer, oldKey)
+	next, err := resolve(st, addr.String())
+	if err != nil || !next.valid(st) || path.valid(st) {
+		t.Fatal("replacement did not invalidate old binding")
+	}
+}
+
+func TestReviewedRouterMustStillOwnPrefix(t *testing.T) {
+	b := binding{addr: netip.MustParseAddr("10.7.0.4"), subnet: netip.MustParsePrefix("10.7.0.0/16"), peer: "router-b"}
+	if b.reviewed(command{Subnet: "10.7.0.0/16", RouterID: "router-a"}) || b.reviewed(command{Subnet: "10.0.0.0/8", RouterID: "router-b"}) || b.reviewed(command{}) {
+		t.Fatal("stale route accepted")
+	}
+	if !b.reviewed(command{Subnet: "10.7.0.0/16", RouterID: "router-b"}) {
+		t.Fatal("matching binding rejected")
+	}
+	direct := binding{addr: netip.MustParseAddr("100.64.0.1"), peer: "peer"}
+	if !direct.reviewed(command{}) || direct.reviewed(command{Subnet: "10.7.0.0/16", RouterID: "router-b"}) {
+		t.Fatal("peer and subnet confused")
+	}
+}
+
+func TestPeerAvailabilityTracksExpiryAndRecovery(t *testing.T) {
+	p := &ipnstate.PeerStatus{ID: "router", Online: true, Expired: true, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2")}, Active: true, CurAddr: "192.168.1.1:1234"}
+	st := &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): p, key.NewNode().Public(): nil}}
+	for _, flags := range [][2]bool{{true, true}, {false, false}, {true, false}} {
+		p.Online, p.Expired = flags[0], flags[1]
+		rows := show(st).Peers
+		want := p.Online && !p.Expired
+		if len(rows) != 1 || rows[0].Online != want || (rows[0].Path == "Direct") != want {
+			t.Fatalf("flags %v yielded %v", flags, rows)
+		}
+	}
+}
+
+func TestDisplayedFallbackNameAlsoResolves(t *testing.T) {
+	addr := netip.MustParseAddr("100.64.0.20")
+	peer := &ipnstate.PeerStatus{ID: "device", HostName: "Node.Lab.", Online: true, TailscaleIPs: []netip.Addr{addr, netip.MustParseAddr("fd00::2")}}
+	st := &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}
+	row := show(st).Peers[0]
+	if row.Name != "Node.Lab" || len(row.Addresses) != 2 {
+		t.Fatal(row)
+	}
+	for _, name := range []string{row.Name, "node", "NODE.lab."} {
+		b, err := resolve(st, name)
+		if err != nil || b.addr != addr || !b.valid(st) {
+			t.Fatalf("could not use %q: %v", name, err)
+		}
+	}
+	st.Peer[key.NewNode().Public()] = &ipnstate.PeerStatus{ID: "other", DNSName: "node.other.", TailscaleIPs: []netip.Addr{addr.Next()}}
+	if _, err := resolve(st, "node"); err == nil {
+		t.Fatal("ambiguous fallback name")
+	}
+}
+
+func TestInventoryOwnershipRequiresSameAvailableRouter(t *testing.T) {
+	addr := netip.MustParseAddr("100.64.0.20")
+	prefix := netip.MustParsePrefix("10.17.0.0/24")
+	routes := views.SliceOf([]netip.Prefix{prefix})
+	peer := &ipnstate.PeerStatus{ID: "router", Online: true, TailscaleIPs: []netip.Addr{addr}, PrimaryRoutes: &routes}
+	st := &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer, key.NewNode().Public(): nil}}
+	valid := func() bool { return ownsSubnet(st, addr, prefix, "router") }
+	if !valid() {
+		t.Fatal("available router rejected")
+	}
+	peer.ID = "reassigned"
+	if valid() {
+		t.Fatal("reassigned router")
+	}
+	peer.ID = "router"
+	peer.Online = false
+	if valid() {
+		t.Fatal("offline router")
+	}
+	peer.Online = true
+	peer.Expired = true
+	if valid() {
+		t.Fatal("expired router")
+	}
+	peer.Expired = false
+	st.Peer[key.NewNode().Public()] = &ipnstate.PeerStatus{ID: "duplicate", Online: true, TailscaleIPs: []netip.Addr{addr.Next()}, PrimaryRoutes: &routes}
+	if valid() {
+		t.Fatal("contested prefix")
+	}
+}

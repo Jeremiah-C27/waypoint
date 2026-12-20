@@ -31,6 +31,20 @@ class WindowsPackaging(unittest.TestCase):
                 bundle.writestr("Waypoint-1.2.3/" + name, data)
             bundle.writestr("Waypoint-1.2.3/Waypoint-1.2.3.exe", app)
 
+    def test_helper_lifecycle(self):
+        self.assertIn("waypoint-health.exe", build.HELPERS)
+        script = Path(build.__file__).with_name("waypoint.nsi").read_text()
+        for helper in build.HELPERS:
+            self.assertIn(f'CheckClosed "{helper}"', script)
+            self.assertIn(f'Delete "$INSTDIR\\{helper}"', script)
+
+    def test_duplicate_payload_rejected(self):
+        self.fixture()
+        with zipfile.ZipFile(self.archive, "a") as bundle:
+            bundle.writestr("Waypoint-1.2.3/WAYPOINT-HEALTH.EXE", b"MZ")
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            build.extract(self.archive, self.root / "dup", "1.2.3")
+
     def test_mismatched_helper(self):
         for name in build.HELPERS:
             self.fixture(mismatch=name)

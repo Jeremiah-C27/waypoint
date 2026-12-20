@@ -23,18 +23,28 @@ import (
 )
 
 type peer struct {
-	Name, IP, Path string
-	Online         bool
-	Routes         []string
+	Addresses                []netip.Addr
+	Name, IP, Path, RouterID string
+	Online                   bool
+	Routes                   []string
 }
 type status struct {
 	State, Login, Network, IP, User string
 	Peers                           []peer
-	Rx, Tx                          int64
+	Rates                           *[2]float64
 }
 type command struct {
-	Op, Target, Service, Subnet string
-	Port                        uint16
+	RequestID                             uint64
+	WatchID                               uint64
+	Op, Target, Service, Subnet, RouterID string
+	Port                                  uint16
+}
+
+func peerName(p *ipnstate.PeerStatus) string {
+	if name := strings.TrimSuffix(p.DNSName, "."); name != "" {
+		return name
+	}
+	return strings.TrimSuffix(p.HostName, ".")
 }
 
 func show(st *ipnstate.Status) status {
@@ -52,15 +62,12 @@ func show(st *ipnstate.Status) status {
 		s.IP = st.TailscaleIPs[0].String()
 	}
 	for _, p := range st.Peer {
-		if len(p.TailscaleIPs) == 0 {
+		if p == nil || len(p.TailscaleIPs) == 0 {
 			continue
 		}
-		name := strings.TrimSuffix(p.DNSName, ".")
-		if name == "" {
-			name = p.HostName
-		}
-		row := peer{Name: name, IP: p.TailscaleIPs[0].String(), Online: p.Online, Routes: []string{}}
-		if p.Active {
+		name := peerName(p)
+		row := peer{Addresses: p.TailscaleIPs, RouterID: string(p.ID), Name: name, IP: p.TailscaleIPs[0].String(), Online: p.Online && !p.Expired, Routes: []string{}}
+		if row.Online && p.Active {
 			switch {
 			case p.CurAddr != "":
 				row.Path = "Direct"
@@ -78,8 +85,6 @@ func show(st *ipnstate.Status) status {
 			}
 		}
 		s.Peers = append(s.Peers, row)
-		s.Rx += p.RxBytes
-		s.Tx += p.TxBytes
 	}
 	sort.Slice(s.Peers, func(i, j int) bool {
 		a, b := s.Peers[i], s.Peers[j]
@@ -99,6 +104,13 @@ type binding struct {
 	peer   tailcfg.StableNodeID
 }
 
+func (b binding) reviewed(c command) bool {
+	if !b.subnet.IsValid() {
+		return c.Subnet == "" && c.RouterID == ""
+	}
+	return b.peer != "" && c.RouterID == string(b.peer) && c.Subnet == b.subnet.String()
+}
+
 func privateRoute(r netip.Prefix) bool {
 	if !r.IsValid() || r.Masked() != r || !r.Addr().IsPrivate() {
 		return false
@@ -113,19 +125,25 @@ func privateRoute(r netip.Prefix) bool {
 func resolve(st *ipnstate.Status, target string) (binding, error) {
 	target = strings.TrimSuffix(strings.TrimSpace(target), ".")
 	addr, _ := netip.ParseAddr(target)
-	var found binding
+	var found, direct binding
 	ambiguous := false
 	for _, p := range st.Peer {
-		if len(p.TailscaleIPs) == 0 {
+		if p == nil || len(p.TailscaleIPs) == 0 {
 			continue
 		}
 		if addr.IsValid() {
 			for _, a := range p.TailscaleIPs {
 				if addr == a {
-					return binding{addr: a, peer: p.ID}, nil
+					// Two peers may overlap briefly during reassignment. Never
+					// let randomized map iteration choose which identity wins.
+					if direct.addr.IsValid() {
+						return binding{}, errors.New("Multiple devices claim this IP. Wait for routing to settle.")
+					}
+					direct = binding{addr: a, peer: p.ID}
+					break
 				}
 			}
-			if addr.IsPrivate() && p.PrimaryRoutes != nil {
+			if !direct.addr.IsValid() && addr.IsPrivate() && p.PrimaryRoutes != nil {
 				for _, r := range p.PrimaryRoutes.All() {
 					if r.Bits() > found.subnet.Bits() && r.Contains(addr) && privateRoute(r) {
 						found = binding{addr: addr, subnet: r, peer: p.ID}
@@ -137,7 +155,7 @@ func resolve(st *ipnstate.Status, target string) (binding, error) {
 			}
 			continue
 		}
-		fqdn := strings.TrimSuffix(p.DNSName, ".")
+		fqdn := peerName(p)
 		short, _, _ := strings.Cut(fqdn, ".")
 		if target != "" && (strings.EqualFold(target, fqdn) || strings.EqualFold(target, short)) {
 			if found.addr.IsValid() {
@@ -145,6 +163,9 @@ func resolve(st *ipnstate.Status, target string) (binding, error) {
 			}
 			found = binding{addr: p.TailscaleIPs[0], peer: p.ID}
 		}
+	}
+	if direct.addr.IsValid() {
+		return direct, nil
 	}
 	if ambiguous {
 		return binding{}, errors.New("Multiple routers claim this subnet. Wait for routing to settle.")
@@ -167,7 +188,7 @@ func (b binding) valid(st *ipnstate.Status) bool {
 		return false
 	}
 	for _, p := range st.Peer {
-		if p.ID == b.peer {
+		if p != nil && p.ID == b.peer {
 			return p.Online && !p.Expired
 		}
 	}
@@ -250,6 +271,8 @@ func main() {
 		}
 	}()
 	var watch binding
+	var watchID uint64
+	var meter trafficMeter
 	mode := tailcfg.PingDisco
 	var pending bool
 	pings := make(chan sample, 1)
@@ -303,11 +326,13 @@ func main() {
 				if cancelPing != nil {
 					cancelPing()
 				}
-				out.Encode(map[string]bool{"WatchStopped": true})
+				out.Encode(map[string]any{"WatchStopped": true, "WatchID": watchID})
 				fail("The selected ping route is no longer available.")
 			}
 		}
-		if out.Encode(show(st)) != nil {
+		report := show(st)
+		report.Rates = meter.sample(st, time.Now())
+		if out.Encode(report) != nil {
 			return
 		}
 		if watch.addr.IsValid() && !pending {
@@ -343,7 +368,7 @@ func main() {
 				inventory = nil
 				addr, _ := netip.ParseAddr(result.Router)
 				subnet, _ := netip.ParsePrefix(result.Inventory)
-				if latest := current(); inventoryEpoch != connectionEpoch || latest == nil || !ownsSubnet(latest, addr, subnet) {
+				if latest := current(); inventoryEpoch != connectionEpoch || latest == nil || !ownsSubnet(latest, addr, subnet, result.RouterID) {
 					result.Hosts = nil
 					result.Problem = "The selected route changed. Refresh the inventory."
 				}
@@ -351,6 +376,7 @@ func main() {
 			case s := <-pings:
 				pending = false
 				if generation == s.epoch && watch.addr.String() == s.Ping {
+					s.WatchID = watchID
 					out.Encode(s)
 				}
 			case c, ok := <-commands:
@@ -370,6 +396,7 @@ func main() {
 					continue
 				}
 				if c.Op == "unwatch" || c.Op == "watch" || c.Op == "icmp" {
+					watchID = c.WatchID
 					generation++
 					if cancelPing != nil {
 						cancelPing()
@@ -387,23 +414,27 @@ func main() {
 				if c.Op == "inventory" {
 					router, _ := netip.ParseAddr(c.Target)
 					subnet, _ := netip.ParsePrefix(c.Subnet)
-					if latest := current(); inventory != nil || latest == nil || !ownsSubnet(latest, router, subnet) {
-						out.Encode(inventoryResult{Inventory: c.Subnet, Router: c.Target, Problem: "Check the selected router and retry."})
+					if latest := current(); inventory != nil || latest == nil || !ownsSubnet(latest, router, subnet, c.RouterID) {
+						out.Encode(inventoryResult{RequestID: c.RequestID, RouterID: c.RouterID, Inventory: c.Subnet, Router: c.Target, Problem: "Check the selected router and retry."})
 						continue
 					}
 					ch := make(chan inventoryResult, 1)
 					inventoryEpoch = connectionEpoch
 					inventory = ch
-					go func() { ch <- fetchInventory(node, router, subnet) }()
+					go func(cmd command) {
+						result := fetchInventory(node, router, subnet)
+						result.RouterID, result.RequestID = cmd.RouterID, cmd.RequestID
+						ch <- result
+					}(c)
 					continue
 				}
 				path, e := resolve(st, c.Target)
-				if e == nil && c.Subnet != "" && path.subnet.String() != c.Subnet {
-					e = errors.New("The selected subnet changed. Review the route and retry.")
+				if e == nil && !path.reviewed(c) {
+					e = errors.New("The selected router or subnet changed. Review the route and retry.")
 				}
 				if e != nil {
 					if c.Op == "watch" || c.Op == "icmp" {
-						out.Encode(map[string]bool{"WatchStopped": true})
+						out.Encode(map[string]any{"WatchStopped": true, "WatchID": watchID})
 					}
 					fail(e.Error())
 					continue
@@ -465,6 +496,7 @@ func main() {
 }
 
 type sample struct {
+	WatchID    uint64
 	epoch      uint64
 	Ping, Path string
 	Ms         float64

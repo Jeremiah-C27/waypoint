@@ -44,6 +44,9 @@ fn managed(file: &str) -> bool {
             | "tailnets.json"
             | "wifiman-app.json"
             | "history-v1.json"
+            | "pineapple.json"
+            | "pineapple-alerts.json"
+            | "wifi-reviews.json"
     ) || file
         .strip_suffix(".json")
         .and_then(|s| {
@@ -105,7 +108,7 @@ fn read(path: &Path, max: usize) -> Result<Option<Bytes>, String> {
     Ok(Some(buf))
 }
 
-fn write(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     tmp.write_all(bytes)
         .and_then(|_| tmp.as_file().sync_all())
@@ -118,15 +121,34 @@ fn write(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn lock(dir: &Path, name: &str) -> Result<File, String> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let lock = File::options()
+#[cfg(unix)]
+struct InventoryLock(File);
+
+#[cfg(unix)]
+impl Drop for InventoryLock {
+    fn drop(&mut self) {
+        // A child between fork and exec may still hold a duplicate descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(not(unix))]
+type InventoryLock = File;
+
+fn lock(dir: &Path, name: &str) -> Result<InventoryLock, String> {
+    super::create_private_dir(dir).map_err(|e| e.to_string())?;
+    let mut options = File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let lock = options
         .write(true)
         .create(true)
         .truncate(false)
         .open(dir.join(name))
         .map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|_| BUSY)?;
+    #[cfg(unix)]
+    let lock = InventoryLock(lock);
     Ok(lock)
 }
 
@@ -283,11 +305,14 @@ fn enable() -> Result<(), String> {
     migrate(&dir, active_key()?)
 }
 
+pub fn inventory_protected() -> bool {
+    matches!(*STATUS.lock().unwrap(), State::Enabled)
+}
 pub fn settings(ui: &mut eframe::egui::Ui) {
     let mut status = STATUS.lock().unwrap();
     ui.horizontal_wrapped(|ui| {
         ui.label("Local inventory").on_hover_text(
-            "IPMI profiles, destinations, Tailscale profiles, WiFiman path, monitoring history, UniFi bookmarks and inventory"
+            "IPMI profiles, destinations, Tailscale profiles, WiFiman path, monitoring history, Wi-Fi client assessments, UniFi bookmarks and inventory"
         );
         match &*status {
             State::Off => {
@@ -345,14 +370,68 @@ pub fn load_json<T: serde::de::DeserializeOwned + Default>(file: &str) -> Result
 }
 
 pub fn save_json<T: serde::Serialize + ?Sized>(file: &str, data: &T) -> Result<(), String> {
+    save_checked(file, data, None)
+}
+
+// The generation token covers the stored bytes, including encryption migrations.
+pub type Revision = Option<[u8; 32]>;
+fn revision(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).into()
+}
+pub fn load_versioned<T: serde::de::DeserializeOwned + Default>(
+    file: &str,
+) -> Result<(T, Revision), String> {
+    let dir = config_dir().ok_or("No configuration directory")?;
+    let mode = protection(&dir)?;
+    let Some(bytes) = read(&dir.join(file), MAX + OVERHEAD)? else {
+        return Ok((T::default(), None));
+    };
+    let rev = revision(&bytes);
+    let raw = decode(file, bytes, mode)?;
+    let data = serde_json::from_slice(&raw)
+        .map_err(|_| format!("Cannot read {file}. Check its format before saving changes."))?;
+    Ok((data, Some(rev)))
+}
+fn ensure_current(path: &Path, expected: Revision) -> Result<(), String> {
+    let current = read(path, MAX + OVERHEAD)?.map(|v| revision(&v));
+    if current != expected {
+        return Err("Workspace changed on disk. Export your draft before reloading.".into());
+    }
+    Ok(())
+}
+pub fn save_versioned<T: serde::Serialize + ?Sized>(
+    file: &str,
+    data: &T,
+    expected: Revision,
+) -> Result<Revision, String> {
+    let mut next = expected;
+    save_checked(file, data, Some(&mut next))?;
+    Ok(next)
+}
+fn save_checked<T: serde::Serialize + ?Sized>(
+    file: &str,
+    data: &T,
+    mut token: Option<&mut Revision>,
+) -> Result<(), String> {
     let dir = config_dir().ok_or("No configuration directory")?;
     let raw = Zeroizing::new(serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?);
     if raw.len() > MAX {
         return Err(INVALID.into());
     }
     let _guard = lock(&dir, ".inventory.lock")?;
+    if let Some(expected) = token.as_ref() {
+        ensure_current(&dir.join(file), **expected)?;
+    }
+    let mut persist = |bytes: &[u8]| {
+        write(&dir, file, bytes)?;
+        if let Some(next) = token.as_mut() {
+            **next = Some(revision(bytes));
+        }
+        Ok(())
+    };
     if let Some((key, _)) = protection(&dir)? {
-        return write(&dir, file, &seal(key, file, &raw)?);
+        return persist(&seal(key, file, &raw)?);
     }
     // A missing marker must never turn an encrypted file into a plaintext save.
     let path = dir.join(file);
@@ -370,7 +449,7 @@ pub fn save_json<T: serde::Serialize + ?Sized>(file: &str, data: &T) -> Result<(
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
         _ => {}
     }
-    write(&dir, file, &raw)
+    persist(&raw)
 }
 
 pub fn remove_inventory(file: &str) -> Result<(), String> {
@@ -421,7 +500,7 @@ fn bookmark_io(
     op: &str,
     rows: Option<Vec<serde_json::Value>>,
 ) -> Result<Vec<u8>, String> {
-    fs::create_dir_all(links).map_err(|_| INVALID)?;
+    super::create_private_dir(links).map_err(|_| INVALID)?;
     if !fs::symlink_metadata(links).is_ok_and(|m| m.is_dir()) {
         return Err(INVALID.into());
     }
@@ -570,6 +649,9 @@ mod tests {
             "destinations.json",
             "wifiman-app.json",
             "history-v1.json",
+            "pineapple.json",
+            "pineapple-alerts.json",
+            "wifi-reviews.json",
             &format!("unifi-{subject}.json"),
             &format!("unifi-inventory-{subject}.json"),
         ];
@@ -597,6 +679,20 @@ mod tests {
                 .as_slice(),
             RAW
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_lock_ends_even_if_a_child_still_holds_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = lock(dir.path(), ".inventory.lock").unwrap();
+        let duplicate = guard.0.try_clone().unwrap();
+        assert!(lock(dir.path(), ".inventory.lock").is_err());
+        drop(guard);
+        let next = lock(dir.path(), ".inventory.lock").unwrap();
+        drop(duplicate);
+        assert!(lock(dir.path(), ".inventory.lock").is_err());
+        drop(next);
     }
 
     #[test]
@@ -632,4 +728,19 @@ mod tests {
         assert!(path.join(FILE).is_symlink());
         assert_eq!(fs::read(path.join("other")).unwrap(), RAW);
     }
+}
+
+#[test]
+fn stale_workspace_detects_concurrent_creation_deletion_and_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wifi-reviews.json");
+    assert!(ensure_current(&path, None).is_ok());
+    fs::write(&path, b"first").unwrap();
+    assert!(ensure_current(&path, None).is_err());
+    let original = Some(revision(b"first"));
+    assert!(ensure_current(&path, original).is_ok());
+    fs::write(&path, b"other").unwrap();
+    assert!(ensure_current(&path, original).is_err());
+    fs::remove_file(&path).unwrap();
+    assert!(ensure_current(&path, original).is_err());
 }

@@ -2,6 +2,7 @@ Unicode true
 RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "WordFunc.nsh"
 
 Name "Waypoint"
 OutFile "waypoint-package.exe"
@@ -14,7 +15,7 @@ VIAddVersionKey "LegalCopyright" "AstraRMM"
   !uninstfinalize 'signtool sign /sha1 ${CERT} /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "%1"' = 0
 !endif
 
-!define MUI_LICENSEPAGE_TEXT_TOP "Changes in Waypoint ${VERSION}. Quit Waypoint with Ctrl+Q before installing."
+!define MUI_LICENSEPAGE_TEXT_TOP "Changes in Waypoint ${VERSION}. Setup will ask before closing a running copy."
 !define MUI_LICENSEPAGE_TEXT_BOTTOM "Choose Install to continue or Cancel to keep your current version."
 !define MUI_LICENSEPAGE_BUTTON "Install"
 !define MUI_PAGE_HEADER_TEXT "Release notes"
@@ -40,6 +41,7 @@ VIAddVersionKey "LegalCopyright" "AstraRMM"
   !insertmacro CheckClosed "waypoint-ipmi.exe"
   !insertmacro CheckClosed "waypoint-lbfo.exe"
   !insertmacro CheckClosed "waypoint-teleport.exe"
+  !insertmacro CheckClosed "waypoint-health.exe"
   !insertmacro CheckClosed "waypoint-tailnets.exe"
   !insertmacro CheckClosed "wintun.dll"
   Return
@@ -53,6 +55,17 @@ Function .onInit
     Abort
   ${EndIf}
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\AstraRMM\Waypoint"
+  ReadRegStr $1 HKCU "${REGKEY}" "DisplayVersion"
+  ${If} $1 != ""
+    ${VersionCompare} "$1" "${VERSION}" $2
+    ${If} $2 == 1
+      MessageBox MB_OK|MB_ICONSTOP "A newer version of Waypoint is already installed." /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function CheckReady
   !insertmacro Preflight
 FunctionEnd
 
@@ -61,6 +74,23 @@ Function un.onInit
 FunctionEnd
 
 Section
+  StrCpy $3 0
+  IfSilent ready
+  ReadRegStr $4 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Waypoint"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=Waypoint-check.exe "payload\Waypoint.exe"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\Waypoint-check.exe" --prepare-update' $0
+  IfErrors stopped
+  StrCmp $0 0 ready
+  StrCmp $0 2 0 stopped
+  StrCpy $3 1
+  Goto ready
+  stopped:
+    Abort "Update cancelled. No installation files were replaced."
+  ready:
+  Call CheckReady
   SetOutPath "$INSTDIR"
   File "payload\*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -74,6 +104,14 @@ Section
   WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
+  ${If} $3 == 1
+    ReadRegStr $5 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Waypoint"
+    ${If} $5 == $4
+      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Waypoint" '"$INSTDIR\Waypoint.exe" --hidden'
+    ${EndIf}
+  ${EndIf}
+  IfSilent +2
+    Exec '"$INSTDIR\Waypoint.exe"'
 SectionEnd
 
 Section "Uninstall"
@@ -82,6 +120,7 @@ Section "Uninstall"
   Delete "$INSTDIR\waypoint-ipmi.exe"
   Delete "$INSTDIR\waypoint-lbfo.exe"
   Delete "$INSTDIR\waypoint-teleport.exe"
+  Delete "$INSTDIR\waypoint-health.exe"
   Delete "$INSTDIR\waypoint-tailnets.exe"
   Delete "$INSTDIR\wintun.dll"
   Delete "$INSTDIR\Wintun license.txt"

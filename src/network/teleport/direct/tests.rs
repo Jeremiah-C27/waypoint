@@ -369,3 +369,28 @@ fn console_suggestions_are_private_bound_to_the_account_and_never_override_polic
         assert!(check("read", rows).is_err());
     }
 }
+
+#[test]
+fn pairing_uses_separate_helper_events_and_never_claims_a_tunnel() {
+    let msg = serde_json::to_value(Request::Pair { links: "fixture" }).unwrap();
+    assert_eq!(msg, serde_json::json!({"op":"pair","links":"fixture"}));
+    let resume = serde_json::to_value(Request::Resume { key: "fixture" }).unwrap();
+    assert_eq!(resume, serde_json::json!({"op":"resume","key":"fixture"}));
+    assert!(matches!(
+        parse(br#"{"state":"paired","pairing":"fixture"}"#),
+        Ok(Event::Paired {
+            pairing: Some(_),
+            error: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse(br#"{"state":"paired","error":"overlap"}"#),
+        Ok(Event::Paired {
+            pairing: None,
+            error: Some(_),
+            ..
+        })
+    ));
+    assert!(parse(br#"{"state":"connected","id":"invitation"}"#).is_err());
+}

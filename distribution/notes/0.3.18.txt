@@ -1,0 +1,5 @@
+Waypoint 0.3.18 validation build
+
+More room for graphs and controls on smaller windows. Simplified VPN actions, switch setup and settings. Inter-site now averages the two middle successful readings for an even sample count.
+
+Quit older copies and extract the whole ZIP before opening Waypoint. This build is unsigned.

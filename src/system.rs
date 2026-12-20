@@ -1,8 +1,6 @@
 pub mod installer;
 #[cfg(windows)]
 pub mod lbfo;
-pub mod wifiman;
-pub use wifiman::WiFiman;
 
 use std::{
     path::PathBuf,
@@ -101,25 +99,6 @@ pub fn on_path(bin: &str) -> bool {
 pub fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
-}
-
-#[cfg(not(windows))]
-fn application_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(b) = directories::BaseDirs::new() {
-        dirs.push(b.data_dir().join("applications"));
-        dirs.push(b.data_dir().join("flatpak/exports/share/applications"));
-    }
-    let system =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    dirs.extend(
-        system
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(|s| PathBuf::from(s).join("applications")),
-    );
-    dirs.push("/var/lib/flatpak/exports/share/applications".into());
-    dirs
 }
 
 #[cfg(windows)]
@@ -261,4 +240,13 @@ pub fn tailnet_client(service: &str, port: u16, alias: &str) -> bool {
     return executable("ssh").is_some_and(|p| console(&p, &args));
     #[cfg(not(windows))]
     return on_path("ssh") && terminal(&[&["ssh"][..], &args].concat());
+}
+pub fn show_folder(path: &std::path::Path) -> bool {
+    let Some(folder) = path.parent().and_then(std::path::Path::to_str) else {
+        return false;
+    };
+    #[cfg(windows)]
+    return crate::system::open_windows("explorer", &[folder]);
+    #[cfg(not(windows))]
+    launch("xdg-open", &[folder])
 }

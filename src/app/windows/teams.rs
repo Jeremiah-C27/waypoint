@@ -103,7 +103,6 @@ impl Teams {
     pub(in crate::app) fn show(&mut self, ui: &mut Ui, m: &Arc<Monitor>, allowed: bool) {
         let mut new_team = false;
         ui.horizontal_wrapped(|ui| {
-            label(ui, text("Ethernet teaming", 20., Weight::Semibold, TEXT));
             if self.editor.is_none() {
                 new_team = Button::primary("New team")
                     .icon(Icon::Plus)
@@ -134,18 +133,6 @@ impl Teams {
                     ui,
                     "Reading LBFO, virtual switch teams and physical Ethernet adapters…",
                 );
-            } else {
-                description(
-                    ui,
-                    "Use Refresh to read the local configuration before making changes.",
-                );
-                if Button::new("Try again")
-                    .icon(Icon::Refresh)
-                    .show(ui)
-                    .clicked()
-                {
-                    self.refresh();
-                }
             }
             return;
         };

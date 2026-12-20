@@ -108,6 +108,10 @@ impl Default for Panel {
 }
 
 impl Panel {
+    pub(super) fn is_locked(&self) -> bool {
+        self.locked
+    }
+
     pub(super) fn enabled(&self) -> bool {
         self.minutes != 0
     }
@@ -171,16 +175,17 @@ impl Panel {
             } else {
                 if ctx.input(|i| {
                     i.focused
-                        && i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::Key { pressed: true, .. }
-                                    | egui::Event::PointerButton { pressed: true, .. }
-                                    | egui::Event::PointerMoved(_)
-                                    | egui::Event::MouseWheel { .. }
-                                    | egui::Event::Touch { .. }
-                            )
-                        })
+                        && (i.raw_scroll_delta != egui::Vec2::ZERO
+                            || i.events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    egui::Event::Key { pressed: true, .. }
+                                        | egui::Event::PointerButton { pressed: true, .. }
+                                        | egui::Event::PointerMoved(_)
+                                        | egui::Event::MouseWheel { .. }
+                                        | egui::Event::Touch { .. }
+                                )
+                            }))
                 }) {
                     self.activity = now;
                 }
@@ -300,6 +305,36 @@ mod tests {
         }
         now.wall = then.wall - Duration::from_secs(1);
         assert_eq!(then.elapsed(now), Duration::MAX);
+    }
+
+    #[test]
+    fn focused_wheel_counts_as_activity_after_input_normalization() {
+        let mut panel = Panel {
+            file: None,
+            minutes: 1,
+            choice: 1,
+            activity: Activity::now(),
+            locked: false,
+            verification: Job::default(),
+            error: None,
+        };
+        panel.activity.wall -= Duration::from_secs(45);
+        let mut raw = egui::RawInput {
+            events: vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0., -1.),
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut form = crate::app::input::FormInput::default();
+        form.wheel(&mut raw);
+        assert!(raw.events.is_empty());
+        let _ = Context::default().run(raw, |ctx| {
+            form.apply_wheel(ctx);
+            assert!(!panel.blocked(ctx));
+        });
+        assert!(panel.activity.elapsed(Activity::now()) < Duration::from_secs(10));
     }
 
     #[test]

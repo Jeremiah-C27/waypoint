@@ -15,6 +15,7 @@ pub(super) struct View {
     search: String,
     filter: Filter,
     switching: bool,
+    watching_subset: bool,
     vlan_choice: Option<u16>,
     sort: table::Sort,
     reverse: bool,
@@ -251,6 +252,10 @@ fn tooltip(r: &Reading) -> String {
 }
 
 impl View {
+    pub(super) fn lock_inputs(&mut self) {
+        self.unifi = Default::default();
+    }
+
     pub(super) fn new_session(&mut self) {
         *self = Self {
             switching: self.switching,
@@ -318,7 +323,7 @@ impl View {
             Filter::Down => state == LinkState::Down,
             Filter::Disabled => state == LinkState::Disabled,
             Filter::Issues => {
-                loss(r)
+                r.needs_attention(!self.watching_subset)
                     || matches!(state, LinkState::Unknown | LinkState::Missing)
                     || (self.switching
                         && live(r).is_some_and(|p| {
@@ -378,6 +383,7 @@ impl View {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, state: &Status) {
+        self.watching_subset = !state.all;
         if self
             .selected
             .is_some_and(|i| !state.ports.iter().any(|p| p.index == i))
@@ -766,6 +772,21 @@ mod tests {
             port.details.kind = None;
             assert!(!physical(port), "{name}");
         }
+    }
+
+    #[test]
+    fn issues_includes_watched_down_ports_but_ignores_unused_jacks() {
+        let mut r = sample(2, "Gi0/2");
+        r.last.as_mut().unwrap().oper = Some(2);
+        let mut view = View {
+            filter: Filter::Issues,
+            ..Default::default()
+        };
+        assert!(!view.matches(&r, ""));
+        view.watching_subset = true;
+        assert!(view.matches(&r, ""));
+        r.last.as_mut().unwrap().admin = Some(2);
+        assert!(!view.matches(&r, ""));
     }
 
     #[test]

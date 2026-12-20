@@ -35,16 +35,22 @@ impl Observation {
         }
     }
 
-    fn summary(&self) -> String {
+    fn summary(&self, revision: u64) -> String {
         let mode = if self.target.port.is_some() {
             "TCP check"
         } else {
             "Route check"
         };
         let mut lines = vec![format!("Waypoint · {mode}")];
+        if self.revision != revision {
+            lines.push("Earlier result · Connection changed since this check.".into());
+        }
         match &self.result {
             Err(e) => lines.push(e.message().to_owned()),
             Ok(report) => {
+                if report.capped {
+                    lines.push("Partial result · First six distinct addresses only.".into());
+                }
                 for p in &report.paths {
                     let family = if p.address.is_ipv4() { "IPv4" } else { "IPv6" };
                     let detail = match p.result {
@@ -69,7 +75,8 @@ impl Observation {
             return "The previous check could not confirm a path.".into();
         };
         let mut changes = Vec::new();
-        if then.paths.len() != now.paths.len()
+        if then.capped != now.capped
+            || then.paths.len() != now.paths.len()
             || then
                 .paths
                 .iter()
@@ -89,7 +96,9 @@ impl Observation {
         }
         changes.sort_unstable();
         changes.dedup();
-        if changes.is_empty() {
+        if changes.is_empty() && now.capped {
+            "Same routes and outcomes for the first six distinct addresses.".into()
+        } else if changes.is_empty() {
             "Same addresses, routes and outcomes.".into()
         } else {
             format!("Changed {}.", changes.join(", "))
@@ -97,10 +106,35 @@ impl Observation {
     }
 }
 
+fn same_target(a: &Target, b: &Target) -> bool {
+    let same_host = a.host.eq_ignore_ascii_case(&b.host)
+        || matches!((a.host.parse::<std::net::IpAddr>(),b.host.parse::<std::net::IpAddr>()),(Ok(x),Ok(y)) if x==y);
+    same_host && a.port == b.port && a.profile == b.profile && a.device == b.device
+}
+
+fn update_saved(rows: &mut Vec<Target>, target: Target, remove: bool) -> Result<(), String> {
+    if rows.len() > 32 || rows.iter().any(|t| t.validate().is_err()) {
+        return Err(format!(
+            "Check the saved targets in {FILE} before making changes."
+        ));
+    }
+    if remove {
+        rows.retain(|row| !same_target(row, &target));
+    } else if !rows.iter().any(|row| same_target(row, &target)) {
+        if rows.len() >= 32 {
+            return Err("Remove a saved destination to make room for another.".into());
+        }
+        rows.push(target);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
 pub(super) struct DestinationPage {
     host: String,
     port: String,
     device: String,
+    auto_device: bool,
     profile: Option<Profile>,
     pub(super) focus: bool,
     saved: Vec<Target>,
@@ -129,6 +163,7 @@ impl DestinationPage {
             host: String::new(),
             port: "443".into(),
             device: String::new(),
+            auto_device: false,
             profile: None,
             focus: false,
             saved,
@@ -151,6 +186,7 @@ impl DestinationPage {
 
     pub(super) fn for_device(&mut self, name: String) {
         self.device = name;
+        self.auto_device = false;
         self.profile = None;
         self.focus = true;
         self.problem = None;
@@ -159,6 +195,7 @@ impl DestinationPage {
     pub(super) fn for_profile(&mut self, profile: Profile) {
         self.profile = Some(profile);
         self.device = TAILSCALE_DEVICE.into();
+        self.auto_device = true;
         self.host.clear();
         self.port = "443".into();
         self.focus = true;
@@ -169,6 +206,7 @@ impl DestinationPage {
         self.host = t.host;
         self.port = t.port.map(|p| p.to_string()).unwrap_or_default();
         self.device = t.device.unwrap_or_default();
+        self.auto_device = false;
         self.profile = t.profile;
         self.problem = None;
     }
@@ -177,18 +215,12 @@ impl DestinationPage {
         Target::new(&self.host, &self.port, &self.device, self.profile.clone())
     }
 
-    fn toggle_saved(&mut self, m: &Monitor) -> Result<(), String> {
+    fn save_destination(&mut self, m: &Monitor, remove: bool) -> Result<(), String> {
         let target = self.target()?;
-        let mut saved = self.saved.clone();
-        if saved.contains(&target) {
-            saved.retain(|t| t != &target);
-        } else if saved.len() >= 32 {
-            return Err("Remove a saved destination to make room for another.".into());
-        } else {
-            saved.push(target);
-        }
-        config::save_json(FILE, &saved)?;
-        self.saved = saved;
+        let (mut rows, rev) = config::privacy::load_versioned::<Vec<Target>>(FILE)?;
+        update_saved(&mut rows, target, remove)?;
+        config::privacy::save_versioned(FILE, &rows, rev)?;
+        self.saved = rows;
         m.set_destinations(self.saved.clone());
         Ok(())
     }
@@ -231,10 +263,15 @@ impl DestinationPage {
         let mut selection = None;
         egui::ComboBox::from_id_salt("saved-target")
             .width(ui.available_width())
+            .truncate()
             .selected_text("Load a saved destination…")
             .show_ui(ui, |ui| {
                 for target in &self.saved {
-                    if ui.selectable_label(false, target.label()).clicked() {
+                    if ui
+                        .add(egui::Button::new(target.label()).frame(false).truncate())
+                        .on_hover_text(target.label())
+                        .clicked()
+                    {
                         selection = Some(target.clone());
                     }
                 }
@@ -272,11 +309,17 @@ impl DestinationPage {
                 }
             });
         if self.profile != old {
-            if self.profile.is_some() && self.device.is_empty() {
-                self.device = TAILSCALE_DEVICE.into();
-            } else if self.profile.is_none() && self.device == TAILSCALE_DEVICE {
-                self.device.clear();
-            }
+            self.apply_account_default();
+        }
+    }
+
+    fn apply_account_default(&mut self) {
+        if self.profile.is_some() && self.device.is_empty() {
+            self.device = TAILSCALE_DEVICE.into();
+            self.auto_device = true;
+        } else if self.profile.is_none() && self.auto_device {
+            self.auto_device = false;
+            self.device.clear();
         }
     }
 
@@ -302,8 +345,12 @@ impl DestinationPage {
         ui.horizontal_wrapped(|ui| {
             let width = (ui.available_width() - 185.).clamp(178., 420.);
             ui.vertical(|ui| self.account_picker(ui, v, width));
-            enter |= widgets::field(ui, "Required interface", &mut self.device, "Optional", 168.)
-                .lost_focus();
+            let device =
+                widgets::field(ui, "Required interface", &mut self.device, "Optional", 168.);
+            if device.changed() {
+                self.auto_device = false;
+            }
+            enter |= device.lost_focus();
         });
         if self.profile.is_some() {
             description(
@@ -318,16 +365,23 @@ impl DestinationPage {
         if self.load_error.is_some() || self.job.busy() {
             return;
         }
-        let saved = self.target().is_ok_and(|t| self.saved.contains(&t));
+        let saved = self
+            .target()
+            .is_ok_and(|t| self.saved.iter().any(|row| same_target(row, &t)));
         let caption = if saved {
             "Remove saved"
         } else {
             "Save destination"
         };
-        if Button::new(caption).shortcut("Ctrl S").show(ui).clicked()
-            || (ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)))
-        {
-            self.problem = self.toggle_saved(m).err();
+        let mut button = Button::new(caption);
+        if !saved {
+            button = button.shortcut("Ctrl S");
+        }
+        let clicked = button.show(ui).clicked();
+        let shortcut =
+            ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        if clicked || (shortcut && !saved) {
+            self.problem = self.save_destination(m, clicked && saved).err();
         }
     }
 
@@ -387,10 +441,9 @@ impl Desktop {
     pub(super) fn destination(&mut self, ui: &mut Ui, v: &View) {
         let overlay = self.overlay_open(v);
         let d = &mut self.destination;
-        label(ui, text("Check a destination", 20., Weight::Semibold, TEXT));
         description(
             ui,
-            "See which route your computer would use. Enter a TCP port to test the service, or clear it to check the route alone.",
+            "Leave the port blank to check routing only. Add a TCP port to test the service.",
         );
         ui.add_space(8.);
         if let Some(e) = &d.load_error {
@@ -427,8 +480,12 @@ impl Desktop {
             description(ui, "Checking the destination…");
             return;
         }
-        let Ok(target) = d.target() else { return };
-        let mut previous = d.history.iter().filter(|item| item.target == target);
+        let target = d.target().ok();
+        let mut previous = d.history.iter().filter(|item| {
+            target
+                .as_ref()
+                .is_some_and(|t| same_target(&item.target, t))
+        });
         if let Some(observation) = previous.next() {
             render(ui, observation, previous.find(|p| p.success()), v.revision);
             if observation.revision == v.revision
@@ -567,7 +624,7 @@ fn render(ui: &mut Ui, item: &Observation, previous: Option<&Observation>, revis
         });
     }
     ui.collapsing("Preview summary without identifying details", |ui| {
-        let summary = item.summary();
+        let summary = item.summary(revision);
         description(ui, &summary);
         if Button::new("Copy summary")
             .size(Size::Small)
@@ -584,6 +641,50 @@ fn render(ui: &mut Ui, item: &Observation, previous: Option<&Observation>, revis
 mod tests {
     use super::*;
     use crate::network::{Route, destination::Path};
+
+    #[test]
+    fn saves_preserve_unrelated_entries_and_respect_scope() {
+        let target = |name: &str, port: &str| Target::new(name, port, "", None).unwrap();
+        let mut rows = vec![target("other.example", "80")];
+        for name in ["host.example", "HOST.EXAMPLE", "host.example"] {
+            update_saved(&mut rows, target(name, "443"), false).unwrap();
+        }
+        assert_eq!(rows.len(), 2);
+        for name in ["2001:db8::1", "2001:0db8:0:0::1"] {
+            update_saved(&mut rows, target(name, "443"), false).unwrap();
+        }
+        assert_eq!(rows.len(), 3);
+        update_saved(&mut rows, target("host.example", "80"), false).unwrap();
+        update_saved(&mut rows, target("Host.Example", "443"), true).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].host, "other.example");
+        assert_eq!(rows[2].port, Some(80));
+        assert!(!same_target(
+            &target("host.example.", "443"),
+            &target("host.example", "443")
+        ));
+    }
+
+    #[test]
+    fn clearing_account_preserves_manually_required_adapter() {
+        let profile = Profile {
+            id: "one".into(),
+            account: "test".into(),
+            tailnet: "office".into(),
+        };
+        for explicit in [true, false] {
+            let mut d = DestinationPage::default();
+            if explicit {
+                d.for_device(TAILSCALE_DEVICE.to_owned());
+            }
+            d.profile = Some(profile.clone());
+            d.apply_account_default();
+            assert_eq!(d.device, TAILSCALE_DEVICE);
+            d.profile = None;
+            d.apply_account_default();
+            assert_eq!(d.device, if explicit { TAILSCALE_DEVICE } else { "" });
+        }
+    }
     #[test]
     fn copied_summary_has_no_host_port_ip_or_interface() {
         let mut item = Observation {
@@ -603,22 +704,29 @@ mod tests {
             revision: 1,
             at: Instant::now(),
         };
-        let summary = item.summary();
+        let summary = item.summary(1);
         for identifier in ["private", "443", "eth2", "192.0.2"] {
             assert!(!summary.contains(identifier));
         }
         assert!(summary.contains("10.0 ms"));
+        assert!(!summary.contains("Earlier result"));
+        assert!(item.summary(2).contains("Earlier result"));
         let previous = Observation {
             result: item.result.clone(),
             target: item.target.clone(),
             revision: item.revision,
             at: item.at,
         };
+        item.result.as_mut().unwrap().capped = true;
+        assert!(item.summary(1).contains("Partial result"));
+        assert!(item.changes(&previous).contains("resolved addresses"));
+        assert!(item.changes(&item).contains("first six"));
+        item.result.as_mut().unwrap().capped = false;
         item.result.as_mut().unwrap().paths[0].result = Err(Issue::Refused);
         assert!(item.changes(&previous).contains("connection result"));
         item.target.port = None;
         item.result.as_mut().unwrap().paths[0].result = Err(Issue::Interface);
-        assert!(item.summary().contains("different adapter"));
-        assert!(!item.summary().contains("TCP"));
+        assert!(item.summary(1).contains("different adapter"));
+        assert!(!item.summary(1).contains("TCP"));
     }
 }

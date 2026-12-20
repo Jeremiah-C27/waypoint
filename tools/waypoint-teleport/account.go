@@ -119,6 +119,7 @@ func (a *account) loggedIn() bool {
 }
 
 type grant struct {
+	invited  bool
 	identity string
 	keys     aws.Credentials
 }

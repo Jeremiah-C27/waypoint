@@ -243,6 +243,10 @@ trait Network: Sync {
     fn connect(&self, addr: SocketAddr, device: Option<&str>) -> Result<Duration, Issue>;
 }
 
+pub(super) fn local_route(ip: IpAddr, port: u16) -> Result<Route, Issue> {
+    Local.route(ip, Some(port))
+}
+
 struct Local;
 impl Network for Local {
     fn account(&self, profile: &Profile) -> Result<(), Issue> {

@@ -1,0 +1,5 @@
+Waypoint 0.3.16 validation build
+
+Tailscale rejects conflicting peer addresses. Wi-Fi results clear on route changes, switch alerts agree with the Issues list, and late events retain their correct order. Dense throughput graphs preserve peaks and troughs while drawing fewer points.
+
+Quit all copies before updating. Extract the entire portable ZIP into a new folder. This test build is unsigned.

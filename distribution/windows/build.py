@@ -13,13 +13,16 @@ import zipfile
 
 from signing import sign, verify
 
-HELPERS = ("waypoint-ipmi.exe", "waypoint-lbfo.exe", "waypoint-tailnets.exe", "waypoint-teleport.exe")
+HELPERS = ("waypoint-health.exe", "waypoint-ipmi.exe", "waypoint-lbfo.exe", "waypoint-tailnets.exe", "waypoint-teleport.exe")
 RESOURCES = ("wintun.dll", "Wintun license.txt", "Third-party notices.txt", "dependencies.json")
 
 
 def extract(archive, payload, version):
     payload.mkdir()
     with zipfile.ZipFile(archive) as source:
+        names = [n.casefold() for n in source.namelist()]
+        if len(names) != len(set(names)):
+            raise ValueError("Duplicate archive member")
         for name in (f"Waypoint-{version}.exe", *HELPERS, *RESOURCES):
             key = f"Waypoint-{version}/{name}"
             data = source.read(key)
@@ -76,7 +79,7 @@ def main():
     parser.add_argument("--base-url", help="HTTPS site root without /windows")
     parser.add_argument("--license", help="Approved Waypoint license name for the WinGet manifest")
     args = parser.parse_args()
-    match = re.fullmatch(r"Waypoint-([0-9]+\.[0-9]+\.[0-9]+)-windows-x64\.zip", args.zip.name)
+    match = re.fullmatch(r"Waypoint-([0-9]+\.[0-9]+\.[0-9]+)-windows-x64\.zip", args.zip.name, re.IGNORECASE)
     if not match:
         parser.error("Expected Waypoint-VERSION-windows-x64.zip")
     version = match[1]

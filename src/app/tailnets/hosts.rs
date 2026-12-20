@@ -21,6 +21,17 @@ pub(super) struct HostBook {
     pub(super) filter: String,
 }
 
+impl HostBook {
+    pub(super) fn dismiss(&mut self) {
+        if self.open || self.save.is_some() || !self.paste.is_empty() || !self.chosen.is_empty() {
+            let filter = std::mem::take(&mut self.filter);
+            *self = Self {
+                filter,
+                ..Default::default()
+            };
+        }
+    }
+}
 fn prefix(value: &str) -> Option<(Ipv4Addr, u8)> {
     let (ip, bits) = value.split_once('/')?;
     let ip = ip.parse::<Ipv4Addr>().ok()?;
@@ -35,37 +46,72 @@ fn prefix(value: &str) -> Option<(Ipv4Addr, u8)> {
 }
 // A Status is replaced wholesale for every helper update. Keep references
 // as offsets into that one snapshot so no index can survive a route change.
-type PrefixTable = HashMap<u32, (usize, usize)>;
+// None marks a contested prefix. Do not fall back to a broader route.
+type PrefixTable = HashMap<u32, Option<(usize, usize)>>;
 pub(super) struct RouteIndex {
     by_mask: Vec<(u8, PrefixTable)>,
+    networks: BTreeMap<String, String>,
 }
 impl RouteIndex {
     fn build(status: &Status) -> Self {
-        let mut masks = BTreeMap::new();
+        let mut masks = BTreeMap::<u8, PrefixTable>::new();
+        let mut networks = BTreeMap::new();
         for (peer, p) in status.peers.iter().enumerate() {
             for (idx, net) in p.routes.iter().enumerate() {
                 if let Some((base, bits)) = prefix(net) {
-                    masks
+                    let entry = masks
                         .entry(bits)
-                        .or_insert_with(HashMap::new)
-                        .insert(u32::from(base) & (u32::MAX << (32 - bits)), (peer, idx));
+                        .or_default()
+                        .entry(u32::from(base) & (u32::MAX << (32 - bits)))
+                        .or_insert(Some((peer, idx)));
+                    if entry.is_none_or(|(owner, _)| owner != peer)
+                        || p.router_id.is_empty()
+                        || !p.online
+                    {
+                        *entry = None;
+                        networks.insert(net.clone(), "Route unavailable".into());
+                    } else {
+                        networks.insert(net.clone(), p.name.clone());
+                    }
                 }
             }
         }
         Self {
+            networks,
             by_mask: masks.into_iter().rev().collect(),
         }
     }
 }
+type RouteMatch = (u8, Option<(usize, usize)>);
+fn longest_match(routes: &RouteIndex, ip: Ipv4Addr) -> Option<RouteMatch> {
+    routes.by_mask.iter().find_map(|(bits, table)| {
+        let key = u32::from(ip) & (u32::MAX << (32 - bits));
+        table.get(&key).map(|&owner| (*bits, owner))
+    })
+}
+
+fn in_filter(status: &Status, ip: Ipv4Addr, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let Some((base, bits)) = prefix(filter) else {
+        return false;
+    };
+    let mask = u32::MAX << (32 - bits);
+    let routes = status.routes.get_or_init(|| RouteIndex::build(status));
+    (u32::from(ip) & mask) == (u32::from(base) & mask)
+        && longest_match(routes, ip).is_some_and(|(length, _)| length == bits)
+}
 pub(super) fn route(status: &Status, ip: Ipv4Addr) -> Option<(&str, &str)> {
+    binding(status, ip).map(|(net, p)| (net, p.name.as_str()))
+}
+pub(super) fn binding(status: &Status, ip: Ipv4Addr) -> Option<(&str, &session::Peer)> {
     if !ip.is_private() {
         return None;
     }
     let routes = status.routes.get_or_init(|| RouteIndex::build(status));
-    let (bits, peer, idx) = routes.by_mask.iter().find_map(|(bits, table)| {
-        let key = u32::from(ip) & (u32::MAX << (32 - bits));
-        table.get(&key).map(|&(peer, idx)| (*bits, peer, idx))
-    })?;
+    let (bits, owner) = longest_match(routes, ip)?;
+    let (peer, idx) = owner?;
     let router = &status.peers[peer];
     let network = &router.routes[idx];
     if bits < 31 {
@@ -75,18 +121,33 @@ pub(super) fn route(status: &Status, ip: Ipv4Addr) -> Option<(&str, &str)> {
             return None;
         }
     }
-    Some((network, &router.name))
+    Some((network, router))
 }
 
 pub(super) fn can_open(status: &Status, value: &str, filter: &str) -> bool {
+    let value = value.strip_suffix('.').unwrap_or(value);
     if value.is_empty() {
         return false;
     }
-    if let Ok(ip) = value.parse::<Ipv4Addr>() {
-        return route(status, ip).is_some_and(|(net, _)| filter.is_empty() || filter == net)
-            || status.peers.iter().any(|p| p.ip == value);
+    let addr = value.parse::<std::net::IpAddr>().ok();
+    if let Some(std::net::IpAddr::V4(ip)) = addr
+        && ip.is_private()
+    {
+        return route(status, ip).is_some_and(|(net, _)| filter.is_empty() || filter == net);
     }
-    true
+    let mut matches = status.peers.iter().filter(|p| {
+        if let Some(ip) = addr {
+            return p.ip == value || p.addresses.contains(&ip);
+        }
+        p.name.eq_ignore_ascii_case(value)
+            || p.name
+                .split_once('.')
+                .is_some_and(|(short, _)| short.eq_ignore_ascii_case(value))
+    });
+    matches
+        .next()
+        .is_some_and(|p| p.online && !p.router_id.is_empty())
+        && matches.next().is_none()
 }
 
 fn pasted(s: &str) -> impl Iterator<Item = Ipv4Addr> + '_ {
@@ -103,9 +164,23 @@ fn pasted(s: &str) -> impl Iterator<Item = Ipv4Addr> + '_ {
 pub(super) struct Snapshot {
     pub network: String,
     pub router: String,
+    pub router_id: String,
     pub rows: Vec<Ipv4Addr>,
     pub problem: String,
     pub loading: bool,
+}
+
+impl Snapshot {
+    pub(super) fn current(&self, status: &Status) -> bool {
+        let mut owners = status
+            .peers
+            .iter()
+            .filter(|p| p.routes.contains(&self.network));
+        owners
+            .next()
+            .is_some_and(|p| p.online && p.router_id == self.router_id && p.ip == self.router)
+            && owners.next().is_none()
+    }
 }
 
 fn cluster_rows(input: &str) -> Option<BTreeMap<Ipv4Addr, String>> {
@@ -134,12 +209,17 @@ fn cluster_rows(input: &str) -> Option<BTreeMap<Ipv4Addr, String>> {
 }
 
 impl Panel {
-    pub(super) fn save_hosts(&mut self, ips: impl IntoIterator<Item = Ipv4Addr>) {
+    pub(super) fn save_hosts(
+        &mut self,
+        id: &str,
+        edit: &mut Editor,
+        ips: impl IntoIterator<Item = Ipv4Addr>,
+    ) {
         let mut rows = self.profiles.clone();
-        let Some(row) = rows.iter_mut().find(|p| p.id == self.selected) else {
+        let Some(row) = rows.iter_mut().find(|p| p.id == id) else {
             return;
         };
-        let status = &self.nodes[&self.selected].status;
+        let status = &self.nodes[id].status;
         let mut hosts: BTreeSet<_> = row.hosts.iter().copied().collect();
         hosts.extend(ips.into_iter().filter(|ip| route(status, *ip).is_some()));
         if hosts.len() > 256 {
@@ -148,29 +228,18 @@ impl Panel {
         }
         row.hosts = hosts.into_iter().collect();
         if self.save(rows) {
-            self.book = HostBook::default();
+            edit.book.dismiss();
         }
     }
 
-    pub(super) fn hosts(&mut self, ui: &mut Ui) {
-        let status = &self.nodes[&self.selected].status;
-        let saved = &self
-            .profiles
-            .iter()
-            .find(|p| p.id == self.selected)
-            .unwrap()
-            .hosts;
-        let networks: BTreeMap<_, _> = status
-            .peers
-            .iter()
-            .flat_map(|p| {
-                p.routes
-                    .iter()
-                    .filter(|s| prefix(s).is_some())
-                    .map(move |s| (s.as_str(), p.name.as_str()))
-            })
-            .collect();
-        let book = &mut self.book;
+    pub(super) fn hosts(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) {
+        let status = &self.nodes[id].status;
+        let saved = &self.profiles.iter().find(|p| p.id == id).unwrap().hosts;
+        let networks = &status
+            .routes
+            .get_or_init(|| RouteIndex::build(status))
+            .networks;
+        let book = &mut edit.book;
         let previous = book.filter.clone();
         if !networks.contains_key(book.filter.as_str()) {
             book.filter.clear();
@@ -192,23 +261,23 @@ impl Panel {
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut book.filter, String::new(), "All subnets");
-                        for (cidr, router) in &networks {
+                        for (cidr, router) in networks {
                             ui.selectable_value(
                                 &mut book.filter,
-                                (*cidr).to_string(),
+                                cidr.clone(),
                                 format!("{cidr}   ·   {router}"),
                             );
                         }
                     });
                 if let Some(router) = networks.get(book.filter.as_str()) {
-                    label(ui, text(*router, 13., Weight::Medium, TEXT_2));
+                    label(ui, text(router.as_str(), 13., Weight::Medium, TEXT_2));
                 }
             });
         }
 
         if previous != book.filter {
-            self.target.clear();
-            self.route_confirm = None;
+            edit.target.clear();
+            edit.route_confirm = None;
             book.chosen.clear();
         }
         let mut import = None;
@@ -222,15 +291,17 @@ impl Panel {
                     .filter(|p| p.routes.iter().any(|net| net == &book.filter))
                     .collect();
                 if let [peer] = matches.as_slice()
+                    && peer.online
+                    && !peer.router_id.is_empty()
                     && let Ok(client) = status.ip.parse::<Ipv4Addr>()
                     && prefix(&book.filter).is_some()
                 {
-                    let snapshot = self.nodes[&self.selected]
+                    let snapshot = self.nodes[id]
                         .inventory
                         .as_ref()
                         .filter(|s| s.network == book.filter && s.router == peer.ip);
                     ui.horizontal_wrapped(|ui|{
- if Button::new("Read router").busy(snapshot.is_some_and(|v|v.loading)).show(ui).clicked(){request=Some((peer.ip.clone(),book.filter.clone()));}
+ if Button::new("Read router").busy(snapshot.is_some_and(|v|v.loading)).show(ui).clicked(){request=Some((peer.ip.clone(),peer.router_id.clone(),book.filter.clone()));}
  if Button::ghost("Copy Linux command").tooltip("Run beside waypoint-tailnets on the selected subnet router. Shares its neighbor cache with this device for ten minutes.").show(ui).clicked(){
  ui.ctx().copy_text(format!("./waypoint-tailnets --share-neighbors {client} {}",book.filter));
  }
@@ -281,14 +352,14 @@ impl Panel {
                             .copy_text("pvesh get /cluster/status --output-format json".into());
                     }
                 });
-                ui.add(
+                ui.add(crate::widgets::edit(
                     egui::TextEdit::multiline(&mut book.paste)
                         .desired_width(f32::INFINITY)
                         .desired_rows(2)
                         .char_limit(32768)
                         .hint_text("10.20.0.11, 10.20.0.12"),
-                );
-                for (&cidr, router) in &networks {
+                ));
+                for (cidr, router) in networks {
                     if let Some((ip, 32)) = prefix(cidr) {
                         candidates
                             .entry(ip)
@@ -359,10 +430,13 @@ impl Panel {
                 }
             });
         }
-        if let Some((router, network)) = request {
-            let n = self.nodes.get_mut(&self.selected).unwrap();
-            if n.send(json!({"op":"inventory","target":router,"subnet":network})) {
+        if let Some((router, router_id, network)) = request {
+            let n = self.nodes.get_mut(id).unwrap();
+            let next = n.inventory_id.wrapping_add(1);
+            if n.send(json!({"op":"inventory","target":router,"subnet":network,"RouterID":router_id,"RequestID":next})) {
+                n.inventory_id=next;
                 n.inventory = Some(Snapshot {
+                    router_id,
                     router,
                     network,
                     loading: true,
@@ -373,21 +447,22 @@ impl Panel {
         }
         if let Some(ips) = import {
             if ips.len() == 1 {
-                self.target = ips.first().unwrap().to_string();
-                self.route_confirm = None;
+                edit.target = ips.first().unwrap().to_string();
+                edit.route_confirm = None;
             }
-            self.save_hosts(ips);
+            self.save_hosts(id, edit, ips);
         }
     }
-    pub(super) fn saved_list(&mut self, ui: &mut Ui, entry: egui::Pos2) {
+    pub(super) fn saved_list(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        edit: &mut Editor,
+        entry: egui::Pos2,
+    ) {
         let mut forget = None;
-        let status = &self.nodes[&self.selected].status;
-        let saved = &self
-            .profiles
-            .iter()
-            .find(|p| p.id == self.selected)
-            .unwrap()
-            .hosts;
+        let status = &self.nodes[id].status;
+        let saved = &self.profiles.iter().find(|p| p.id == id).unwrap().hosts;
         if saved.is_empty() {
             return;
         }
@@ -395,9 +470,7 @@ impl Panel {
         label(ui, text("Saved hosts", 14., Weight::Semibold, TEXT));
         for &ip in saved {
             let matched = route(status, ip);
-            if !self.book.filter.is_empty()
-                && matched.is_none_or(|(net, _)| net != self.book.filter)
-            {
+            if !in_filter(status, ip, &edit.book.filter) {
                 continue;
             }
             widgets::divider(ui);
@@ -437,8 +510,8 @@ impl Panel {
                             .show(ui)
                             .clicked()
                         {
-                            self.target = ip.to_string();
-                            self.route_confirm = None;
+                            edit.target = ip.to_string();
+                            edit.route_confirm = None;
                             ui.scroll_to_rect(
                                 Rect::from_min_size(entry, vec2(1., 1.)),
                                 Some(Align::Min),
@@ -450,7 +523,7 @@ impl Panel {
         }
         if let Some(ip) = forget {
             let mut rows = self.profiles.clone();
-            if let Some(row) = rows.iter_mut().find(|p| p.id == self.selected) {
+            if let Some(row) = rows.iter_mut().find(|p| p.id == id) {
                 row.hosts.retain(|v| *v != ip);
                 self.save(rows);
             }
@@ -465,6 +538,8 @@ mod tests {
     fn import_matches_only_routed_unicast_hosts() {
         let mut status = Status::default();
         status.peers.push(session::Peer {
+            addresses: vec![],
+            router_id: "test-peer".into(),
             name: "router".into(),
             ip: "100.64.0.1".into(),
             online: true,
@@ -490,6 +565,8 @@ mod tests {
             let mut status = Status::default();
             for (route, router) in [(base, name), ("10.0.0.0/8", "other")] {
                 status.peers.push(session::Peer {
+                    addresses: vec![],
+                    router_id: "test-peer".into(),
                     name: router.into(),
                     ip: String::new(),
                     online: true,
@@ -506,6 +583,112 @@ mod tests {
     }
 
     #[test]
+    fn contested_subnet_blocks_fallback_and_recovers_on_next_snapshot() {
+        let mut status = Status::default();
+        for (id, net) in [
+            ("parent", "10.0.0.0/8"),
+            ("a", "10.7.0.0/16"),
+            ("b", "10.7.0.0/16"),
+        ] {
+            status.peers.push(session::Peer {
+                addresses: vec![],
+                router_id: id.into(),
+                name: "same".into(),
+                ip: String::new(),
+                online: true,
+                path: String::new(),
+                routes: vec![net.into()],
+            });
+        }
+        let ip = "10.7.0.4".parse().unwrap();
+        assert!(binding(&status, ip).is_none());
+        assert!(!can_open(&status, "10.7.0.4", ""));
+        assert_eq!(
+            binding(&status, "10.8.0.4".parse().unwrap())
+                .unwrap()
+                .1
+                .router_id,
+            "parent"
+        );
+        let mut peers = status.peers;
+        peers.pop();
+        let next = Status {
+            peers,
+            ..Default::default()
+        };
+        assert_eq!(binding(&next, ip).unwrap().1.router_id, "a");
+    }
+
+    #[test]
+    fn secondary_ipv6_and_inventory_follow_router_identity() {
+        let mut status = Status::default();
+        let snapshot = Snapshot {
+            network: "10.7.0.0/16".into(),
+            router: "100.64.0.2".into(),
+            router_id: "r".into(),
+            ..Default::default()
+        };
+        let peer = || session::Peer {
+            router_id: "r".into(),
+            ip: "100.64.0.2".into(),
+            addresses: vec!["fd00::2".parse().unwrap()],
+            name: "edge".into(),
+            routes: vec![snapshot.network.clone()],
+            path: String::new(),
+            online: true,
+        };
+        status.peers.push(peer());
+        assert!(snapshot.current(&status));
+        assert!(can_open(&status, "fd00:0::2", ""));
+        assert!(!can_open(&status, "fd00::3", ""));
+        status.peers[0].online = false;
+        assert!(!can_open(&status, "fd00::2", ""));
+        assert!(!snapshot.current(&status));
+        status.peers[0].online = true;
+        status.peers[0].router_id = "replacement".into();
+        assert!(!snapshot.current(&status));
+        status.peers.push(peer());
+        assert!(!snapshot.current(&status));
+        assert!(!can_open(&status, "fd00::2", ""));
+    }
+    #[test]
+    fn offline_router_blocks_only_its_prefix_until_recovery() {
+        let mut status = Status::default();
+        for (ip, net, online) in [
+            ("100.64.0.1", "10.0.0.0/8", true),
+            ("100.64.0.2", "10.7.0.0/16", false),
+        ] {
+            status.peers.push(session::Peer {
+                addresses: vec![],
+                router_id: ip.into(),
+                name: if online { "edge.one" } else { "edge.two" }.into(),
+                ip: ip.into(),
+                online,
+                path: String::new(),
+                routes: vec![net.into()],
+            });
+        }
+        let saved = "10.7.0.4".parse().unwrap();
+        assert!(in_filter(&status, saved, "10.7.0.0/16"));
+        assert!(!in_filter(&status, saved, "10.0.0.0/8"));
+        assert!(!in_filter(&status, saved, "10.8.0.0/16"));
+        assert!(route(&status, saved).is_none());
+        assert!(can_open(&status, "10.8.0.4", ""));
+        assert!(can_open(&status, "EDGE.ONE.", ""));
+        for target in ["10.7.0.4", "100.64.0.2", "edge.two", "edge", "unknown"] {
+            assert!(!can_open(&status, target, ""), "{target}");
+        }
+        let mut peers = status.peers;
+        peers[1].online = true;
+        let next = Status {
+            peers,
+            ..Default::default()
+        };
+        assert!(can_open(&next, "10.7.0.4", "10.7.0.0/16"));
+        assert!(can_open(&next, "100.64.0.2", ""));
+        assert!(!can_open(&next, "edge", ""));
+    }
+    #[test]
     fn cluster_import_uses_only_reported_nodes() {
         let input = r#"{"data":[{"type":"cluster","name":"prod"},{"type":"node","name":"pve1","ip":"10.20.1.8"},{"type":"node","name":"pve2"},{"type":"vm","ip":"10.20.1.9"}]}"#;
         let rows = cluster_rows(input).unwrap();
@@ -519,13 +702,26 @@ mod tests {
         )
         .unwrap();
         assert!(profile.hosts.is_empty());
-        let mut panel = Panel {
-            target: "10.1.2.3".into(),
-            ..Default::default()
-        };
-        panel.book.chosen.insert("10.1.2.3".parse().unwrap());
-        panel.book.open = true;
+        let mut panel = Panel::default();
+        panel.nodes.insert(profile.id.clone(), Node::default());
+        panel.nodes.insert("another".into(), Node::default());
+        panel.select(&profile.id);
+        let edit = panel
+            .nodes
+            .get_mut(&profile.id)
+            .unwrap()
+            .editor
+            .as_mut()
+            .unwrap();
+        edit.target = "10.1.2.3".into();
+        edit.book.chosen.insert("10.1.2.3".parse().unwrap());
+        edit.book.open = true;
         panel.select("another");
-        assert!(panel.target.is_empty() && panel.book.chosen.is_empty() && !panel.book.open);
+        let other = panel.nodes["another"].editor.as_ref().unwrap();
+        assert!(other.target.is_empty() && other.book.chosen.is_empty() && !other.book.open);
+        assert_eq!(
+            panel.nodes[&profile.id].editor.as_ref().unwrap().target,
+            "10.1.2.3"
+        );
     }
 }

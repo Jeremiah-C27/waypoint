@@ -21,21 +21,41 @@ struct Profile {
 
 #[derive(Default)]
 struct Node {
+    editor: Option<Editor>,
+    expanded: bool,
     session: Option<Session>,
     crashed: bool,
     retried: bool,
     status: Status,
     links: Vec<Link>,
     problem: String,
-    last: Option<(Instant, u64, u64)>,
+    watch_id: u64,
     speeds: VecDeque<(f32, f32)>,
     watch: String,
     path: String,
     latency: VecDeque<f32>,
     inventory: Option<hosts::Snapshot>,
+    inventory_id: u64,
 }
 
 impl Node {
+    fn sync_editor(&mut self, visible: bool) {
+        let running = self.running();
+        if let Some(edit) = &mut self.editor {
+            if !running {
+                edit.target.clear();
+                edit.mode = ViewMode::Routes;
+                edit.book = HostBook::default();
+                edit.route_confirm = None;
+            }
+            if !visible || !self.expanded {
+                edit.dismiss();
+            } else if self.session.is_some() {
+                edit.confirm = false;
+            }
+        }
+    }
+
     fn indicator(&self) -> (&'static str, Color32) {
         match &self.session {
             None => ("Disconnected", TEXT_3),
@@ -60,9 +80,21 @@ impl Node {
         if self.session.is_none() {
             *self = Self {
                 session: Some(Session::start(id.to_owned(), ctx.clone())),
+                expanded: self.expanded,
                 ..Default::default()
             };
         }
+    }
+    fn start_ping(&mut self, ip: &str, mut command: serde_json::Value) -> bool {
+        let id = self.watch_id.wrapping_add(1);
+        command["WatchID"] = json!(id);
+        if !self.send(command) {
+            return false;
+        }
+        self.clear_ping();
+        self.watch_id = id;
+        self.watch.push_str(ip);
+        true
     }
     fn clear_ping(&mut self) {
         self.watch.clear();
@@ -70,9 +102,9 @@ impl Node {
         self.latency.clear();
     }
     fn reset_samples(&mut self) {
+        self.editor = None;
         self.inventory = None;
         self.clear_ping();
-        self.last = None;
         self.speeds.clear();
     }
     fn disconnect(&mut self) {
@@ -126,7 +158,7 @@ impl Node {
                     self.problem = "The Tailscale helper stopped. Reconnect this account.".into();
                 }
                 Ok(Event::Error { error }) => {
-                    if self.problem.is_empty() {
+                    if !self.crashed {
                         self.problem = error
                     }
                 }
@@ -134,14 +166,8 @@ impl Node {
                     if st.state != "Running" {
                         self.links.clear();
                         self.reset_samples();
-                    } else if let Some((then, rx, tx)) =
-                        self.last.replace((Instant::now(), st.rx, st.tx))
-                    {
-                        let scale = 8e-6 / then.elapsed().as_secs_f32().max(0.5);
-                        self.speeds.push_back((
-                            st.rx.saturating_sub(rx) as f32 * scale,
-                            st.tx.saturating_sub(tx) as f32 * scale,
-                        ));
+                    } else if let Some([rx, tx]) = st.rates {
+                        self.speeds.push_back((rx, tx));
                         if self.speeds.len() > 60 {
                             self.speeds.pop_front();
                         }
@@ -149,11 +175,11 @@ impl Node {
                     if st.state == "Running" && self.status.state != "Running" {
                         self.problem.clear();
                     }
-                    if self.inventory.as_ref().is_some_and(|snapshot| {
-                        !st.peers.iter().any(|peer| {
-                            peer.ip == snapshot.router && peer.routes.contains(&snapshot.network)
-                        })
-                    }) {
+                    if self
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|snapshot| !snapshot.current(&st))
+                    {
                         self.inventory = None;
                     }
                     self.status = st;
@@ -161,12 +187,17 @@ impl Node {
                 Ok(Event::Link(f)) => self.links.push(f),
                 Ok(Event::Closed { closed }) => self.links.retain(|l| l.local != closed),
                 Ok(Event::Inventory {
+                    request_id,
+                    router_id,
                     inventory,
                     router,
                     hosts,
                     problem,
                 }) => {
                     if let Some(snapshot) = &mut self.inventory
+                        && snapshot.loading
+                        && request_id == self.inventory_id
+                        && snapshot.router_id == router_id
                         && snapshot.network == inventory
                         && snapshot.router == router
                     {
@@ -175,13 +206,21 @@ impl Node {
                         snapshot.loading = false;
                     }
                 }
-                Ok(Event::Stopped { watch_stopped }) => {
-                    if watch_stopped {
+                Ok(Event::Stopped {
+                    watch_stopped,
+                    watch_id,
+                }) => {
+                    if watch_stopped && watch_id == self.watch_id {
                         self.clear_ping();
                     }
                 }
-                Ok(Event::Ping { ping, path, ms }) => {
-                    if self.watch == ping {
+                Ok(Event::Ping {
+                    ping,
+                    path,
+                    ms,
+                    watch_id,
+                }) => {
+                    if self.watch_id == watch_id && self.watch == ping {
                         self.path = path;
                         self.latency.push_back(ms as f32);
                         if self.latency.len() > 60 {
@@ -194,23 +233,48 @@ impl Node {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Panel {
-    pub parallel: bool,
+struct Editor {
     book: HostBook,
     mode: ViewMode,
-    pub(super) adding: bool,
-    active_routes: HashSet<([u8; 32], std::net::IpAddr)>,
-    profiles: Vec<Profile>,
-    nodes: HashMap<String, Node>,
-    selected: String,
-    name: String,
     search: String,
     target: String,
     service: usize,
     port: u16,
-    confirm: String,
+    confirm: bool,
     route_confirm: Option<(String, std::net::Ipv4Addr, String)>,
+}
+
+impl Editor {
+    fn dismiss(&mut self) {
+        self.confirm = false;
+        self.route_confirm = None;
+        self.book.dismiss();
+    }
+}
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            book: HostBook::default(),
+            mode: ViewMode::default(),
+            search: String::new(),
+            target: String::new(),
+            service: 0,
+            port: SERVICES[0].1,
+            confirm: false,
+            route_confirm: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    pub parallel: bool,
+    pub(super) adding: bool,
+    active_routes: HashSet<([u8; 32], std::net::IpAddr)>,
+    profiles: Vec<Profile>,
+    nodes: HashMap<String, Node>,
+    reveal: Option<String>,
+    name: String,
     error: String,
     invalid: bool,
     removing: Job<(String, Result<(), &'static str>)>,
@@ -233,11 +297,22 @@ fn valid(profiles: &[Profile]) -> bool {
 }
 
 impl Panel {
+    pub(super) fn dismiss(&mut self) {
+        for edit in self.nodes.values_mut().filter_map(|n| n.editor.as_mut()) {
+            edit.dismiss();
+        }
+    }
     pub(super) fn stop_links(&mut self) {
         for node in self.nodes.values_mut().filter(|node| node.running()) {
             node.send(json!({"op":"close_all"}));
         }
-        self.route_confirm = None;
+        for edit in self
+            .nodes
+            .values_mut()
+            .filter_map(|node| node.editor.as_mut())
+        {
+            edit.route_confirm = None;
+        }
     }
 
     fn running_profiles(&self) -> impl Iterator<Item = (&Profile, &Node)> {
@@ -290,10 +365,7 @@ impl Panel {
     }
 
     pub fn new(ctx: &Context) -> Self {
-        let mut panel = Self {
-            port: 8006,
-            ..Default::default()
-        };
+        let mut panel = Self::default();
         match config::load_inventory::<Vec<Profile>>(FILE) {
             Ok(rows) if valid(&rows) => {
                 panel.profiles = rows;
@@ -321,10 +393,7 @@ impl Panel {
                     }
                     panel.nodes.insert(p.id.clone(), n);
                 }
-                if let Some(p) = panel.profiles.first() {
-                    panel.parallel = true;
-                    panel.selected = p.id.clone()
-                }
+                panel.parallel = !panel.profiles.is_empty();
             }
             _ => {
                 panel.invalid = true;
@@ -359,16 +428,11 @@ impl Panel {
     }
 
     fn select(&mut self, id: &str) {
-        if let Some(n) = self.nodes.get_mut(&self.selected) {
-            n.inventory = None;
+        if let Some(node) = self.nodes.get_mut(id) {
+            node.expanded = true;
+            node.editor.get_or_insert_default();
+            self.reveal = Some(id.into());
         }
-        self.selected = id.into();
-        self.book = HostBook::default();
-        self.search.clear();
-        self.mode = ViewMode::Routes;
-        self.route_confirm = None;
-        self.target.clear();
-        self.confirm.clear();
     }
     fn add(&mut self, ctx: &Context) {
         let name = self.name.trim();
@@ -415,14 +479,8 @@ impl Panel {
                     rows.retain(|p| p.id != id);
                     if self.save(rows) {
                         self.nodes.remove(&id);
-                        if self.selected == id {
-                            self.select(
-                                &self
-                                    .profiles
-                                    .first()
-                                    .map(|p| p.id.clone())
-                                    .unwrap_or_default(),
-                            )
+                        if self.reveal.as_ref() == Some(&id) {
+                            self.reveal = None;
                         }
                     }
                 }
@@ -434,16 +492,8 @@ impl Panel {
         for profile in &self.profiles {
             if let Some(node) = self.nodes.get_mut(&profile.id) {
                 node.tick(profile, ctx);
+                node.sync_editor(visible && self.parallel);
             }
-        }
-        if !self.nodes.get(&self.selected).is_some_and(Node::running) {
-            self.target.clear();
-            self.mode = ViewMode::Routes;
-        }
-        if !visible || !self.parallel || !self.nodes.get(&self.selected).is_some_and(Node::running)
-        {
-            self.route_confirm = None;
-            self.book = HostBook::default();
         }
         let routes = self.nodes.iter().flat_map(|(id, n)| {
             n.links
@@ -521,133 +571,197 @@ impl Panel {
         self.nodes.values().filter(|node| node.running()).count()
     }
 
-    fn accounts(&mut self, ui: &mut Ui) {
-        let mut choice = self.selected.clone();
-        let mut auto = None;
-        let mut remove = None;
-        let indicators: Vec<_> = self
-            .profiles
-            .iter()
-            .map(|p| self.nodes[&p.id].indicator().0)
-            .collect();
-        if let Some(p) = self.profiles.iter().find(|p| p.id == self.selected) {
-            let n = self.nodes.get_mut(&p.id).unwrap();
-            let (status, color) = n.indicator();
-            let wide = ui.available_width() >= 815.;
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 220.).clamp(152., 226.);
-                egui::ComboBox::from_id_salt("account-picker")
-                    .width(width)
-                    .truncate()
-                    .selected_text(&p.name)
-                    .show_ui(ui, |ui| {
-                        for (profile, status) in self.profiles.iter().zip(indicators) {
-                            ui.selectable_value(
-                                &mut choice,
-                                profile.id.clone(),
-                                format!("{}  ·  {status}", profile.name),
-                            );
+    fn account(&mut self, ui: &mut Ui, index: usize) -> Option<(String, u16)> {
+        let p = &self.profiles[index];
+        let id = p.id.clone();
+        let n = self.nodes.get_mut(&id).unwrap();
+        let (status, color) = n.indicator();
+        let pending = self.pending_removal.as_ref() == Some(&id);
+        let opened = n.expanded;
+        let login = n.status.login.starts_with("https://login.tailscale.com/");
+        let header = ui
+            .horizontal(|ui| {
+                let width = ui.available_width();
+                let action = if login { 190. } else { 106. };
+                let show_ip = n.running()
+                    && width >= 550.
+                    && n.status.ip.len() <= 15
+                    && !n.status.ip.is_empty();
+                let summary = if show_ip && width >= 710. {
+                    format!(
+                        "{}   ·   {} {}   ·   {status}",
+                        n.status.ip,
+                        n.status.peers.len(),
+                        if n.status.peers.len() == 1 {
+                            "device"
+                        } else {
+                            "devices"
                         }
-                    });
-                if wide {
-                    pill(ui, status, color, true);
-                    let mut value = p.auto;
-                    if ui.checkbox(&mut value, "Connect on startup").changed() {
-                        auto = Some((p.id.clone(), value));
+                    )
+                } else if show_ip {
+                    format!("{}   ·   {status}", n.status.ip)
+                } else {
+                    status.to_owned()
+                };
+                let arrow = if opened { Icon::Down } else { Icon::Chevron };
+                let row = ui
+                    .allocate_ui_with_layout(
+                        vec2(width - action, 30.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(width - action);
+                            nav_row(
+                                ui,
+                                Some(arrow),
+                                &p.name,
+                                opened,
+                                Some((&summary, color)),
+                                Some(color),
+                            )
+                            .response
+                        },
+                    )
+                    .inner;
+                if row.on_hover_text(&p.name).clicked() {
+                    n.expanded = !opened;
+                    if let Some(edit) = &mut n.editor {
+                        edit.dismiss();
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.pending_removal.as_ref() == Some(&p.id) {
+                    if pending {
                         ui.spinner();
                     } else if let Some(session) = &n.session {
                         if Button::new("Disconnect")
+                            .size(Size::Small)
                             .enabled(session.writer.is_some())
                             .show(ui)
                             .clicked()
                         {
                             n.disconnect();
-                        }
-                        if n.status.login.starts_with("https://login.tailscale.com/")
+                        } else if login
                             && Button::primary("Sign in")
+                                .size(Size::Small)
                                 .icon(Icon::External)
                                 .show(ui)
                                 .clicked()
                         {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&n.status.login));
                         }
-                    } else {
-                        if Button::primary("Connect").show(ui).clicked() {
-                            n.connect(&p.id, ui.ctx());
-                        }
-                        if Button::ghost("Remove")
-                            .enabled(!self.removing.busy())
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.confirm = p.id.clone()
+                    } else if Button::new("Connect").size(Size::Small).show(ui).clicked() {
+                        n.connect(&id, ui.ctx());
+                        if let Some(edit) = &mut n.editor {
+                            edit.confirm = false;
                         }
                     }
                 });
-            });
-            if !wide {
+            })
+            .response;
+        if self.reveal.as_ref() == Some(&id) {
+            header.scroll_to_me(Some(Align::Min));
+            self.reveal = None;
+        }
+        if !n.problem.is_empty() {
+            banner(ui, WARNING, &n.problem);
+        }
+        let mut close = None;
+        for f in n.links.iter().filter(|f| f.service == "Windows") {
+            ui.push_id(f.local, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    pill(ui, status, color, true);
-                    let mut value = p.auto;
-                    if ui.checkbox(&mut value, "Connect on startup").changed() {
-                        auto = Some((p.id.clone(), value));
-                    }
-                });
-            }
-            if n.running() {
-                let details = format!(
-                    "{}  ·  {}  ·  {}",
-                    n.status.user, n.status.network, n.status.ip
-                );
-                label(ui, text(&details, 13., Weight::Regular, TEXT_2)).on_hover_text(details);
-            }
-            if !n.problem.is_empty() {
-                banner(ui, WARNING, &n.problem);
-            }
-            if self.confirm == p.id && n.session.is_none() {
-                description(
-                    ui,
-                    "Remove this local sign-in? The device stays registered in Tailscale.",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    if Button::danger("Remove from Waypoint")
-                        .enabled(!self.removing.busy())
+                    label(ui, mono_text(format!("{}/32", f.target), 13., TEXT));
+
+                    if Button::new("Open Proxmox")
+                        .enabled(n.running())
                         .show(ui)
                         .clicked()
                     {
-                        remove = Some(p.id.clone())
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                            "https://{}:8006/",
+                            f.target
+                        )));
                     }
-                    if Button::ghost("Cancel").show(ui).clicked() {
-                        self.confirm.clear()
+                    if Button::ghost(if n.running() {
+                        "Remove route"
+                    } else {
+                        "Stopping…"
+                    })
+                    .enabled(n.running())
+                    .show(ui)
+                    .clicked()
+                    {
+                        close = Some(f.local)
                     }
                 });
-            }
-        }
-        if choice != self.selected {
-            self.select(&choice);
-            ui.ctx().request_discard("Selected account changed");
-        }
-        if let Some((id, value)) = auto {
-            let mut rows = self.profiles.clone();
-            for p in &mut rows {
-                if p.id == id {
-                    p.auto = value
-                }
-            }
-            self.save(rows);
-        }
-        if let Some(id) = remove {
-            self.pending_removal = Some(id.clone());
-            self.confirm.clear();
-            self.removing.start(move || {
-                let result = session::forget(&id);
-                (id, result)
             });
         }
+        if let Some(port) = close {
+            n.send(json!({"op":"close","port":port}));
+        }
+
+        if !n.expanded {
+            return None;
+        }
+        let running = n.running();
+        let mut edit = n.editor.take().unwrap_or_default();
+        let mut auto = p.auto;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!pending, |ui| {
+                ui.checkbox(&mut auto, "Connect on startup");
+            });
+            if running {
+                let info = if ui.max_rect().width() >= 550. && n.status.ip.len() <= 15 {
+                    format!("{}  ·  {}", n.status.user, n.status.network)
+                } else {
+                    format!(
+                        "{}  ·  {}  ·  {}",
+                        n.status.user, n.status.network, n.status.ip
+                    )
+                };
+                label(ui, text(&info, 12., Weight::Regular, TEXT_2)).on_hover_text(info);
+            } else if n.session.is_none()
+                && Button::ghost("Remove")
+                    .size(Size::Small)
+                    .enabled(!self.removing.busy() && !pending)
+                    .show(ui)
+                    .clicked()
+            {
+                edit.confirm = true;
+            }
+        });
+        if edit.confirm && n.session.is_none() {
+            description(
+                ui,
+                "Remove this local sign-in and saved IPs? The device stays registered in Tailscale.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if Button::danger("Remove from Waypoint")
+                    .enabled(!self.removing.busy())
+                    .show(ui)
+                    .clicked()
+                {
+                    self.pending_removal = Some(id.clone());
+                    edit.confirm = false;
+                    let key = id.clone();
+                    self.removing
+                        .start(move || (key.clone(), session::forget(&key)));
+                }
+                if Button::ghost("Cancel").show(ui).clicked() {
+                    edit.confirm = false;
+                }
+            });
+        }
+        if auto != p.auto {
+            let mut rows = self.profiles.clone();
+            rows[index].auto = auto;
+            self.save(rows);
+        }
+        let result = if running {
+            self.tools(ui, &id, &mut edit)
+        } else {
+            None
+        };
+        self.nodes.get_mut(&id).unwrap().editor = Some(edit);
+        result
     }
 }
 
@@ -692,11 +806,15 @@ fn traffic(ui: &mut Ui, n: &Node) {
         ui.add(egui::Label::new(text(value, 13., Weight::Regular, TEXT_2)).truncate())
             .on_hover_text(value);
     }
-    let (rx, tx) = n.speeds.back().copied().unwrap_or_default();
+    let rate = |i: usize| {
+        n.speeds
+            .back()
+            .map_or_else(|| "—".into(), |&(rx, tx)| format_rate([rx, tx][i]))
+    };
     ui.columns(3, |cols| {
-        caption(&mut cols[0], &format!("Receive   {}", format_rate(rx)));
+        caption(&mut cols[0], &format!("Receive   {}", rate(0)));
         spark(&mut cols[0], n.speeds.iter().map(|v| v.0), SUCCESS);
-        caption(&mut cols[1], &format!("Send   {}", format_rate(tx)));
+        caption(&mut cols[1], &format!("Send   {}", rate(1)));
         spark(&mut cols[1], n.speeds.iter().map(|v| v.1), ACCENT);
         let ms = match n.latency.back() {
             Some(v) if *v >= 0. => format!("{v:.1} ms  {}", n.path),
@@ -719,61 +837,15 @@ fn traffic(ui: &mut Ui, n: &Node) {
 
 impl Panel {
     fn show(&mut self, ui: &mut Ui) -> Option<(String, u16)> {
-        if !self.active_routes.is_empty() {
-            card(ui, |ui| {
-                label(
-                    ui,
-                    text("Active Windows routes", 15., Weight::Semibold, TEXT),
-                );
-
-                for p in &self.profiles {
-                    let n = self.nodes.get_mut(&p.id).unwrap();
-                    let mut close = None;
-                    for f in n.links.iter().filter(|f| f.service == "Windows") {
-                        ui.push_id((&p.id, f.local), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                label(ui, mono_text(format!("{}/32", f.target), 13., TEXT));
-                                label(ui, text(&p.name, 13., Weight::Medium, TEXT_2));
-                                if Button::new("Open Proxmox")
-                                    .enabled(n.running())
-                                    .show(ui)
-                                    .clicked()
-                                {
-                                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-                                        "https://{}:8006/",
-                                        f.target
-                                    )));
-                                }
-                                if Button::ghost(if n.running() {
-                                    "Remove route"
-                                } else {
-                                    "Stopping…"
-                                })
-                                .enabled(n.running())
-                                .show(ui)
-                                .clicked()
-                                {
-                                    close = Some(f.local)
-                                }
-                            });
-                        });
-                    }
-                    if let Some(port) = close {
-                        n.send(json!({"op":"close","port":port}));
-                    }
-                }
-            });
-            ui.add_space(10.);
-        }
         if self.add_form_open() {
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let input = ui.add(
+                    let input = ui.add(crate::widgets::edit(
                         egui::TextEdit::singleline(&mut self.name)
                             .hint_text("Account label")
                             .char_limit(48)
                             .desired_width(200.),
-                    );
+                    ));
                     if Button::primary("Add account")
                         .enabled(!self.invalid && !self.name.trim().is_empty())
                         .show(ui)
@@ -800,35 +872,41 @@ impl Panel {
         if self.profiles.is_empty() {
             return None;
         }
-        self.accounts(ui);
-        if !self.nodes.get(&self.selected).is_some_and(Node::running) {
-            return None;
+        let mut action = None;
+        for index in 0..self.profiles.len() {
+            let key = ui.make_persistent_id(("tailnet", &self.profiles[index].id));
+            if index > 0 {
+                widgets::divider(ui);
+            }
+            if let Some(tool) = ui.push_id(key, |ui| self.account(ui, index)).inner {
+                action = Some(tool);
+            }
         }
-        ui.add_space(8.);
-        widgets::divider(ui);
-        ui.add_space(6.);
+        action
+    }
+    fn tools(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<(String, u16)> {
         ui.horizontal_wrapped(|ui| {
             if widgets::segmented(
                 ui,
-                &mut self.mode,
+                &mut edit.mode,
                 &[
                     (ViewMode::Routes, "Private routes"),
                     (ViewMode::Peers, "Devices"),
                     (ViewMode::Traffic, "Traffic"),
                 ],
             ) {
-                self.route_confirm = None;
+                edit.route_confirm = None;
             }
-            if self.mode == ViewMode::Peers {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
+            if edit.mode == ViewMode::Peers {
+                ui.add(crate::widgets::edit(
+                    egui::TextEdit::singleline(&mut edit.search)
                         .hint_text("Filter devices and routes")
                         .desired_width(245.)
                         .char_limit(160),
-                );
+                ));
             }
-            if self.mode == ViewMode::Routes
-                && Button::new(if self.book.open {
+            if edit.mode == ViewMode::Routes
+                && Button::new(if edit.book.open {
                     "Close import"
                 } else {
                     "Import IPs"
@@ -837,25 +915,25 @@ impl Panel {
                 .show(ui)
                 .clicked()
             {
-                self.book.open = !self.book.open;
+                edit.book.open = !edit.book.open;
             }
         });
         ui.add_space(5.);
-        match self.mode {
+        match edit.mode {
             ViewMode::Peers => {
-                self.devices(ui);
+                self.devices(ui, id, edit);
                 None
             }
             ViewMode::Traffic => {
-                let n = self.nodes.get_mut(&self.selected).unwrap();
+                let n = self.nodes.get_mut(id).unwrap();
                 if !n.watch.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         if Button::new(&format!("Stop ping · {}", n.watch))
                             .size(Size::Small)
                             .show(ui)
                             .clicked()
+                            && n.send(json!({"op":"unwatch"}))
                         {
-                            n.send(json!({"op":"unwatch"}));
                             n.clear_ping();
                         }
                     });
@@ -864,39 +942,39 @@ impl Panel {
                 None
             }
             ViewMode::Routes => {
-                self.hosts(ui);
+                self.hosts(ui, id, edit);
                 let entry = ui.next_widget_position();
-                let result = self.detail(ui);
-                self.saved_list(ui, entry);
+                let result = self.detail(ui, id, edit);
+                self.saved_list(ui, id, edit, entry);
                 result
             }
         }
     }
-    fn detail(&mut self, ui: &mut Ui) -> Option<(String, u16)> {
+    fn detail(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<(String, u16)> {
         let mut tool = None;
         card(ui, |ui| {
-            if let Some(p) = self.profiles.iter().find(|p| p.id == self.selected)
+            if let Some(p) = self.profiles.iter().find(|p| p.id == id)
                 && let Some(n) = self.nodes.get_mut(&p.id)
                 && n.running()
             {
                 ui.horizontal_wrapped(|ui| {
-                    let input = egui::TextEdit::singleline(&mut self.target)
+                    let input = egui::TextEdit::singleline(&mut edit.target)
                         .hint_text("Private IP or peer name");
-                    ui.add(input.desired_width(208.).char_limit(254));
-                    let before = self.service;
+                    ui.add(crate::widgets::edit(input.desired_width(208.).char_limit(254)));
+                    let before = edit.service;
                     egui::ComboBox::from_id_salt("tailnet-service")
                         .width(96.)
                         .selected_text(SERVICES[before].0)
                         .show_ui(ui, |ui| {
                             for (idx, (s, _)) in SERVICES.iter().enumerate() {
-                                ui.selectable_value(&mut self.service, idx, *s);
+                                ui.selectable_value(&mut edit.service, idx, *s);
                             }
                         });
-                    if before != self.service {
-                        self.port = SERVICES[self.service].1;
+                    if before != edit.service {
+                        edit.port = SERVICES[edit.service].1;
                     }
                     ui.add(
-                        egui::DragValue::new(&mut self.port)
+                        egui::DragValue::new(&mut edit.port)
                             .range(1..=65535)
                             .prefix("Port "),
                     );
@@ -906,31 +984,33 @@ impl Panel {
                         )
                         .enabled(hosts::can_open(
                             &n.status,
-                            self.target.trim(),
-                            &self.book.filter,
+                            edit.target.trim(),
+                            &edit.book.filter,
                         ))
                         .show(ui)
                         .clicked()
                     {
-                        let service = SERVICES[self.service].0;
-                        let target = self.target.trim();
-                        let subnet = target.parse().ok().and_then(|ip| hosts::route(&n.status,ip)).map(|(cidr,_)|cidr);
+                        let service = SERVICES[edit.service].0;
+                        let target = edit.target.trim();
+                        let route = target.parse().ok().and_then(|ip| hosts::binding(&n.status, ip));
+                        let subnet = route.map(|(cidr, _)| cidr);
+                        let router = route.map(|(_, peer)| &peer.router_id);
                         n.send(
-                            json!({"op":"open","target":target,"service":service,"port":self.port,"subnet":subnet}),
+                            json!({"op":"open","target":target,"service":service,"port":edit.port,"subnet":subnet,"routerID":router}),
                         );
                     }
                 });
-                let host = self
+                let host = edit
                     .target
                     .trim()
                     .parse::<std::net::Ipv4Addr>()
                     .ok()
                     .filter(|ip| {
                         hosts::route(&n.status, *ip).is_some_and(|(cidr, _)| {
-                            self.book.filter.is_empty() || self.book.filter == cidr
+                            edit.book.filter.is_empty() || edit.book.filter == cidr
                         })
                     });
-                let can_open = hosts::can_open(&n.status, self.target.trim(), &self.book.filter);
+                let can_open = hosts::can_open(&n.status, edit.target.trim(), &edit.book.filter);
 
                 if let Some(ip) = host {
                     if let Some((cidr, router)) = hosts::route(&n.status, ip) {
@@ -944,36 +1024,39 @@ impl Panel {
                             ),
                         );
                     }
-                } else if !can_open && !self.target.trim().is_empty() {
-                    description(ui, "No matching route in the selected subnet.");
+                } else if !can_open && !edit.target.trim().is_empty() {
+                    description(ui, "No available route or online peer matches this target.");
                 }
-                if self.route_confirm.as_ref().is_some_and(|(id, a, subnet)| {
-                    id != &p.id
-                        || Some(*a) != host
-                        || hosts::route(&n.status, *a).is_none_or(|(route, _)| route != subnet)
-                }) {
-                    self.route_confirm = None;
+                if edit
+                    .route_confirm
+                    .as_ref()
+                    .is_some_and(|(router, a, subnet)| {
+                        Some(*a) != host
+                            || hosts::binding(&n.status, *a).is_none_or(|(route, peer)| {
+                                route != subnet || &peer.router_id != router
+                            })
+                    })
+                {
+                    edit.route_confirm = None;
                 }
                 ui.horizontal_wrapped(|ui| {
                     if let Some(ip) = host
                         && !p.hosts.contains(&ip)
                         && Button::new("Save IP").show(ui).clicked()
                     {
-                        self.book.save = Some(ip);
+                        edit.book.save = Some(ip);
                     }
                     if Button::new("Ping host")
                         .enabled(host.is_some())
                         .show(ui)
                         .clicked()
                         && let Some(ip) = host
+                        && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
                     {
-                        let subnet = hosts::route(&n.status, ip).map(|(cidr, _)| cidr);
                         let ip = ip.to_string();
-                        if n.send(json!({"op":"icmp","target":ip,"subnet":subnet})) {
-                            self.mode = ViewMode::Traffic;
-                            n.watch = ip;
-                            n.latency.clear();
-                            n.path.clear();
+                        if n.start_ping(&ip,json!({"op":"icmp","target":ip,"subnet":subnet,"routerID":peer.router_id})) {
+                            edit.mode = ViewMode::Traffic;
+                            edit.route_confirm = None;
                         }
                     }
                     if cfg!(windows)
@@ -982,12 +1065,12 @@ impl Panel {
                             .show(ui)
                             .clicked()
                         && let Some(ip) = host
-                        && let Some((subnet, _)) = hosts::route(&n.status, ip)
+                        && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
                     {
-                        self.route_confirm = Some((p.id.clone(), ip, subnet.to_owned()));
+                        edit.route_confirm = Some((peer.router_id.clone(), ip, subnet.to_owned()));
                     }
                 });
-                if let Some((_, ip, subnet)) = self.route_confirm.clone() {
+                if let Some((router, ip, subnet)) = edit.route_confirm.clone() {
                     let warning = format!(
                         "Route {ip}/32 through {} for all programs on this PC? Requires administrator access. TCP and ping only. Other protocols to this IP will be unavailable until you remove the route.",
                         p.name
@@ -995,11 +1078,11 @@ impl Panel {
                     banner(ui, WARNING, &warning);
                     ui.horizontal(|ui| {
                         if Button::primary("Add host route").show(ui).clicked() {
-                            n.send(json!({"op":"open","service":"Windows","target":ip,"subnet":subnet}));
-                            self.route_confirm = None;
+                            n.send(json!({"op":"open","service":"Windows","target":ip,"subnet":subnet,"routerID":router}));
+                            edit.route_confirm = None;
                         }
                         if Button::ghost("Cancel").show(ui).clicked() {
-                            self.route_confirm = None;
+                            edit.route_confirm = None;
                         }
                     });
                 }
@@ -1068,18 +1151,18 @@ impl Panel {
                 }
             }
         });
-        if let Some(ip) = self.book.save.take() {
-            self.save_hosts([ip]);
+        if let Some(ip) = edit.book.save.take() {
+            self.save_hosts(id, edit, [ip]);
         }
         tool
     }
-    fn devices(&mut self, ui: &mut Ui) {
-        let query = self.search.trim().to_lowercase();
+    fn devices(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) {
+        let query = edit.search.trim().to_lowercase();
         let mut choice = None;
         let mut count = 0;
         for p in &self.profiles {
             let n = self.nodes.get_mut(&p.id).unwrap();
-            if p.id != self.selected || !n.running() {
+            if p.id != id || !n.running() {
                 continue;
             }
             for d in &n.status.peers {
@@ -1137,10 +1220,20 @@ impl Panel {
                             cell(ui, 112., text(path, 12., Weight::Regular, TEXT_2), path);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Button::new("Use").size(Size::Small).show(ui).clicked() {
+                            if Button::new("Use")
+                                .size(Size::Small)
+                                .enabled(d.online)
+                                .show(ui)
+                                .clicked()
+                            {
                                 choice = Some((p.id.clone(), d.ip.clone(), false));
                             }
-                            if Button::ghost("Ping").size(Size::Small).show(ui).clicked() {
+                            if Button::ghost("Ping")
+                                .size(Size::Small)
+                                .enabled(d.online)
+                                .show(ui)
+                                .clicked()
+                            {
                                 choice = Some((p.id.clone(), d.ip.clone(), true));
                             }
                         });
@@ -1152,17 +1245,16 @@ impl Panel {
             }
         }
         if count == 0 {
-            description(ui, "No matching devices from connected accounts.")
+            description(ui, "No matching devices.")
         }
         if let Some((id, ip, ping)) = choice {
-            self.select(&id);
-            self.target.clone_from(&ip);
+            edit.mode = ViewMode::Routes;
+            edit.route_confirm = None;
+            edit.book = HostBook::default();
+            edit.target.clone_from(&ip);
             let n = self.nodes.get_mut(&id).unwrap();
-            if ping && n.send(json!({"op":"watch","target":ip})) {
-                self.mode = ViewMode::Traffic;
-                n.watch = ip;
-                n.latency.clear();
-                n.path.clear();
+            if ping && n.start_ping(&ip, json!({"op":"watch","target":ip})) {
+                edit.mode = ViewMode::Traffic;
             }
             ui.scroll_to_rect(
                 egui::Rect::from_min_size(ui.min_rect().min, vec2(1., 1.)),
@@ -1192,6 +1284,93 @@ impl Desktop {
 mod tests {
     use super::*;
     #[test]
+    fn multiple_account_rows_open_and_collapse_independently() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = Panel::default();
+        let first = "a".repeat(32);
+        let second = "b".repeat(32);
+        for id in [&first, &second] {
+            panel.profiles.push(Profile {
+                id: id.clone(),
+                name: "Same label".into(),
+                auto: false,
+                hosts: vec![],
+            });
+            panel.nodes.insert(id.clone(), Node::default());
+        }
+        let draw = |panel: &mut Panel, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(470., 600.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        panel.show(ui);
+                        assert!(ui.min_rect().width() <= 471.);
+                    });
+            });
+        };
+        let click = |panel: &mut Panel, y| {
+            let pos = pos2(50., y);
+            for pressed in [true, false] {
+                draw(
+                    panel,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            draw(panel, vec![]);
+        };
+        draw(&mut panel, vec![]);
+        assert!(panel.nodes.values().all(|n| !n.expanded));
+        click(&mut panel, 55.);
+        assert!(panel.nodes[&second].expanded);
+        panel
+            .nodes
+            .get_mut(&second)
+            .unwrap()
+            .editor
+            .as_mut()
+            .unwrap()
+            .search = "storage".into();
+        click(&mut panel, 14.);
+        assert!(panel.nodes.values().all(|n| n.expanded));
+        let edit = panel
+            .nodes
+            .get_mut(&first)
+            .unwrap()
+            .editor
+            .as_mut()
+            .unwrap();
+        edit.confirm = true;
+        edit.target = "10.2.3.4".into();
+        click(&mut panel, 14.);
+        assert!(!panel.nodes[&first].expanded);
+        assert!(!panel.nodes[&first].editor.as_ref().unwrap().confirm);
+        assert!(panel.nodes[&second].expanded);
+        assert_eq!(
+            panel.nodes[&second].editor.as_ref().unwrap().search,
+            "storage"
+        );
+        panel.open_profile(&first);
+        assert_eq!(
+            panel.nodes[&first].editor.as_ref().unwrap().target,
+            "10.2.3.4"
+        );
+    }
+
+    #[test]
     fn account_pane_fits_and_does_not_shift_with_live_samples() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -1206,7 +1385,7 @@ mod tests {
                 auto: true,
                 hosts: vec![],
             });
-            panel.selected = id.clone();
+
             panel.nodes.insert(
                 id,
                 Node {
@@ -1217,6 +1396,8 @@ mod tests {
                         ip: "100.64.0.2".into(),
                         user: "user@example.test".into(),
                         peers: vec![session::Peer {
+                            addresses: vec![],
+                            router_id: "test-peer".into(),
                             name: "proxmox".into(),
                             ip: "100.64.0.5".into(),
                             online: true,
@@ -1230,22 +1411,35 @@ mod tests {
                 },
             );
         }
+        let first = panel.profiles[0].id.clone();
+        panel.select(&first);
+        panel
+            .nodes
+            .get_mut(&first)
+            .unwrap()
+            .editor
+            .as_mut()
+            .unwrap()
+            .mode = ViewMode::Traffic;
         for (mode, import) in [
             (ViewMode::Routes, false),
             (ViewMode::Routes, true),
             (ViewMode::Traffic, false),
             (ViewMode::Peers, false),
         ] {
-            panel.mode = mode;
-            panel.book.open = import;
-            panel.book.filter = "10.42.0.0/16".into();
-            panel.book.paste = "10.42.0.8".into();
+            let id = panel.profiles[1].id.clone();
+            panel.select(&id);
+            let editor = panel.nodes.get_mut(&id).unwrap().editor.as_mut().unwrap();
+            editor.mode = mode;
+            editor.book.open = import;
+            editor.book.filter = "10.42.0.0/16".into();
+            editor.book.paste = "10.42.0.8".into();
             panel.profiles[1].hosts = vec!["10.42.0.10".parse().unwrap()];
-            panel.target = "10.42.0.10".into();
+            editor.target = "10.42.0.10".into();
             for width in [470., 620., 799., 800., 880., 1200., 1440.] {
                 let mut heights = vec![];
                 for speed in [0., 12345.] {
-                    let n = panel.nodes.get_mut(&panel.selected).unwrap();
+                    let n = panel.nodes.get_mut(&id).unwrap();
                     n.speeds.push_back((speed, speed));
                     n.latency.push_back(speed);
                     n.path = if speed == 0. {
@@ -1358,6 +1552,59 @@ mod tests {
     }
 
     #[test]
+    fn hiding_dismisses_approvals_without_broadening_the_filter() {
+        let mut edit = Editor {
+            target: "10.2.3.4".into(),
+            confirm: true,
+            route_confirm: Some((
+                "id".into(),
+                "10.2.3.4".parse().unwrap(),
+                "10.2.3.0/24".into(),
+            )),
+            ..Default::default()
+        };
+        edit.book.filter = "10.2.3.0/24".into();
+        edit.book.paste = "pasted rows".into();
+        edit.dismiss();
+        assert!(edit.route_confirm.is_none() && !edit.confirm && edit.book.paste.is_empty());
+        assert_eq!(edit.target, "10.2.3.4");
+        assert_eq!(edit.book.filter, "10.2.3.0/24");
+        let mut n = Node {
+            editor: Some(edit),
+            ..Default::default()
+        };
+        n.disconnect();
+        assert!(n.editor.is_none());
+    }
+    #[test]
+    fn disconnected_removal_survives_redraws_and_cancels_on_leave() {
+        let mut node = Node {
+            expanded: true,
+            editor: Some(Editor {
+                confirm: true,
+                target: "10.7.0.1".into(),
+                route_confirm: Some((
+                    "router".into(),
+                    "10.7.0.1".parse().unwrap(),
+                    "10.7.0.0/16".into(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            node.sync_editor(true);
+        }
+        let edit = node.editor.as_ref().unwrap();
+        assert!(edit.confirm && edit.target.is_empty() && edit.route_confirm.is_none());
+        node.sync_editor(false);
+        assert!(!node.editor.as_ref().unwrap().confirm);
+        node.editor.as_mut().unwrap().confirm = true;
+        node.expanded = false;
+        node.sync_editor(true);
+        assert!(!node.editor.as_ref().unwrap().confirm);
+    }
+    #[test]
     fn disconnect_resets_charts() {
         let mut n = Node {
             watch: "10.1.2.3".into(),
@@ -1371,16 +1618,145 @@ mod tests {
             n.watch.is_empty() && n.path.is_empty() && n.latency.is_empty() && n.speeds.is_empty()
         );
         assert!(matches!(
-            serde_json::from_str::<Event>(r#"{"WatchStopped":true}"#),
+            serde_json::from_str::<Event>(r#"{"WatchStopped":true,"WatchID":7}"#),
             Ok(Event::Stopped {
-                watch_stopped: true
+                watch_stopped: true,
+                watch_id: 7
             })
         ));
     }
+
+    #[test]
+    fn stale_inventory_and_previous_errors_cannot_win() {
+        let mut session = Session::fixture();
+        let (events, queue) = std::sync::mpsc::sync_channel(8);
+        session.events = queue;
+        let profile = Profile {
+            id: "a".repeat(32),
+            name: "office".into(),
+            auto: false,
+            hosts: vec![],
+        };
+        let mut node = Node {
+            session: Some(session),
+            inventory_id: 3,
+            inventory: Some(hosts::Snapshot {
+                router: "100.64.0.2".into(),
+                network: "10.1.0.0/16".into(),
+                router_id: "r".into(),
+                loading: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reply = |id: u64, router: &str| {
+            serde_json::from_value::<Event>(json!({
+            "Inventory":"10.1.0.0/16","Router":"100.64.0.2","Hosts":["10.1.1.2"],"Problem":"","RouterID":router,"RequestID":id
+        })).unwrap()
+        };
+        let ctx = Context::default();
+        events.send(reply(2, "r")).unwrap();
+        events.send(reply(3, "other")).unwrap();
+        node.tick(&profile, &ctx);
+        assert!(node.inventory.as_ref().unwrap().loading);
+        events.send(reply(3, "r")).unwrap();
+        for error in ["older", "latest"] {
+            events
+                .send(Event::Error {
+                    error: error.into(),
+                })
+                .unwrap();
+        }
+        node.tick(&profile, &ctx);
+        assert_eq!(node.inventory.as_ref().unwrap().rows.len(), 1);
+        assert_eq!(node.problem, "latest");
+    }
+    #[test]
+    fn queued_ping_events_cannot_replace_a_new_watch() {
+        let mut session = Session::fixture();
+        let (commands, rx) = std::sync::mpsc::sync_channel(2);
+        session.writer = Some(commands);
+        let (events, queue) = std::sync::mpsc::sync_channel(8);
+        session.events = queue;
+        let mut node = Node {
+            session: Some(session),
+            ..Default::default()
+        };
+        let profile = Profile {
+            id: "a".repeat(32),
+            name: "test".into(),
+            auto: false,
+            hosts: vec![],
+        };
+        let ip = "100.64.1.2";
+        for id in [1, 2] {
+            assert!(node.start_ping(ip, json!({"op":"watch","target":ip})));
+            let cmd: serde_json::Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(cmd["WatchID"], id);
+        }
+        for message in [
+            json!({"WatchStopped":true,"WatchID":1}),
+            json!({"Ping":ip,"WatchID":1,"Path":"Old","Ms":999}),
+            json!({"Ping":ip,"WatchID":2,"Path":"Direct","Ms":5}),
+        ] {
+            events
+                .send(serde_json::from_value(message).unwrap())
+                .unwrap();
+        }
+        let ctx = Context::default();
+        node.tick(&profile, &ctx);
+        assert_eq!(node.watch, ip);
+        assert_eq!(node.path, "Direct");
+        assert_eq!(node.latency, [5.]);
+        events
+            .send(Event::Stopped {
+                watch_stopped: true,
+                watch_id: 2,
+            })
+            .unwrap();
+        node.tick(&profile, &ctx);
+        assert!(node.watch.is_empty() && node.latency.is_empty());
+    }
+
+    #[test]
+    fn queued_traffic_uses_helper_rates_and_ignores_extra_updates() {
+        let mut session = Session::fixture();
+        let (events, queue) = std::sync::mpsc::sync_channel(80);
+        session.events = queue;
+        let mut node = Node {
+            session: Some(session),
+            ..Default::default()
+        };
+        let profile = Profile {
+            id: "a".repeat(32),
+            name: "test".into(),
+            auto: false,
+            hosts: vec![],
+        };
+        for i in 0..65 {
+            events
+                .send(Event::Status(Status {
+                    state: "Running".into(),
+                    rates: Some([i as f32, 2.]),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        events
+            .send(Event::Status(Status {
+                state: "Running".into(),
+                ..Default::default()
+            }))
+            .unwrap();
+        node.tick(&profile, &Context::default());
+        assert_eq!(node.speeds.len(), 60);
+        assert_eq!(node.speeds.front(), Some(&(5., 2.)));
+        assert_eq!(node.speeds.back(), Some(&(64., 2.)));
+    }
     #[test]
     fn helper_protocol() {
-        let ev:Event=serde_json::from_str(r#"{"State":"Running","Login":"","Network":"office","IP":"100.64.0.2","User":"tester","Peers":[{"Name":"peer","IP":"100.64.0.3","Online":true,"Routes":[],"Path":"Direct"}],"Rx":10,"Tx":15}"#).unwrap();
-        assert!(matches!(ev,Event::Status(s) if s.peers[0].online));
+        let ev:Event=serde_json::from_str(r#"{"State":"Running","Login":"","Network":"office","IP":"100.64.0.2","User":"tester","Peers":[{"Name":"peer","IP":"100.64.0.3","Online":true,"Routes":[],"Path":"Direct"}],"Rates":[10,15]}"#).unwrap();
+        assert!(matches!(ev,Event::Status(s) if s.peers[0].online && s.rates == Some([10.,15.])));
         assert!(matches!(
             serde_json::from_str::<Event>(
                 r#"{"Local":32142,"Port":22,"Service":"SSH","Target":"100.64.0.3"}"#

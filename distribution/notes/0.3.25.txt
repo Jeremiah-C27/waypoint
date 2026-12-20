@@ -1,0 +1,6 @@
+Waypoint 0.3.25 for Windows
+
+Monitoring separates outages and latency warnings across network changes.
+Clearing history discards pending inter-site checks from before the clear.
+Recovered checks no longer leave stale alerts queued.
+Save your work before upgrading. Setup closes Waypoint and stops its tunnels. This installer is unsigned.

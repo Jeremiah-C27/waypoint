@@ -1,0 +1,5 @@
+Waypoint 0.3.20 for Windows
+
+Tailscale shows every simultaneous account in one list. Click a name to expand its private routes, devices, traffic and startup settings. Multiple accounts can stay open together. Active Windows routes stay visible when collapsed.
+
+Save your work before updating. Waypoint-managed tunnels and monitoring may stop. Versions before 0.3.19 need Ctrl+Q once. This test build is unsigned.

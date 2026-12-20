@@ -78,7 +78,7 @@ pub(super) fn bars(ui: &mut Ui, r: &Radio, counts: &Counts, title: &str) {
         }
     }
     if let Some(t) = hover {
-        response.on_hover_text(t);
+        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), response.id, |ui| ui.strong(t));
     }
 }
 
@@ -206,6 +206,7 @@ mod tests {
         };
         let mut c = Checks {
             gateway: Probe::Ok(crate::network::Ping {
+                jitter_ms: None,
                 avg_ms: 2.,
                 loss_pct: 0.,
             }),

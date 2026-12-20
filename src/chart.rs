@@ -61,6 +61,42 @@ fn time_label(secs: f32) -> String {
     }
 }
 
+// Reduce only the drawn line. Keep raw samples for scale, export and exact hover.
+fn compact_line(points: &mut Vec<Pos2>, pixels_per_point: f32) {
+    if points.len() < 4 {
+        return;
+    }
+    let last = points.len() - 1;
+    if (points[last].x - points[0].x) * pixels_per_point * 2. >= last as f32 {
+        return;
+    }
+    let mut write = 1;
+    let mut start = 1;
+    while start < last {
+        let column = (points[start].x * pixels_per_point).floor();
+        let (mut low, mut high) = (start, start);
+        let mut end = start + 1;
+        while end < last && (points[end].x * pixels_per_point).floor() == column {
+            if points[end].y < points[low].y {
+                low = end;
+            }
+            if points[end].y > points[high].y {
+                high = end;
+            }
+            end += 1;
+        }
+        points[write] = points[low.min(high)];
+        write += 1;
+        if low != high {
+            points[write] = points[low.max(high)];
+            write += 1;
+        }
+        start = end;
+    }
+    points[write] = points[last];
+    points.truncate(write + 1);
+}
+
 fn fill(points: &[Pos2], base: f32, color: Color32) -> Shape {
     let mut mesh = Mesh::default();
     mesh.vertices.reserve(points.len() * 2);
@@ -165,7 +201,7 @@ pub fn plot_window(ui: &mut Ui, height: f32, samples: &[Sample], seconds: u64) {
     }
     for (series, color, area) in [(0, SERIES_DOWN, true), (1, SERIES_UP, false)] {
         for segment in samples.chunk_by(|_, next| !next.gap_before) {
-            let run: Vec<_> = segment
+            let mut run: Vec<_> = segment
                 .iter()
                 .map(|s| {
                     pos2(
@@ -174,6 +210,7 @@ pub fn plot_window(ui: &mut Ui, height: f32, samples: &[Sample], seconds: u64) {
                     )
                 })
                 .collect();
+            compact_line(&mut run, ui.pixels_per_point());
             if area && run.len() > 1 {
                 p.add(fill(&run, r.bottom(), tint(color, 40)));
             }
@@ -197,6 +234,12 @@ pub fn plot_window(ui: &mut Ui, height: f32, samples: &[Sample], seconds: u64) {
             return;
         };
         let x = x_of(s);
+        // A pointer in a blank interval must not report a distant sample.
+        if (x - hover.x).abs() > 10.
+            && (index == 0 || index == samples.len() || samples[index].gap_before)
+        {
+            return;
+        }
         p.vline(x, r.y_range(), Stroke::new(1.0_f32, BORDER_STRONG));
         p.circle_filled(pos2(x, y_of(s.down_mbps)), 3.5, SERIES_DOWN);
         p.circle_filled(pos2(x, y_of(s.up_mbps)), 3.5, SERIES_UP);
@@ -282,6 +325,23 @@ pub fn legend(ui: &mut Ui, latest: Option<&Sample>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_lines_keep_extrema_in_time_order_and_both_endpoints() {
+        let mut points: Vec<_> = (0..3000).map(|i| pos2(i as f32 / 10., 4.)).collect();
+        points[32].y = 99.;
+        points[36].y = 0.;
+        let raw = points.clone();
+        compact_line(&mut points, 1.);
+        assert_eq!(points.first(), raw.first());
+        assert_eq!(points.last(), raw.last());
+        assert!(points.windows(2).all(|p| p[0].x < p[1].x));
+        assert!(points.contains(&raw[32]) && points.contains(&raw[36]));
+        assert!(points.len() <= 303);
+        let mut retina = raw.clone();
+        compact_line(&mut retina, 6.);
+        assert_eq!(retina, raw);
+    }
+
     #[test]
     fn zoom_excludes_old_peaks_and_preserves_quiet_traffic() {
         let start = Instant::now();

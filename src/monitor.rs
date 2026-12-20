@@ -49,6 +49,7 @@ pub enum SpeedState {
 
 #[derive(Clone, Debug)]
 pub struct CheckRecord {
+    pub revision: u64,
     pub at: SystemTime,
     pub verdict: Verdict,
     pub checks: Checks,
@@ -87,9 +88,6 @@ pub struct State {
 }
 
 impl State {
-    pub fn site(&self, uuid: &str) -> Option<&Site> {
-        self.sites.iter().find(|s| s.uuid == uuid)
-    }
     pub fn active(&self) -> impl Iterator<Item = &Site> {
         self.sites.iter().filter(|s| s.active)
     }
@@ -116,6 +114,27 @@ impl State {
         for toast in &mut self.toasts {
             toast.undo = None;
         }
+    }
+
+    // Reconcile the two active sets, including profiles removed entirely
+    // between refreshes. Inactive profiles never need a per-row lookup.
+    fn reconcile_active(&mut self, rows: &[Site], dropped: &mut Vec<String>) -> bool {
+        let previous = network::vpn::active(&self.sites);
+        let current = network::vpn::active(rows);
+        if previous == current {
+            return false;
+        }
+        self.since.retain(|uuid, _| current.contains(uuid));
+        let now = Instant::now();
+        for uuid in current.difference(&previous) {
+            self.since.insert(uuid.clone(), now);
+        }
+        for site in self.sites.iter().filter(|site| site.active) {
+            if !current.contains(&site.uuid) && !self.expected.remove(&site.uuid) {
+                dropped.push(site.name.clone());
+            }
+        }
+        true
     }
 
     fn connection_notice(&self, verdict: &Verdict) -> Option<(&'static str, String)> {
@@ -160,7 +179,7 @@ pub struct Monitor {
     pub on_change: Mutex<Option<ChangeHook>>,
 }
 
-fn notify(summary: &str, body: &str) {
+pub(crate) fn notify(summary: &str, body: &str) {
     if crate::app::lock::ui_locked() {
         return;
     }
@@ -222,6 +241,11 @@ impl Monitor {
             monitor: self.clone(),
             routes,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_workers(ctx: Context) -> Arc<Self> {
+        Self::new(ctx, Settings::default())
     }
 
     fn new(ctx: Context, settings: Settings) -> Arc<Self> {
@@ -516,10 +540,7 @@ impl Monitor {
                     changed =
                         s.inventory != Inventory::Ready || s.sites != rows || s.tunnels != tunnels;
                     let loaded = s.inventory != Inventory::Loading;
-                    if loaded
-                        && !s.routes_changing
-                        && network::vpn::active(&s.sites) != network::vpn::active(&rows)
-                    {
+                    if loaded && s.reconcile_active(&rows, &mut dropped) && !s.routes_changing {
                         s.invalidate_checks();
                         rerun = true;
                     }
@@ -528,18 +549,6 @@ impl Monitor {
                         .is_some_and(|u| !u.still_applies(&rows))
                     {
                         s.clear_undo();
-                    }
-                    for row in &rows {
-                        let was = s.site(&row.uuid).map(|p| p.active);
-                        if row.active && was != Some(true) && loaded {
-                            s.since.insert(row.uuid.clone(), Instant::now());
-                        }
-                        if !row.active {
-                            s.since.remove(&row.uuid);
-                        }
-                        if was == Some(true) && !row.active && !s.expected.remove(&row.uuid) {
-                            dropped.push(row.name.clone());
-                        }
                     }
                     s.sites = rows;
                     s.inventory = Inventory::Ready;
@@ -604,6 +613,7 @@ impl Monitor {
             }
             let notice = s.connection_notice(&verdict);
             s.history.push_front(CheckRecord {
+                revision,
                 at: SystemTime::now(),
                 verdict: verdict.clone(),
                 checks: checks.clone(),

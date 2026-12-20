@@ -353,7 +353,9 @@ impl View {
                 }
                 response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tooltip(r));
+                    .on_hover_ui(|ui| {
+                        ui.label(tooltip(r));
+                    });
             }
             ui.horizontal_wrapped(|ui| {
                 for (color, txt, visible) in [

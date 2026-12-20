@@ -3,6 +3,8 @@
 mod app;
 mod chart;
 mod config;
+#[cfg(windows)]
+mod handoff;
 mod icon;
 mod monitor;
 mod network;
@@ -20,10 +22,15 @@ use eframe::egui::{IconData, ViewportBuilder};
 const DISPLAY_NAME: &str = concat!("Waypoint ", env!("CARGO_PKG_VERSION"));
 
 fn main() -> eframe::Result<()> {
+    network::pineapple::handle_confirmation();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let dev_vault = flag("--dev-vault") || std::env::var_os("WAYPOINT_DEV_VAULT").is_some();
     let hidden = flag("--hidden");
+    #[cfg(windows)]
+    let Some(launch) = handoff::begin(hidden, flag("--prepare-update")) else {
+        return Ok(());
+    };
     config::privacy::prepare();
     eframe::run_native(
         "Waypoint",
@@ -40,6 +47,11 @@ fn main() -> eframe::Result<()> {
                 .with_min_inner_size([760., 540.]),
             ..Default::default()
         },
-        Box::new(move |cc| Ok(Box::new(app::Desktop::new(cc, dev_vault, hidden)))),
+        Box::new(move |cc| {
+            let app = app::Desktop::new(cc, dev_vault, hidden);
+            #[cfg(windows)]
+            drop(launch);
+            Ok(Box::new(app))
+        }),
     )
 }

@@ -1,0 +1,6 @@
+Waypoint 0.3.22 for Windows
+
+Teleport keeps your pairing available after a cancelled connection or a stopped helper. Restore pairing reopens it without another invitation. Save it to the system keyring before exiting.
+Tailscale keeps the target and subnet together when changing views. Locking clears pending confirmations.
+Private routes check the selected router and subnet before opening. Conflicting routes are unavailable until routing settles.
+Save your work before upgrading. Waypoint tunnels may stop during the update. This installer is unsigned.

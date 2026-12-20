@@ -14,27 +14,37 @@ import (
 const inventoryPort = 47382
 
 type inventoryResult struct {
+	RequestID uint64
+	RouterID  string
 	Inventory string
 	Router    string
 	Hosts     []netip.Addr
 	Problem   string
 }
 
-func ownsSubnet(st *ipnstate.Status, router netip.Addr, subnet netip.Prefix) bool {
+func ownsSubnet(st *ipnstate.Status, router netip.Addr, subnet netip.Prefix, id string) bool {
 	if !subnet.IsValid() || !subnet.Addr().Is4() || !subnet.Addr().IsPrivate() || subnet.Masked() != subnet || !subnetLast(subnet).IsPrivate() {
 		return false
 	}
+	if st == nil || id == "" {
+		return false
+	}
+	found := false
 	for _, p := range st.Peer {
-		if p.PrimaryRoutes == nil || len(p.TailscaleIPs) == 0 || p.TailscaleIPs[0] != router {
+		if p == nil || p.PrimaryRoutes == nil {
 			continue
 		}
 		for _, route := range p.PrimaryRoutes.All() {
-			if route == subnet {
-				return true
+			if route != subnet {
+				continue
 			}
+			if string(p.ID) != id || !p.Online || p.Expired || len(p.TailscaleIPs) == 0 || p.TailscaleIPs[0] != router {
+				return false
+			}
+			found = true
 		}
 	}
-	return false
+	return found
 }
 func subnetLast(p netip.Prefix) netip.Addr {
 	a := p.Addr().As4()

@@ -25,12 +25,6 @@ impl Panel {
             }
         }
         if self.session.is_none() {
-            label(ui, text("IPMI servers", 20., Weight::Semibold, TEXT));
-            description(
-                ui,
-                "Connect directly to a server’s management controller (BMC) to read sensors, check events and manage power.",
-            );
-            ui.add_space(6.);
             if self.job.busy() {
                 self.progress(ui);
                 return;
@@ -190,7 +184,7 @@ impl Panel {
         });
         description(
             ui,
-            "Connecting only reads the controller. Power actions need confirmation and operator access. Saved details are written after a successful connection.",
+            "Connect reads status. Power changes require operator access and confirmation. Server details save only after connection.",
         );
         if available
             && allowed

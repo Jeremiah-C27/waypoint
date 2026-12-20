@@ -45,10 +45,6 @@ impl Adapters {
             Duration::from_secs(1)
         });
         ui.horizontal_wrapped(|ui| {
-            label(ui, text("Network adapters", 20., Weight::Semibold, TEXT));
-            if self.job.busy() {
-                ui.spinner();
-            }
             if Button::new("Network Connections")
                 .icon(Icon::External)
                 .size(Size::Small)
@@ -58,11 +54,10 @@ impl Adapters {
             {
                 m.info("Windows could not open Network Connections.", Tone::Error);
             }
+            if self.job.busy() {
+                ui.spinner();
+            }
         });
-        description(
-            ui,
-            "Windows reports the link state, speed and addresses for each adapter. Open Network Connections to change adapter settings.",
-        );
         ui.add_space(10.);
         if self.checked.is_some() && self.list.is_empty() {
             description(ui, "Windows reported no network adapters.");
@@ -152,12 +147,6 @@ impl Desktop {
 
     pub(super) fn windows_vpns(&mut self, ui: &mut Ui, v: &View) {
         card(ui, |ui| {
-            label(ui, text("Windows VPN", 15., Weight::Semibold, TEXT));
-            description(
-                ui,
-                "Connect to a saved VPN, disconnect or edit a profile in Windows Settings.",
-            );
-            ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
                 if Button::primary("Open VPN settings")
                     .icon(Icon::External)
@@ -176,61 +165,32 @@ impl Desktop {
                         .info("Windows could not open the connection list.", Tone::Error);
                 }
             });
-        });
-        ui.add_space(12.);
-        card(ui, |ui| {
-            label(ui, text("Tailscale", 15., Weight::Semibold, TEXT));
-            if let Some(client) = v.tailscale.current()
-                && let Some(a) = client.selected()
-            {
-                description(
-                    ui,
-                    &format!("{} · {}", a.label(), client.connection.label()),
-                );
-            } else {
-                description(
-                    ui,
-                    "Manage the accounts saved by the Tailscale client on this PC.",
-                );
-            }
-            ui.add_space(6.);
-            if Button::new("Tailscale accounts")
-                .icon(Icon::Account)
-                .show(ui)
-                .clicked()
-            {
-                self.go(Page::Tailscale);
-            }
-        });
-        ui.add_space(12.);
-        card(ui, |ui| {
-            label(ui, text("UniFi Teleport", 15., Weight::Semibold, TEXT));
-            description(
-                ui,
-                "View WiFiman sites, connect to a gateway and check the tunnel.",
-            );
-            if Button::new("Teleport connections")
-                .icon(Icon::Globe)
-                .show(ui)
-                .clicked()
-            {
-                self.go(Page::Teleport);
-            }
-        });
-        ui.add_space(12.);
-        card(ui, |ui| {
-            label(ui, text("Check a connection", 15., Weight::Semibold, TEXT));
-            description(
-                ui,
-                "See which adapter and gateway Windows chooses for a particular server.",
-            );
-            ui.add_space(6.);
-            if Button::new("Check destination")
-                .icon(Icon::Pulse)
-                .show(ui)
-                .clicked()
-            {
-                self.go(Page::Destination);
+            ui.add_space(4.);
+            let client = v.tailscale.current();
+            let account = client.and_then(|s| s.selected());
+            let status = client.map_or("Manage", |s| s.connection.label());
+            for (icon, title, page, hint) in [
+                (Icon::Account, "Tailscale accounts", Page::Tailscale, status),
+                (Icon::Globe, "UniFi Teleport", Page::Teleport, "Sites"),
+                (
+                    Icon::Pulse,
+                    "Check destination",
+                    Page::Destination,
+                    "Route and gateway",
+                ),
+            ] {
+                widgets::divider(ui);
+                let response =
+                    nav_row(ui, Some(icon), title, false, Some((hint, TEXT_3)), None).response;
+                if response.clicked() {
+                    self.go(page.clone());
+                }
+                if page == Page::Tailscale
+                    && let Some(a) = account
+                {
+                    response.on_hover_text(a.label());
+                    label(ui, text(a.label(), 12., Weight::Regular, TEXT_2));
+                }
             }
         });
     }

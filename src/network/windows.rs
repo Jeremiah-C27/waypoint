@@ -252,6 +252,7 @@ fn ping_result(stdout: &str) -> Probe<Ping> {
         return Probe::Failed("Unrecognized ping result".into());
     }
     Probe::Ok(Ping {
+        jitter_ms: super::reply_jitter(&replies),
         avg_ms: replies.iter().sum::<f32>() / replies.len() as f32,
         loss_pct: (4 - replies.len()) as f32 * 25.,
     })

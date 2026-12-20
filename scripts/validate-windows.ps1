@@ -68,7 +68,7 @@ foreach ($file in $files) {
 }
 $unsigned = @()
 foreach ($name in @("$release.exe", 'waypoint-ipmi.exe', 'waypoint-tailnets.exe',
-                     'waypoint-teleport.exe', 'waypoint-lbfo.exe', 'wintun.dll')) {
+                     'waypoint-health.exe', 'waypoint-teleport.exe', 'waypoint-lbfo.exe', 'wintun.dll')) {
     if (!$manifest.ContainsKey($name)) { throw "Missing binary $name" }
     $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $folder $name)
     if ($signature.Status -ne 'Valid') {

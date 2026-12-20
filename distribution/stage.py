@@ -58,11 +58,12 @@ def verify_site(site, key):
         raise ValueError("Staged files differ from the signed manifest")
 
 
-def verify_installer(path):
+def verify_installer(path, *, require_signature=True):
     expected = f"{checksum(path).upper()}  {path.name}"
     if Path(str(path) + ".sha256").read_text(encoding="ascii").strip() != expected:
         raise ValueError("Windows installer checksum mismatch")
-    run("osslsigncode", "verify", "-in", path)
+    if require_signature:
+        run("osslsigncode", "verify", "-in", path)
 
 
 def assemble(build, site, key, previous):
@@ -104,12 +105,11 @@ def assemble(build, site, key, previous):
     setup = f"Waypoint-{version}-x64-setup.exe"
     if (build / "windows" / setup).is_file():
         (site / "windows").mkdir(exist_ok=True)
-        shutil.copy2(build / "windows" / setup, site / "windows")
         source = build / "windows" / setup
-        if base:
-            verify_installer(source)
-        if Path(str(source) + ".sha256").exists():
-            shutil.copy2(str(source) + ".sha256", site / "windows")
+        staged = site / "windows" / setup
+        shutil.copy2(source, staged)
+        shutil.copy2(str(source) + ".sha256", str(staged) + ".sha256")
+        verify_installer(staged, require_signature=bool(base))
         downloads.append((f"windows/{setup}", "Windows · Setup"))
     (site / "changes").mkdir(exist_ok=True)
     (site / "changes" / f"{version}.txt").write_text(notes + "\n")

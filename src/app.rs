@@ -113,6 +113,7 @@ struct ImportDialog {
 
 pub struct Desktop {
     app_lock: lock::Panel,
+    showing_lock: bool,
     wifi: wifi::Panel,
     history: history::Panel,
     repair_pending: bool,
@@ -183,8 +184,11 @@ impl Desktop {
         }
         #[cfg(windows)]
         let native_tray = tray::NativeTray::start(cc, &m);
+        #[cfg(windows)]
+        crate::handoff::listen(cc.egui_ctx.clone(), &m);
         Self {
             app_lock,
+            showing_lock: false,
             wifi: Default::default(),
             history: Default::default(),
             repair_pending: false,
@@ -230,11 +234,14 @@ impl Desktop {
         }
     }
 
-    fn view(&self) -> View {
-        let s = self.m.lock();
+    fn view(&self, visible: bool) -> View {
+        let mut s = self.m.lock();
+        // Sampling continues in the background. Only copy the graph window and
+        // schedule frame-rate redraws when the dashboard can actually be seen.
+        s.dashboard_visible = visible && self.page == Page::Home && !self.app_lock.is_locked();
         View {
             link: s.link.clone(),
-            samples: if self.page == Page::Home {
+            samples: if s.dashboard_visible {
                 s.traffic.window(Instant::now(), s.settings.graph_history)
             } else {
                 Vec::new()
@@ -592,7 +599,7 @@ impl Desktop {
         action(
             Icon::Globe,
             "UniFi Teleport VPN",
-            "Direct UI Account sign-in, MFA and WiFiman invitations",
+            "UI Account sign-in, MFA and Teleport invitations",
             Some("Ctrl 0"),
             Cmd::Teleport,
         );
@@ -1169,7 +1176,7 @@ impl Desktop {
             Page::Vpns => vec!["VPNs".into()],
             Page::Tailscale => vec!["Tailscale".into()],
             Page::Teleport => vec!["VPNs".into(), "UniFi Teleport".into()],
-            Page::Teaming => vec!["Teaming".into()],
+            Page::Teaming => vec!["Teaming & VLANs".into()],
             #[cfg(windows)]
             Page::Adapters => vec!["Adapters".into()],
             Page::Switches => vec!["Switches".into()],
@@ -1220,10 +1227,21 @@ impl Desktop {
             }
             if self.page == Page::Tailscale {
                 ui.add_space(10.);
+                let compact = ui.available_width() < 415.;
                 widgets::segmented(
                     ui,
                     &mut self.tailnets.parallel,
-                    &[(false, "System client"), (true, "Simultaneous accounts")],
+                    &[
+                        (false, "System client"),
+                        (
+                            true,
+                            if compact {
+                                "Parallel accounts"
+                            } else {
+                                "Simultaneous accounts"
+                            },
+                        ),
+                    ],
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1658,86 +1676,96 @@ impl Desktop {
                 });
             }
         });
-        ui.add_space(12.);
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (icon, name) = match (&v.link.kind, &v.link.wifi) {
-                    (LinkKind::Wifi, Some(w)) => (Icon::Wifi, w.ssid.clone()),
-                    (LinkKind::Wifi, None) => (Icon::Wifi, "Wi-Fi".into()),
-                    (LinkKind::Ethernet, _) => (Icon::Ethernet, "Ethernet".into()),
-                    _ if v.link.device.is_empty() => (Icon::Globe, "No connection".into()),
-                    _ => (Icon::Globe, v.link.device.clone()),
-                };
-                let (r, _) = ui.allocate_exact_size(vec2(16., 20.), Sense::hover());
-                widgets::icon_at(ui, r.center(), icon, 16., TEXT_2);
-                label(ui, text(&name, 14., Weight::Semibold, TEXT));
-                if !v.link.device.is_empty() {
-                    label(ui, mono_text(&v.link.device, 12., TEXT_3));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(sig) = v.link.wifi.as_ref().and_then(|w| w.signal_pct) {
-                        signal_bars(ui, sig);
+        let link = &v.link;
+        if !link.device.is_empty()
+            || link.wifi.is_some()
+            || link.address4.is_some()
+            || link.address6.is_some()
+            || link.route6.is_some()
+            || link.gateway4.is_some()
+            || link.speed_mbps.is_some()
+        {
+            ui.add_space(12.);
+            card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (icon, name) = match (&v.link.kind, &v.link.wifi) {
+                        (LinkKind::Wifi, Some(w)) => (Icon::Wifi, w.ssid.clone()),
+                        (LinkKind::Wifi, None) => (Icon::Wifi, "Wi-Fi".into()),
+                        (LinkKind::Ethernet, _) => (Icon::Ethernet, "Ethernet".into()),
+                        _ if v.link.device.is_empty() => (Icon::Globe, "Network details".into()),
+                        _ => (Icon::Globe, v.link.device.clone()),
+                    };
+                    let (r, _) = ui.allocate_exact_size(vec2(16., 20.), Sense::hover());
+                    widgets::icon_at(ui, r.center(), icon, 16., TEXT_2);
+                    label(ui, text(&name, 14., Weight::Semibold, TEXT));
+                    if !v.link.device.is_empty() && name != v.link.device {
+                        label(ui, mono_text(&v.link.device, 12., TEXT_3));
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(sig) = v.link.wifi.as_ref().and_then(|w| w.signal_pct) {
+                            signal_bars(ui, sig);
+                        }
+                    });
                 });
+                ui.add_space(10.);
+                let l = &v.link;
+                let mut rows: Vec<(&str, String)> = vec![
+                    ("IPv4", l.address4.clone().unwrap_or_else(|| "—".into())),
+                    (
+                        "Gateway",
+                        l.gateway4.map_or_else(|| "—".into(), |g| g.to_string()),
+                    ),
+                ];
+                if let Some(a6) = &l.address6 {
+                    rows.push(("IPv6", a6.clone()));
+                }
+                if let Some(route) = &l.route6 {
+                    if route.device != l.device {
+                        rows.push(("IPv6 adapter", route.device.clone()));
+                    }
+                    if let Some(gateway) = route.gateway {
+                        rows.push(("IPv6 gateway", gateway.to_string()));
+                    }
+                }
+                if let Some(w) = &l.wifi {
+                    rows.push((
+                        "Band",
+                        match (w.band, w.channel) {
+                            (Some(b), Some(c)) => format!("{b} · Channel {c}"),
+                            (Some(b), None) => b.into(),
+                            (None, Some(c)) => format!("Channel {c}"),
+                            _ => "—".into(),
+                        },
+                    ));
+                    rows.push((
+                        "Signal",
+                        match (w.signal_pct, w.dbm) {
+                            (Some(p), Some(d)) => format!("{p}% · {d} dBm"),
+                            (Some(p), None) => format!("{p}%"),
+                            (None, Some(d)) => format!("{d} dBm"),
+                            _ => "—".into(),
+                        },
+                    ));
+                    if let Some(rate) = w.rate_mbps {
+                        rows.push(("Link rate", format!("{rate} Mbps")));
+                    }
+                    if !w.security.is_empty() {
+                        rows.push(("Security", w.security.clone()));
+                    }
+                }
+                if let Some(sp) = l.speed_mbps {
+                    rows.push((
+                        "Link speed",
+                        if sp >= 1000 {
+                            format!("{} Gbps", sp as f32 / 1000.)
+                        } else {
+                            format!("{sp} Mbps")
+                        },
+                    ));
+                }
+                grid(ui, &rows);
             });
-            ui.add_space(10.);
-            let l = &v.link;
-            let mut rows: Vec<(&str, String)> = vec![
-                ("IPv4", l.address4.clone().unwrap_or_else(|| "—".into())),
-                (
-                    "Gateway",
-                    l.gateway4.map_or_else(|| "—".into(), |g| g.to_string()),
-                ),
-            ];
-            if let Some(a6) = &l.address6 {
-                rows.push(("IPv6", a6.clone()));
-            }
-            if let Some(route) = &l.route6 {
-                if route.device != l.device {
-                    rows.push(("IPv6 adapter", route.device.clone()));
-                }
-                if let Some(gateway) = route.gateway {
-                    rows.push(("IPv6 gateway", gateway.to_string()));
-                }
-            }
-            if let Some(w) = &l.wifi {
-                rows.push((
-                    "Band",
-                    match (w.band, w.channel) {
-                        (Some(b), Some(c)) => format!("{b} · Channel {c}"),
-                        (Some(b), None) => b.into(),
-                        (None, Some(c)) => format!("Channel {c}"),
-                        _ => "—".into(),
-                    },
-                ));
-                rows.push((
-                    "Signal",
-                    match (w.signal_pct, w.dbm) {
-                        (Some(p), Some(d)) => format!("{p}% · {d} dBm"),
-                        (Some(p), None) => format!("{p}%"),
-                        (None, Some(d)) => format!("{d} dBm"),
-                        _ => "—".into(),
-                    },
-                ));
-                if let Some(rate) = w.rate_mbps {
-                    rows.push(("Link rate", format!("{rate} Mbps")));
-                }
-                if !w.security.is_empty() {
-                    rows.push(("Security", w.security.clone()));
-                }
-            }
-            if let Some(sp) = l.speed_mbps {
-                rows.push((
-                    "Link speed",
-                    if sp >= 1000 {
-                        format!("{} Gbps", sp as f32 / 1000.)
-                    } else {
-                        format!("{sp} Mbps")
-                    },
-                ));
-            }
-            grid(ui, &rows);
-        });
+        }
         ui.add_space(12.);
         card(ui, |ui| self.throughput(ui, v, None));
         ui.add_space(12.);
@@ -2320,7 +2348,11 @@ impl Desktop {
                         pill(ui, name, color, true);
                         description(ui, &detail);
                     });
-                    ui.add(egui::Label::new(mono_text(&value, 12.5, TEXT)).wrap());
+                    if value != "—"
+                        && !(value == "No gateway" && detail == "No gateway on this route")
+                    {
+                        ui.add(egui::Label::new(mono_text(&value, 12.5, TEXT)).wrap());
+                    }
                     continue;
                 }
                 ui.horizontal(|ui| {
@@ -2575,12 +2607,15 @@ impl Desktop {
 
     fn settings(&mut self, ui: &mut Ui, v: &View) {
         self.updates.settings(ui);
-        self.app_lock.settings(ui);
-        config::privacy::settings(ui);
-        self.repair_settings(ui, v);
         let mut s = v.settings.clone();
         let mut changed = false;
-        ui.collapsing("Credential review reminder",|ui|{
+        card(ui, |ui| {
+            label(ui, text("Privacy", 14., Weight::Semibold, TEXT));
+            self.app_lock.settings(ui);
+            widgets::divider(ui);
+            config::privacy::settings(ui);
+            widgets::divider(ui);
+            ui.collapsing("Credential review reminder",|ui|{
             let left=s.review_day.saturating_sub(Self::today());
             ui.label(if s.review_day==0 {"Off".into()} else if left==0 {"Review due".into()}else{format!("Due in {left} days")});
             ui.weak("Review saved logins in Switches, IPMI and VPN accounts. This local reminder never changes or expires a password.");
@@ -2593,6 +2628,8 @@ impl Desktop {
                 }
             });
         });
+        });
+        ui.add_space(12.);
         card(ui, |ui| {
             label(ui, text("General", 14., Weight::Semibold, TEXT));
             ui.add_space(6.);
@@ -2648,7 +2685,7 @@ impl Desktop {
                     label(
                         ui,
                         text(
-                            "Checks also run when your connection changes.",
+                            "Also checks on network changes.",
                             12.,
                             Weight::Regular,
                             TEXT_3,
@@ -2678,6 +2715,7 @@ impl Desktop {
             );
         });
         ui.add_space(12.);
+        self.repair_settings(ui, v);
         card(ui, |ui| {
             label(ui, text("Integrations", 14., Weight::Semibold, TEXT));
             ui.add_space(6.);
@@ -2690,7 +2728,7 @@ impl Desktop {
                 {
                     self.go(Page::Teleport);
                 }
-                description(ui, "Direct UI Account sign-in, MFA and optional WiFiman");
+                description(ui, "Connect with a UI Account or invitation link");
             });
             ui.add_space(6.);
             widgets::divider(ui);
@@ -2753,19 +2791,7 @@ impl Desktop {
         ui.add_space(12.);
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    label(ui, text("Keyboard shortcuts", 13., Weight::Medium, TEXT));
-                    label(
-                        ui,
-                        text(
-                            "Everything in Waypoint is reachable from the keyboard.",
-                            12.,
-                            Weight::Regular,
-                            TEXT_3,
-                        ),
-                    );
-                });
+                label(ui, text("Keyboard shortcuts", 13., Weight::Medium, TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if Button::new("View all")
                         .size(Size::Small)
@@ -2836,7 +2862,7 @@ impl Desktop {
                                 );
                                 ui.add_space(22.);
                                 let before = p.query.clone();
-                                let r = ui.add(
+                                let r = ui.add(crate::widgets::edit(
                                     egui::TextEdit::singleline(&mut p.query)
                                         .id(Id::new(PALETTE_ID))
                                         .hint_text(
@@ -2847,7 +2873,7 @@ impl Desktop {
                                         .frame(false)
                                         .desired_width(f32::INFINITY)
                                         .margin(Margin::symmetric(0, 4)),
-                                );
+                                ));
                                 if p.focus {
                                     r.request_focus();
                                     p.focus = false;
@@ -3195,10 +3221,12 @@ impl Desktop {
                         let w = ui.available_width() - if self.picker { 92. } else { 0. };
                         ui.add_sized(
                             vec2(w, 30.),
-                            egui::TextEdit::singleline(&mut d.path)
-                                .hint_text(RichText::new("/path/to/wg0.conf").color(TEXT_3))
-                                .font(mono(12.5))
-                                .margin(Margin::symmetric(8, 7)),
+                            crate::widgets::edit(
+                                egui::TextEdit::singleline(&mut d.path)
+                                    .hint_text(RichText::new("/path/to/wg0.conf").color(TEXT_3))
+                                    .font(mono(12.5))
+                                    .margin(Margin::symmetric(8, 7)),
+                            ),
                         );
                         if let Some(Some(p)) = d.picking.poll() {
                             d.path = p.display().to_string();
@@ -3434,20 +3462,21 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
+        self.form_input.wheel(input);
         if self.form_input.order(input) {
             ctx.request_repaint();
         }
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.form_input.apply_wheel(ctx);
         if ctx.input(|i| i.focused) {
             self.hidden = false;
         }
-        self.m.lock().dashboard_visible = !self.hidden
-            && self.page == Page::Home
+        let visible = !self.hidden
             && ctx
                 .input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested());
-        let v = self.view();
+        let v = self.view(visible);
         #[cfg(windows)]
         if let Some(tray) = &mut self.native_tray {
             tray.update(&self.m)
@@ -3495,7 +3524,9 @@ impl eframe::App for Desktop {
         self.ipmi.tick(
             ctx,
             &self.m,
-            self.page == Page::Ipmi
+            !self.showing_lock
+                && !self.hidden
+                && self.page == Page::Ipmi
                 && v.tailscale.pending.is_none()
                 && !ctx.input(|i| {
                     i.viewport().minimized == Some(true) || i.viewport().close_requested()
@@ -3519,10 +3550,30 @@ impl eframe::App for Desktop {
         if was_enabled != self.app_lock.enabled() {
             self.m.publish();
         }
+        if locked && !self.showing_lock {
+            self.m.lock().dashboard_visible = false;
+            self.form_input = input::FormInput::default();
+            self.wifi.lock();
+            self.teleport.leave();
+            self.tailnets.dismiss();
+            self.ipmi.lock_inputs();
+            self.switches.lock_inputs();
+            #[cfg(feature = "dev-vault")]
+            if let Some(vault) = &mut self.vault {
+                *vault = VaultPage::default();
+            }
+        }
+        self.showing_lock = locked;
         if locked {
             return;
         }
         self.wifi.tick(ctx, self.page == Page::Wifi && !self.hidden);
+        self.wifi.observe(
+            &v.link,
+            v.checks.as_ref(),
+            &self.m,
+            v.settings.notifications,
+        );
         self.keys(ctx, &v);
         egui::SidePanel::left("sidebar")
             .exact_width(SIDEBAR_W)
@@ -3774,7 +3825,9 @@ fn setting_row(ui: &mut Ui, title: &str, detail: &str, on: &mut bool, enabled: b
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.set_min_height(48.);
+        let width = (ui.available_width() - 48.).max(1.);
         ui.vertical(|ui| {
+            ui.set_max_width(width);
             ui.spacing_mut().item_spacing.y = 2.;
             label(
                 ui,
@@ -3785,7 +3838,7 @@ fn setting_row(ui: &mut Ui, title: &str, detail: &str, on: &mut bool, enabled: b
                     if enabled { TEXT } else { TEXT_DISABLED },
                 ),
             );
-            label(ui, text(detail, 12., Weight::Regular, TEXT_3));
+            ui.add(egui::Label::new(text(detail, 12., Weight::Regular, TEXT_3)).wrap());
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_enabled_ui(enabled, |ui| {

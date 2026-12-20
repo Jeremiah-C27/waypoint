@@ -95,6 +95,22 @@ class ReleaseChecks(unittest.TestCase):
                 stage.assemble(build, self.root / "fresh", self.key, self.site)
 
     @patch("stage.run")
+    def test_local_installer_staging_requires_matching_checksum(self, run):
+        build = self.root / "build"
+        (build / "windows").mkdir(parents=True)
+        for name, text in [("base-url", ""), ("notes.txt", "test"), ("version", "1.2.3"),
+                           ("astra-waypoint_1.2.3-1_amd64.deb", ""), ("astra-waypoint-1.2.3-1.x86_64.rpm", "")]:
+            (build / name).write_text(text)
+        setup = build / "windows" / "Waypoint-1.2.3-x64-setup.exe"
+        setup.write_bytes(b"MZ")
+        with self.assertRaises(FileNotFoundError):
+            stage.assemble(build, self.site, self.key, None)
+        Path(str(setup) + ".sha256").write_text("bad")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            stage.assemble(build, self.site, self.key, None)
+        self.assertFalse(any(call.args[0] == "osslsigncode" for call in run.call_args_list))
+
+    @patch("stage.run")
     def test_windows_checksum_before_signature(self, run):
         exe = self.root / "setup.exe"
         exe.write_bytes(b"MZ")

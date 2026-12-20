@@ -42,7 +42,7 @@ fn available(json: &str, installed: &str) -> Result<Option<Release>, ()> {
 // Keep the highest verified version across launches. A separate lock file
 // serializes checks from overlapping portable and installed copies.
 fn record_version(dir: &std::path::Path, candidate: &str) -> Result<(), ()> {
-    use std::{fs, io::Write};
+    use std::fs;
     let number = version(candidate).ok_or(())?;
     fs::create_dir_all(dir).map_err(|_| ())?;
     let lock = fs::OpenOptions::new()
@@ -53,6 +53,15 @@ fn record_version(dir: &std::path::Path, candidate: &str) -> Result<(), ()> {
         .open(dir.join("release.lock"))
         .map_err(|_| ())?;
     lock.try_lock().map_err(|_| ())?;
+    // A concurrently spawned child can briefly inherit the locked file on Unix.
+    // Release it explicitly before returning, including on early exits.
+    let result = persist_version(dir, candidate, number);
+    lock.unlock().map_err(|_| ())?;
+    result
+}
+
+fn persist_version(dir: &std::path::Path, candidate: &str, number: [u32; 3]) -> Result<(), ()> {
+    use std::{fs, io::Write};
     let path = dir.join("release.version");
     match fs::read_to_string(&path) {
         Ok(previous) => match number.cmp(&version(&previous).ok_or(())?) {
@@ -99,16 +108,7 @@ impl Updates {
     pub(super) fn tick(&mut self, ctx: &Context) {
         let Some(url) = base() else { return };
         if let Some(result) = self.job.poll() {
-            self.failed = result.is_err();
-            if let Ok(release) = result {
-                if release != self.release {
-                    self.deferred = None;
-                }
-                self.release = release;
-            } else {
-                self.release = None;
-                self.deferred = None;
-            }
+            self.apply_result(result);
         }
         if self
             .next_check
@@ -116,18 +116,37 @@ impl Updates {
         {
             self.check(url);
         }
-        ctx.request_repaint_after(if self.job.busy() {
+        ctx.request_repaint_after(self.next_wake(Instant::now()));
+    }
+
+    fn apply_result(&mut self, result: Result<Option<Release>, ()>) {
+        self.failed = result.is_err();
+        if let Ok(release) = result {
+            if self.release.as_ref().map(|r| &r.version) != release.as_ref().map(|r| &r.version) {
+                self.deferred = None;
+            }
+            self.release = release;
+        }
+    }
+
+    fn next_wake(&self, now: Instant) -> Duration {
+        let check = if self.job.busy() {
             Duration::from_millis(500)
         } else {
-            self.next_check.map_or(INTERVAL, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            })
-        });
+            self.next_check
+                .map_or(INTERVAL, |deadline| deadline.saturating_duration_since(now))
+        };
+        match self.deferred.map(|t| now.saturating_duration_since(t)) {
+            Some(age) if age < INTERVAL => check.min(INTERVAL - age),
+            _ => check,
+        }
     }
 
     pub(super) fn badge(&self) -> Option<(&'static str, Color32)> {
-        (self.release.is_some() && self.deferred.is_none_or(|t| t.elapsed() >= INTERVAL))
-            .then_some(("Update", ACCENT_TEXT))
+        (!self.failed
+            && self.release.is_some()
+            && self.deferred.is_none_or(|t| t.elapsed() >= INTERVAL))
+        .then_some(("Update", ACCENT_TEXT))
     }
 
     pub(super) fn settings(&mut self, ui: &mut Ui) {
@@ -152,7 +171,9 @@ impl Updates {
                     "Could not verify the update feed. Check your connection, curl, GnuPG and the configured publisher. Older releases are rejected.",
                 );
             }
-            if let Some(release) = &self.release {
+            if !self.failed
+                && let Some(release) = &self.release
+            {
                 label(
                     ui,
                     text(
@@ -166,6 +187,9 @@ impl Updates {
                 ui.add_space(6.);
                 #[cfg(target_os = "linux")]
                 ui.label("Installed with APT or DNF? Use your system package manager. For other copies, visit Downloads.");
+                #[cfg(windows)]
+                ui.label("Run Setup to upgrade. Closing Waypoint stops its tunnels.");
+                #[cfg(not(windows))]
                 ui.label("Quit Waypoint before upgrading. Waypoint never installs updates automatically.");
                 ui.horizontal(|ui| {
                     if Button::primary("Open downloads").show(ui).clicked() {
@@ -175,6 +199,7 @@ impl Updates {
                     if self.badge().is_some() && Button::ghost("Remind me later").show(ui).clicked()
                     {
                         self.deferred = Some(Instant::now());
+                        ui.ctx().request_repaint();
                     }
                 });
             } else if !self.failed && !self.job.busy() {
@@ -190,6 +215,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_and_edited_notes_do_not_break_reminder() {
+        let mut updates = Updates::default();
+        let release = |v: &str, n: &str| {
+            Ok(Some(Release {
+                version: v.into(),
+                notes: n.into(),
+            }))
+        };
+        updates.apply_result(release("1.1.0", "original"));
+        updates.deferred = Some(Instant::now());
+        updates.apply_result(Err(()));
+        assert!(updates.failed && updates.badge().is_none());
+        updates.apply_result(release("1.1.0", "updated"));
+        assert!(!updates.failed && updates.badge().is_none());
+        updates.apply_result(release("1.2.0", "new"));
+        assert!(updates.badge().is_some());
+        updates.apply_result(Err(()));
+        assert!(updates.badge().is_none());
+    }
+    #[test]
     fn defer_preserves_notes_and_restores_the_badge() {
         let mut updates = Updates {
             release: Some(Release {
@@ -204,6 +249,38 @@ mod tests {
         assert_eq!(updates.release.as_ref().unwrap().notes, "Changes");
         updates.deferred = Some(Instant::now() - INTERVAL);
         assert!(updates.badge().is_some());
+    }
+
+    #[test]
+    fn manual_checks_do_not_delay_a_deferred_reminder_or_spin_after_it_expires() {
+        let now = Instant::now();
+        let updates = Updates {
+            deferred: Some(now),
+            next_check: Some(now + INTERVAL + Duration::from_secs(90)),
+            ..Default::default()
+        };
+        assert_eq!(updates.next_wake(now), INTERVAL);
+        assert_eq!(updates.next_wake(now + INTERVAL), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn version_floor_retains_previous_value_during_lock_contention() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        record_version(dir, "0.2.9").unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("release.lock"))
+            .unwrap();
+        other.try_lock().unwrap();
+        assert!(record_version(dir, "0.2.10").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("release.version")).unwrap(),
+            "0.2.9"
+        );
+        other.unlock().unwrap();
+        record_version(dir, "0.2.10").unwrap();
     }
 
     #[test]

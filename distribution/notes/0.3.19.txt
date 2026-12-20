@@ -1,0 +1,5 @@
+Waypoint 0.3.19 for Windows
+
+Run Setup for a Start menu shortcut and future in-place upgrades. Setup asks before closing Waypoint. Managed tunnels, routes and monitoring can stop during the switch. Save unfinished work first.
+
+If upgrading from 0.3.18 or earlier, use Ctrl+Q once in the old window when prompted. Starting with 0.3.19, Waypoint can quit automatically after approval. This test build is unsigned.

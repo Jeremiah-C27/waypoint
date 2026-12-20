@@ -2,6 +2,7 @@ pub mod destination;
 pub mod intersite;
 pub mod ipmi;
 pub mod lldp;
+pub mod pineapple;
 pub mod snmp;
 pub mod tailscale;
 pub mod teaming;
@@ -161,6 +162,7 @@ fn exec(secs: u32, program: &str, args: &[&str]) -> Result<Output, RunError> {
 
 // Helpers receive a single data document on stdin. No target, adapter or
 // site name is interpolated into executable code or the process command line.
+#[cfg(windows)]
 fn desktop_helper(
     script: &'static str,
     input: &impl serde::Serialize,
@@ -929,6 +931,7 @@ pub enum Probe<T> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ping {
+    pub jitter_ms: Option<f32>,
     pub avg_ms: f32,
     pub loss_pct: f32,
 }
@@ -948,6 +951,14 @@ pub enum Verdict {
     Online,
     Degraded(String),
     Offline(String),
+}
+
+// Mean absolute difference between successive reply times within one check.
+fn reply_jitter(replies: &[f32]) -> Option<f32> {
+    if replies.len() < 2 || replies.iter().any(|ms| !ms.is_finite() || *ms < 0.) {
+        return None;
+    }
+    Some(replies.windows(2).map(|p| (p[1] - p[0]).abs()).sum::<f32>() / (replies.len() - 1) as f32)
 }
 
 #[cfg(any(test, not(windows)))]
@@ -996,6 +1007,18 @@ fn parse_ping(stdout: &str, stderr: &str) -> Probe<Ping> {
         });
     match avg {
         Some(avg_ms) => Probe::Ok(Ping {
+            jitter_ms: reply_jitter(
+                &stdout
+                    .lines()
+                    .filter_map(|line| {
+                        let token = line
+                            .split_ascii_whitespace()
+                            .find_map(|part| part.strip_prefix("time="))?;
+                        token.parse::<f32>().ok()
+                    })
+                    .take(4)
+                    .collect::<Vec<_>>(),
+            ),
             avg_ms,
             loss_pct: loss,
         }),

@@ -445,10 +445,12 @@ impl View {
             label(ui, text("Interfaces", 15., Weight::Semibold, TEXT));
             ui.add_sized(
                 vec2(207., 28.),
-                egui::TextEdit::singleline(field)
-                    .hint_text("Name, VLAN, LAG or LACP")
-                    .margin(Margin::symmetric(8, 5))
-                    .font(font(12.5, Weight::Regular)),
+                crate::widgets::edit(
+                    egui::TextEdit::singleline(field)
+                        .hint_text("Name, VLAN, LAG or LACP")
+                        .margin(Margin::symmetric(8, 5))
+                        .font(font(12.5, Weight::Regular)),
+                ),
             );
         };
         if self.switching {
@@ -591,7 +593,9 @@ impl View {
                                 }
                                 row(ui, rect, r, self.switching);
                                 resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(tooltip(r));
+                                    .on_hover_ui(|ui| {
+                                        ui.label(tooltip(r));
+                                    });
                             }
                         }
                     });

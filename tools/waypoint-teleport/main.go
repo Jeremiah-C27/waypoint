@@ -29,6 +29,7 @@ type command struct {
 	Routes     []string   `json:"routes"`
 }
 type response struct {
+	Pairing   string             `json:"pairing,omitempty"`
 	Console   *consoleResult     `json:"console,omitempty"`
 	Snapshot  *inventorySnapshot `json:"snapshot,omitempty"`
 	WireGuard *handshakeReport   `json:"wireguard,omitempty"`
@@ -43,6 +44,7 @@ type response struct {
 }
 
 type supervisor struct {
+	pairing  *accessGrant
 	account  *account
 	sites    []site
 	worker   *worker
@@ -104,6 +106,7 @@ func (s *supervisor) disconnect(ctx context.Context) error {
 }
 
 func (s *supervisor) logout() error {
+	s.pairing = nil
 	s.sites = nil
 	s.account.close()
 	return s.closeWorker()
@@ -153,6 +156,9 @@ func (s *supervisor) connect(ctx context.Context, id string, wanted []string) (*
 		return nil, err
 	}
 
+	return s.establish(ctx, id, routes, g, rows[fresh])
+}
+func (s *supervisor) establish(ctx context.Context, id string, routes []string, g grant, target site) (*linkInfo, error) {
 	s.stage("approval")
 	w, err := startWorker(ctx)
 	if err != nil {
@@ -169,7 +175,12 @@ func (s *supervisor) connect(ctx context.Context, id string, wanted []string) (*
 
 	who := deviceIdentity()
 	s.stage("gateway")
-	access, err := s.account.access(ctx, g, rows[fresh], who)
+	var access accessGrant
+	if g.invited {
+		access = *s.pairing
+	} else {
+		access, err = s.account.access(ctx, g, target, who)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -211,6 +222,12 @@ var errCleanup = errors.New("cleanup")
 func (s *supervisor) handle(ctx context.Context, cmd command) response {
 	var err error
 	var link *linkInfo
+	if cmd.Op == "pair" || cmd.Op == "resume" {
+		return s.accept(ctx, cmd)
+	}
+	if s.pairing != nil && cmd.Op != "logout" && cmd.Op != "status" && cmd.Op != "disconnect" && cmd.Op != "connect" {
+		return response{State: "paired", Error: errInvalid.Error()}
+	}
 	switch cmd.Op {
 	case "switchgroups":
 		if s.worker != nil || s.account.active || s.account.pending != nil {
@@ -285,6 +302,22 @@ func (s *supervisor) handle(ctx context.Context, cmd command) response {
 				s.sites = rows
 			}
 		case "connect":
+			if s.pairing != nil {
+				if cmd.ID != "invitation" {
+					err = errChanged
+					break
+				}
+				var homeErr error
+				home, homeErr := localState()
+				if homeErr != nil {
+					err = homeErr
+					break
+				}
+				if _, err = checkRoutes(cmd.Routes, home); err == nil {
+					link, err = s.establish(ctx, cmd.ID, cmd.Routes, grant{invited: true}, site{})
+				}
+				break
+			}
 			if !s.account.active {
 				err = errSession
 				break
@@ -314,6 +347,8 @@ func (s *supervisor) handle(ctx context.Context, cmd command) response {
 		result.State = "connected"
 		result.ID = s.activeID
 		result.Link = link
+	case s.pairing != nil:
+		result.State = "paired"
 	case s.account.active:
 		result.State = "sites"
 		result.Sites = s.sites

@@ -310,11 +310,11 @@ impl Picker {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             changed |= ui
-                .add(
+                .add(crate::widgets::edit(
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Site, device, model, IP or MAC")
                         .desired_width(ui.available_width().min(268.)),
-                )
+                ))
                 .changed();
             let selected = self.site.as_deref().map_or("All sites", |id| {
                 sites.get(id).map_or("Site unavailable", |s| &s.name)

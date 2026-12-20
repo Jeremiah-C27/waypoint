@@ -107,13 +107,13 @@ impl Import {
                     ui,
                     "Paste the Networks table for this site, including the Subnet column. Waypoint can’t verify the source of pasted rows.",
                 );
-                let response = ui.add(
+                let response = ui.add(crate::widgets::edit(
                     egui::TextEdit::multiline(&mut **text)
                         .desired_width(500.)
                         .desired_rows(3)
                         .char_limit(262145)
                         .hint_text("Paste rows here to find private IPv4 subnets"),
-                );
+                ));
                 // Keep the table out of egui's undo history across reviews.
                 if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
                     state.clear_undoer();

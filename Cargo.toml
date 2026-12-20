@@ -1,6 +1,6 @@
 [package]
 name = "waypoint"
-version = "0.3.1"
+version = "0.3.26"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -35,7 +35,7 @@ netdev = { version = "0.48.1", default-features = false }
 route_manager = "0.2.18"
 trayicon = "0.4.1"
 raw-window-handle = "0.6.2"
-winsafe = { version = "0.0.29", features = ["user", "shell"] }
+winsafe = { version = "0.0.29", features = ["user", "shell", "version"] }
 windows-registry = "0.6.1"
 
 [build-dependencies]

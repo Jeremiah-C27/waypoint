@@ -1,0 +1,6 @@
+Waypoint 0.3.23 for Windows
+
+Disconnected accounts now keep the Remove confirmation open until you decide or leave the view.
+Saving or importing hosts keeps the selected subnet.
+Private routes through offline or expired routers stay unavailable until a fresh status confirms recovery.
+Save your work before upgrading. Waypoint tunnels may stop during the update. This installer is unsigned.

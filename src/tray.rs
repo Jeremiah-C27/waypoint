@@ -298,7 +298,12 @@ impl ksni::Tray for Tray {
                             let target = target.clone();
                             let ctx = t.ctx.clone();
                             detach(&t.monitor, move |m| {
-                                m.lock().requested_destination = Some(target);
+                                let mut state = m.lock();
+                                if state.changing || !state.destinations.contains(&target) {
+                                    return;
+                                }
+                                state.requested_destination = Some(target);
+                                drop(state);
                                 show_window(&ctx);
                             });
                         }),
@@ -368,11 +373,12 @@ pub fn start(ctx: Context, monitor: &Arc<Monitor>) -> bool {
         monitor: Arc::downgrade(monitor),
         snap: Snapshot::of(&monitor.lock()),
     };
+    let initial = tray.snap.clone();
     let Ok(handle) = tray.spawn() else {
         return false;
     };
     monitor.set_tray(true);
-    let last = std::sync::Mutex::new(Snapshot::default());
+    let last = std::sync::Mutex::new(initial);
     *monitor.on_change.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(Box::new(move |m: &Monitor| {
             let snap = Snapshot::of(&m.lock());
@@ -382,5 +388,7 @@ pub fn start(ctx: Context, monitor: &Arc<Monitor>) -> bool {
                 handle.update(|t: &mut Tray| t.snap = snap);
             }
         }));
+    // Initial checks can finish while the tray registers with D-Bus.
+    monitor.publish();
     true
 }

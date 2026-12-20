@@ -19,6 +19,7 @@ pub(super) struct Panel {
     cable_vlan: String,
     discovered: Option<(Discovery, u64)>,
     work: Job<Action>,
+    discard_reply_secrets: bool,
     watch: Option<Watch>,
     finder: Option<finder::Finder>,
     message: Option<Notice>,
@@ -55,6 +56,29 @@ fn read_map(session: &mut Session, current: impl Fn() -> bool) -> Result<Discove
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadReason {
+    PickDevice,
+    Resume,
+    Explicit,
+}
+
+fn restore_selection(current: &Login, loaded: &mut Login, reason: LoadReason, cable: bool) {
+    if cable {
+        // Reconfirm the learned port after monitoring stops.
+        loaded.indices.clear();
+    } else if reason == LoadReason::Resume
+        && current.address == loaded.address
+        && current.port == loaded.port
+        && current.profile == loaded.profile
+        && current.username == loaded.username
+    {
+        // Site logins intentionally have no indices. Keep this device's local
+        // selection instead of silently widening the next poll to every port.
+        loaded.indices.clone_from(&current.indices);
+    }
+}
+
 enum Action {
     List(
         Login,
@@ -62,12 +86,47 @@ enum Action {
         u64,
         Option<Result<(), &'static str>>,
     ),
-    Load(Result<Login, &'static str>, u64, bool),
+    Load(Result<Login, &'static str>, u64, LoadReason),
     Save(Login, Result<(), &'static str>, u64),
     Forget(Result<(), &'static str>),
 }
 
 impl Panel {
+    pub(super) fn lock_inputs(&mut self) {
+        self.discard_reply_secrets = self.work.busy();
+        self.ports.lock_inputs();
+        self.clear_login();
+    }
+
+    fn clear_login(&mut self) {
+        if !self.form.auth.is_empty() || !self.form.privacy.is_empty() {
+            self.message = Some(Notice::Text(
+                "Login cleared on lock. Load saved or enter it again.",
+                TEXT_2,
+            ));
+        }
+        self.form.clear_passwords();
+        self.saved_revision = None;
+        self.remember = false;
+    }
+
+    fn poll_work(&mut self) -> Option<Action> {
+        let reply = self.work.poll();
+        if self.work.busy() || !std::mem::take(&mut self.discard_reply_secrets) {
+            return reply;
+        }
+        match reply {
+            Some(Action::Load(Ok(_), _, _)) => {
+                self.message = Some(Notice::Text(
+                    "Login cleared on lock. Choose Load saved.",
+                    TEXT_2,
+                ));
+                None
+            }
+            other => other,
+        }
+    }
+
     pub(super) fn shortcut(&mut self, port: u16) {
         *self = Self::default();
         self.form.address = "127.0.0.1".into();
@@ -149,15 +208,15 @@ impl Panel {
         let restore = target.can_restore();
         self.target = Some(target);
         if restore {
-            self.load_login(m, true);
+            self.load_login(m, LoadReason::PickDevice);
         }
     }
 
-    fn load_login(&mut self, m: &Monitor, automatic: bool) {
+    fn load_login(&mut self, m: &Monitor, reason: LoadReason) {
         let slot = self.slot();
         let revision = m.lock().revision;
         self.work
-            .start(move || Action::Load(slot.load(), revision, automatic));
+            .start(move || Action::Load(slot.load(), revision, reason));
     }
 
     fn save_login(&mut self, m: &Monitor) {
@@ -293,7 +352,8 @@ impl Panel {
             self.form.clear_passwords();
             self.message = Some(Notice::Problem(Problem::Changed));
         }
-        if let Some(update) = self.work.poll() {
+        let before_lock = self.discard_reply_secrets;
+        if let Some(update) = self.poll_work() {
             match update {
                 Action::List(form, result, revision, saved) => {
                     self.form = form;
@@ -338,12 +398,12 @@ impl Panel {
                         self.message = Some(Notice::Problem(Problem::Changed));
                     }
                 }
-                Action::Load(Ok(mut form), revision, automatic) => {
+                Action::Load(Ok(mut form), revision, reason) => {
                     if !m.current_network(revision) {
                         self.message = Some(Notice::Problem(Problem::Changed));
                         return;
                     }
-                    if automatic
+                    if reason == LoadReason::Resume
                         && self.target.is_none()
                         && (self.form.address != form.address
                             || self.form.port != form.port
@@ -359,9 +419,7 @@ impl Panel {
                     self.saved_revision = Some(revision);
                     self.focus_user = false;
                     self.remember = false;
-                    if self.cable.is_some() {
-                        form.indices.clear();
-                    }
+                    restore_selection(&self.form, &mut form, reason, self.cable.is_some());
                     self.form = form;
                     self.discovered = None;
                     self.message = Some(Notice::Text(
@@ -371,10 +429,11 @@ impl Panel {
                 }
                 Action::Forget(Ok(())) => {
                     self.saved_revision = None;
+                    let profile = self.form.profile;
                     self.form = Login::default();
+                    self.form.profile = profile;
                     if let Some(target) = &self.target {
                         self.form.address = target.ip.to_string();
-                        self.form.profile = Profile::UniFi;
                     }
                     self.remember = false;
                     self.discovered = None;
@@ -383,11 +442,21 @@ impl Panel {
                         SUCCESS,
                     ));
                 }
-                Action::Load(Err(credentials::MISSING), _, true) => {}
+                Action::Load(
+                    Err(credentials::MISSING),
+                    _,
+                    LoadReason::Resume | LoadReason::PickDevice,
+                ) => {}
                 Action::Forget(Err(e)) | Action::Load(Err(e), _, _) => {
                     self.message = Some(Notice::Text(e, WARNING))
                 }
             }
+        }
+        if before_lock && !self.work.busy() {
+            // List and save return ownership of the original form.
+            let notice = self.message.take();
+            self.clear_login();
+            self.message = notice;
         }
         if self.work.busy() {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -517,7 +586,7 @@ impl Panel {
                     self.select_unifi();
                 }
                 if reload {
-                    self.load_login(m, true);
+                    self.load_login(m, LoadReason::Resume);
                 }
             }
             return;
@@ -543,7 +612,7 @@ impl Panel {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            label(ui, text("Switch port monitor", 20., Weight::Semibold, TEXT));
+            label(ui, text("SNMPv3", 14., Weight::Semibold, TEXT));
             if !self.work.busy()
                 && widgets::segmented(
                     ui,
@@ -556,14 +625,11 @@ impl Panel {
         });
         if !self.work.busy() {
             match self.form.profile {
-                Profile::Standard => description(
-                    ui,
-                    "Use a read-only SNMPv3 account with SHA-256 and AES-128. Select UniFi for a single SNMP password.",
-                ),
+                Profile::Standard => description(ui, "Read-only · SHA-256 / AES-128"),
                 Profile::UniFi => {
                     description(
                         ui,
-                        "In UniFi Network, enable SNMPv3 in Settings → CyberSecure → Traffic Logging. Enter the switch’s own IP and SNMP credentials.",
+                        "Enable SNMPv3 in UniFi Network → CyberSecure → Traffic Logging. Use the switch IP.",
                     );
                     description(
                         ui,
@@ -573,10 +639,7 @@ impl Panel {
             }
         }
         if cfg!(windows) && self.cable.is_none() {
-            description(
-                ui,
-                "To locate a cable, open Adapters and choose Find switch port.",
-            );
+            description(ui, "Cable lookup is under Adapters → Find switch port.");
         }
         ui.add_space(6.);
         if let Some(target) = &self.target {
@@ -742,24 +805,17 @@ impl Panel {
                     &mut f.indices,
                 );
             }
-            if self.cable.is_none() && f.indices.is_empty() {
-                description(
-                    ui,
-                    "Preview shows the whole switch once. Monitor all ports adds live rates and history.",
-                );
-            }
             ui.add_space(4.);
-            ui.horizontal_wrapped(|ui| {
-                widgets::toggle(ui, &mut self.remember, "Save after read");
-                label(
-                    ui,
-                    text(
-                        if site_login {"Share this login across this UniFi site after a successful read"}else if self.target.is_some() {"Save for this switch after a successful preview or monitoring read"}else{"Replace the manual keyring login after a successful preview or monitoring read"},
-                        12.,
-                        Weight::Regular,
-                        TEXT_2,
-                    ),
-                );
+            let save_label = if site_login {
+                "Share login across this UniFi site after a successful read"
+            } else if self.target.is_some() {
+                "Save this switch login after a successful read"
+            } else {
+                "Replace the saved manual login after a successful read"
+            };
+            ui.horizontal(|ui| {
+                widgets::toggle(ui, &mut self.remember, save_label);
+                description(ui, save_label);
             });
             ui.add_space(4.);
             ui.horizontal_wrapped(|ui| {
@@ -786,7 +842,7 @@ impl Panel {
                     self.save_login(m);
                 }
                 if Button::new("Load saved").show(ui).clicked() {
-                    self.load_login(m, false);
+                    self.load_login(m, LoadReason::Explicit);
                 }
                 if Button::ghost(if site_login {
                     "Forget site login"
@@ -822,7 +878,7 @@ impl Panel {
         });
         description(
             ui,
-            "Polling continues in the tray every 15 seconds. Stop monitoring to disconnect. Changing networks ends the session.",
+            "Polls every 15 seconds in the tray. Changing networks stops monitoring.",
         );
         if allowed && (start || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))) {
             self.start(m);
@@ -1264,6 +1320,53 @@ fn port_card(ui: &mut Ui, reading: &Reading) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locking_drops_form_secrets_and_pending_login_without_losing_selection() {
+        let mut p = Panel::default();
+        p.form.auth = "fixture".into();
+        p.form.privacy = "fixture".into();
+        p.form.indices = "2,4".into();
+        p.saved_revision = Some(5);
+        p.remember = true;
+        p.work
+            .start(|| Action::Load(Ok(Login::default()), 5, LoadReason::Resume));
+        p.lock_inputs();
+        assert!(p.form.auth.is_empty() && p.form.privacy.is_empty());
+        assert!(!p.remember && p.saved_revision.is_none());
+        assert_eq!(p.form.indices, "2,4");
+        let start = Instant::now();
+        while p.work.busy() {
+            assert!(p.poll_work().is_none());
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(!p.discard_reply_secrets);
+    }
+
+    #[test]
+    fn resume_keeps_device_ports_local_to_the_same_login() {
+        let mut current = Login::default();
+        current.address = "192.0.2.1".into();
+        current.profile = Profile::UniFi;
+        current.username = "fixture".into();
+        current.indices = "1, 4".into();
+        let mut loaded = Login::default();
+        loaded.profile = current.profile;
+        loaded.address.clone_from(&current.address);
+        loaded.username.clone_from(&current.username);
+        for reason in [LoadReason::PickDevice, LoadReason::Explicit] {
+            restore_selection(&current, &mut loaded, reason, false);
+            assert!(loaded.indices.is_empty());
+        }
+        restore_selection(&current, &mut loaded, LoadReason::Resume, false);
+        assert_eq!(loaded.indices, "1, 4");
+        restore_selection(&current, &mut loaded, LoadReason::Resume, true);
+        assert!(loaded.indices.is_empty());
+        loaded.address = "192.0.2.2".into();
+        restore_selection(&current, &mut loaded, LoadReason::Resume, false);
+        assert!(loaded.indices.is_empty());
+    }
 
     #[test]
     fn preparing_a_switch_at_the_same_ip_starts_with_a_fresh_form() {

@@ -398,3 +398,27 @@ fn background_sampler_keeps_high_resolution_on_loopback() {
     handle.join().unwrap();
     assert!(m.lock().traffic.series().len() >= 5);
 }
+
+#[test]
+fn removed_profiles_clear_timers_and_only_notify_unexpected_losses() {
+    let monitor = Monitor::new(Context::default(), Settings::default());
+    let mut s = monitor.lock();
+    let site = |uuid: &str| Site {
+        uuid: uuid.into(),
+        name: uuid.into(),
+        kind: network::VpnKind::Vpn,
+        active: true,
+        autoconnect: false,
+        device: None,
+    };
+    s.sites = vec![site(A), site(B)];
+    s.expected.insert(B.into());
+    s.since.insert(A.into(), Instant::now());
+    s.since.insert(B.into(), Instant::now());
+    let mut dropped = Vec::new();
+    assert!(s.reconcile_active(&[site(C)], &mut dropped));
+    assert_eq!(dropped, [A]);
+    assert!(s.expected.is_empty());
+    assert_eq!(s.since.len(), 1);
+    assert!(s.since.contains_key(C));
+}

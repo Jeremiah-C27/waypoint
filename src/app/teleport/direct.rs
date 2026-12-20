@@ -1,4 +1,5 @@
 pub(super) mod directory;
+mod invite;
 mod keys;
 mod lan_import;
 use super::*;
@@ -13,11 +14,14 @@ enum Screen {
     Login,
     Mfa(Instant),
     Sites,
+    Paired,
     Connected(LinkInfo, Instant),
 }
 
 #[derive(PartialEq, Eq, Copy, Clone)]
 enum Action {
+    Pair,
+    Resume,
     Login,
     Verify,
     Push,
@@ -56,7 +60,7 @@ pub(super) struct Direct {
     inventory: Inventory,
     keys: keys::Keys,
     pub(super) open_switches: Option<Option<String>>,
-    pub(super) open_wifiman: bool,
+    invite: invite::Invite,
     pub(super) loaded_at: Option<Instant>,
     copied_at: Option<Instant>,
     more: bool,
@@ -90,6 +94,7 @@ pub(super) struct Direct {
 
 impl Direct {
     pub(super) fn clear_inputs(&mut self) {
+        self.invite.clear_inputs();
         self.password.zeroize();
         self.code.zeroize();
         self.manager_key.zeroize();
@@ -109,7 +114,7 @@ impl Direct {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some() || self.keys.busy()
+        self.pending.is_some() || self.keys.busy() || self.invite.store.busy()
     }
 
     pub(super) fn connected(&self) -> bool {
@@ -134,17 +139,37 @@ impl Direct {
         None
     }
 
+    // Losing a tunnel or its helper must not consume a single-use pairing.
+    fn interrupted(&mut self, message: Option<&'static str>) {
+        if self.invite.open
+            && !self.invite.credential.is_empty()
+            && matches!(self.screen, Screen::Paired | Screen::Connected(..))
+        {
+            self.session = None;
+            self.pending = None;
+            self.clear_inputs();
+            self.screen = Screen::Paired;
+            self.problem = message;
+            self.handshake = None;
+            self.failed_step = None;
+        } else {
+            self.reset(message);
+        }
+    }
+
     fn reset(&mut self, message: Option<&'static str>) {
         let email = if message.is_some() {
             std::mem::take(&mut self.email)
         } else {
             String::new()
         };
+        let invitation = self.invite.open;
         *self = Self {
             email,
             problem: message,
             ..Self::default()
         };
+        self.invite.open = invitation;
     }
 
     fn selected_site(&self) -> Option<&Console> {
@@ -199,7 +224,7 @@ impl Direct {
     }
 
     pub(super) fn directory_data(&self) -> Option<(&Inventory, &[Console])> {
-        self.refreshable().then_some((&self.inventory, &self.sites))
+        (!self.invite.open && self.refreshable()).then_some((&self.inventory, &self.sites))
     }
 
     pub(super) fn search_sites(&mut self, name: String) {
@@ -244,6 +269,24 @@ impl Direct {
             None
         };
         let (request, caption) = match action {
+            Action::Pair | Action::Resume => {
+                self.session = Some(Session::open());
+                if action == Action::Pair {
+                    (
+                        Request::Pair {
+                            links: self.invite.link.trim(),
+                        },
+                        "Pairing with the gateway…",
+                    )
+                } else {
+                    (
+                        Request::Resume {
+                            key: &self.invite.credential,
+                        },
+                        "Restoring pairing…",
+                    )
+                }
+            }
             Action::Login => {
                 self.session = Some(Session::open());
                 (
@@ -336,6 +379,18 @@ impl Direct {
                 };
                 (Request::Networks { id: &site.id }, "Reading LANs…")
             }
+            Action::Connect if matches!(self.screen, Screen::Paired) => {
+                if self.routes.is_empty() || self.routes.iter().any(|r| !direct::valid_route(r)) {
+                    return;
+                }
+                (
+                    Request::Connect {
+                        id: "invitation",
+                        routes: &self.routes,
+                    },
+                    "Checking private routes…",
+                )
+            }
             Action::Connect => {
                 let Some(site) = self.selected_site().filter(|s| s.reviewable()) else {
                     return;
@@ -359,6 +414,10 @@ impl Direct {
                 )
             }
             Action::Disconnect => (Request::Disconnect, "Disconnecting and removing routes…"),
+            Action::Logout if self.session.is_none() => {
+                self.reset(None);
+                return;
+            }
             Action::Logout => (Request::Logout, "Signing out…"),
             Action::Status => (Request::Status, "Checking connection…"),
         };
@@ -374,7 +433,7 @@ impl Direct {
             self.clear_inputs();
         }
         if let Err(e) = result {
-            self.reset(Some(e));
+            self.interrupted(Some(e));
             return;
         }
         self.problem = None;
@@ -403,7 +462,8 @@ impl Direct {
     }
 
     pub(super) fn refresh_inventory(&mut self) {
-        if self.refreshable()
+        if !self.invite.open
+            && self.refreshable()
             && !self.inventory.cache.refreshing
             && let Some(session) = &self.session
         {
@@ -448,6 +508,44 @@ impl Direct {
         };
         let op = pending.action;
         match event {
+            Event::Paired {
+                pairing,
+                error,
+                wireguard,
+            } => {
+                if !self.invite.open
+                    || !matches!(
+                        op,
+                        Action::Pair
+                            | Action::Resume
+                            | Action::Connect
+                            | Action::Disconnect
+                            | Action::Status
+                    )
+                {
+                    self.reset(Some("Unexpected pairing response."));
+                    return;
+                }
+                if let Some(key) = pairing {
+                    self.invite.credential = Zeroizing::new(key);
+                    if op == Action::Pair {
+                        self.invite.saved = false;
+                    }
+                }
+                if self.invite.credential.is_empty() {
+                    self.reset(Some("No pairing received."));
+                    return;
+                }
+                if self.connected() {
+                    m.refresh();
+                }
+                self.screen = Screen::Paired;
+                self.problem = error.as_deref().map(direct::message);
+                self.handshake = wireguard;
+                if op == Action::Connect && error.is_some() {
+                    self.failed_step = Some((pending.caption, pending.since.elapsed().as_secs()));
+                }
+            }
             Event::ConsoleLans { mut console } => {
                 if !matches!(op, Action::ConsoleLans | Action::ConsoleDevices)
                     || (op == Action::ConsoleDevices)
@@ -628,7 +726,7 @@ impl Direct {
                             && self.selected_site().is_some_and(|site| !site.manual()) =>
                     {
                         Some(
-                            "UniFi returned no usable LANs for this gateway. Check Network access or choose the site in WiFiman.",
+                            "UniFi returned no usable LANs for this gateway. Check Network access or enter a verified private network.",
                         )
                     }
                     other => other.map(direct::message),
@@ -647,7 +745,11 @@ impl Direct {
             }
             Event::Connected { id, link } => {
                 if !matches!(op, Action::Connect | Action::Status)
-                    || self.selected_site().is_none_or(|s| s.id != id)
+                    || if self.invite.open {
+                        id != "invitation"
+                    } else {
+                        self.selected_site().is_none_or(|s| s.id != id)
+                    }
                     || matches!(&self.screen,Screen::Connected(old,_) if old.adapter!=link.adapter || old.client!=link.client)
                 {
                     self.reset(Some(
@@ -667,6 +769,23 @@ impl Direct {
     }
 
     pub(super) fn poll(&mut self, ctx: &Context, m: &Monitor) {
+        if self.invite.store.busy() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if let Some(result) = self.invite.store.poll() {
+            match result {
+                Ok(Some(key)) => {
+                    self.invite.credential = key;
+                    self.invite.saved = true;
+                    self.start(Action::Resume, None);
+                }
+                Ok(None) => {
+                    self.problem = None;
+                    self.invite.saved = true;
+                }
+                Err(msg) => self.problem = Some(msg),
+            }
+        }
         while let Some(event) = self.session.as_ref().and_then(Session::poll) {
             match event {
                 Ok(event) => self.finish(event, m),
@@ -675,7 +794,7 @@ impl Direct {
                         m.info(reason, Tone::Error);
                         m.refresh();
                     }
-                    self.reset(Some(reason));
+                    self.interrupted(Some(reason));
                     break;
                 }
             }
@@ -697,12 +816,12 @@ impl Direct {
         if let Some(task) = &self.pending {
             let limit = match task.action {
                 Action::Connect => 300,
-                Action::Push => 175,
+                Action::Push | Action::Pair => 175,
                 Action::Status => 15,
                 _ => 75,
             };
             if task.since.elapsed() > Duration::from_secs(limit) {
-                self.reset(Some(
+                self.interrupted(Some(
                     "The Teleport request timed out. The session was closed.",
                 ));
                 m.refresh();
@@ -767,9 +886,18 @@ impl Direct {
                     ui.spinner();
                     label(ui, text(p.caption, 14., Weight::Medium, TEXT));
                     if !matches!(p.action, Action::Disconnect | Action::Logout) {
-                        cancel = Button::ghost("Cancel and sign out").show(ui).clicked();
+                        cancel = Button::ghost(if self.invite.open {
+                            "Cancel"
+                        } else {
+                            "Cancel and sign out"
+                        })
+                        .show(ui)
+                        .clicked();
                     }
                 });
+                if p.action == Action::Pair {
+                    description(ui, "Cancelling now may use up this invitation.");
+                }
                 if p.action == Action::Push {
                     description(
                         ui,
@@ -778,7 +906,7 @@ impl Direct {
                 }
             });
             if cancel {
-                self.reset(None)
+                self.interrupted(None)
             }
             return None;
         }
@@ -786,61 +914,80 @@ impl Direct {
         let mut check = None;
         let mut switches = false;
         match &self.screen {
-            Screen::Login => {
-                card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        label(
-                            ui,
-                            text("Sign in to UI Account", 16., Weight::Semibold, TEXT),
-                        );
-                        pill(ui, "Experimental", WARNING, false);
-                    });
-                    description(
-                        ui,
-                        "Sign in with your UI Account to load VPN sites and remote consoles. No API key required.",
-                    );
-                    ui.add_space(8.);
-                    let width = ui.available_width().min(390.);
-                    let email = widgets::field(
-                        ui,
-                        "Email or username",
-                        &mut self.email,
-                        "UI Account",
-                        width,
-                    );
-                    if std::mem::take(&mut self.focus) {
-                        email.request_focus();
-                    }
-                    widgets::password(
-                        ui,
-                        "Password",
-                        &mut self.password,
-                        "Account password",
-                        width,
-                    );
-                    ui.add_space(8.);
-                    let ready =
-                        allowed && !self.email.trim().is_empty() && !self.password.is_empty();
-                    if Button::primary("Sign in")
-                        .icon(Icon::Account)
-                        .enabled(ready)
-                        .show(ui)
-                        .clicked()
-                        || ready && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-                    {
-                        action = Some(Action::Login)
-                    }
-                    ui.add_space(5.);
-                    description(
-                        ui,
-                        "Waypoint sends your sign-in to Ubiquiti over HTTPS. Your password and session stay in memory. Signing out or quitting clears the session.",
-                    );
-                });
-                ui.add_space(8.);
-                description(
+            Screen::Paired => {
+                action = self.invite.review(
                     ui,
-                    "Direct access uses an unofficial Teleport integration. Use WiFiman for invitation links, browser sign-in or unsupported verification methods.",
-                );
+                    allowed,
+                    self.session.is_some(),
+                    &mut self.private_lans,
+                    &mut self.routes,
+                )
+            }
+            Screen::Login => {
+                if ui
+                    .add_enabled_ui(!self.invite.store.busy(), |ui| {
+                        widgets::segmented(
+                            ui,
+                            &mut self.invite.open,
+                            &[(false, "UI Account"), (true, "Invitation")],
+                        )
+                    })
+                    .inner
+                {
+                    self.clear_inputs();
+                    self.problem = None;
+                    self.focus = !self.invite.open;
+                }
+                ui.add_space(8.);
+                if self.invite.open {
+                    action = self.invite.login(ui, allowed);
+                } else {
+                    card(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            label(ui, text("UI Account", 16., Weight::Semibold, TEXT));
+                            pill(ui, "Experimental", WARNING, false);
+                        });
+                        description(ui, "Load sites and consoles without an API key.");
+                        ui.add_space(8.);
+                        let width = ui.available_width().min(390.);
+                        let email = widgets::field(
+                            ui,
+                            "Email or username",
+                            &mut self.email,
+                            "UI Account",
+                            width,
+                        );
+                        if std::mem::take(&mut self.focus) {
+                            email.request_focus();
+                        }
+                        widgets::password(
+                            ui,
+                            "Password",
+                            &mut self.password,
+                            "Account password",
+                            width,
+                        );
+                        ui.add_space(8.);
+                        let ready =
+                            allowed && !self.email.trim().is_empty() && !self.password.is_empty();
+                        if Button::primary("Sign in")
+                            .icon(Icon::Account)
+                            .enabled(ready)
+                            .show(ui)
+                            .clicked()
+                            || ready && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                        {
+                            action = Some(Action::Login)
+                        }
+                        ui.add_space(5.);
+                        description(
+                            ui,
+                            "Sign-in goes to Ubiquiti over HTTPS. Credentials stay in memory until sign-out or exit.",
+                        );
+                    });
+                    ui.add_space(8.);
+                    description(ui, "Direct uses an unofficial UniFi integration.");
+                }
             }
             Screen::Mfa(at) => {
                 card(ui, |ui| {
@@ -890,7 +1037,9 @@ impl Direct {
                 let fresh = at.elapsed() < Duration::from_secs(15);
                 card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let name = self.selected_site().map_or("UniFi gateway", |s| &s.name);
+                        let name = self
+                            .selected_site()
+                            .map_or_else(|| self.invite.title(), |s| s.name.as_str());
                         label(ui, text(name, 17., Weight::Semibold, TEXT));
                         if fresh {
                             pill(ui, "Connected", SUCCESS, true)
@@ -930,10 +1079,11 @@ impl Direct {
                         {
                             action = Some(Action::Disconnect)
                         }
-                        if Button::new("Site switches")
-                            .enabled(allowed)
-                            .show(ui)
-                            .clicked()
+                        if !self.invite.open
+                            && Button::new("Site switches")
+                                .enabled(allowed)
+                                .show(ui)
+                                .clicked()
                         {
                             switches = true;
                         }

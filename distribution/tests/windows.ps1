@@ -13,7 +13,7 @@ function Invoke-Setup([string]$File) {
 }
 Invoke-Setup $setup
 $files = @('Waypoint.exe','waypoint-ipmi.exe','waypoint-lbfo.exe','waypoint-tailnets.exe',
-           'waypoint-teleport.exe','wintun.dll','Third-party notices.txt','dependencies.json','LICENSE.txt','Uninstall.exe')
+           'waypoint-health.exe', 'waypoint-teleport.exe','wintun.dll','Third-party notices.txt','dependencies.json','LICENSE.txt','Uninstall.exe')
 foreach ($name in $files) {
     if (!(Test-Path (Join-Path $dir $name))) { throw "Missing $name" }
 }

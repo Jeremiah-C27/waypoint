@@ -16,17 +16,20 @@ pub(super) struct Panel {
     running: Option<Run>,
     target: Option<SocketAddr>,
     samples: Vec<Reading>,
+    summary: String,
+    iperf_available: Option<(Instant, bool)>,
     results: VecDeque<String>,
     notice: Option<String>,
 }
 
 struct Run {
     stop: mpsc::Sender<()>,
+    watching: bool,
     updates: mpsc::Receiver<Event>,
     caption: String,
 }
 enum Event {
-    Sample(Reading),
+    Sample(Instant, Reading),
     Test(String, Option<f32>),
     Done(&'static str),
 }
@@ -59,12 +62,15 @@ fn stamp(at: SystemTime) -> String {
 fn stats(rows: &[Reading]) -> String {
     let mut ms: Vec<_> = rows.iter().filter_map(|r| r.result.ok()).collect();
     ms.sort_unstable();
-    let mut line = format!("{} checks · {} failed", rows.len(), rows.len() - ms.len());
+    let unit = if rows.len() == 1 { "check" } else { "checks" };
+    let mut line = format!("{} {unit} · {} failed", rows.len(), rows.len() - ms.len());
     if !ms.is_empty() {
+        let mid = ms.len() / 2;
+        let median_ms = (ms[(ms.len() - 1) / 2].as_secs_f64() + ms[mid].as_secs_f64()) * 500.;
         let quantile = |p: usize| ms[(ms.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
         line += &format!(
             " · median {:.1} ms · p95 {:.1} ms · peak {:.1} ms",
-            quantile(50),
+            median_ms,
             quantile(95),
             quantile(100)
         );
@@ -109,7 +115,7 @@ fn plot(ui: &mut Ui, rows: &[Reading]) {
         paint.rect_filled(
             Rect::from_min_size(
                 pos2(x, rect.bottom() - 2. - h),
-                vec2((dx * 0.83).max(1.), h),
+                vec2((dx * 0.83).max(1.).min(dx), h),
             ),
             0.,
             color,
@@ -123,6 +129,19 @@ fn plot(ui: &mut Ui, rows: &[Reading]) {
 }
 
 impl Panel {
+    fn failure_end(&self, i: usize) -> String {
+        self.samples.get(i + 1).map_or_else(
+            || {
+                if self.running.as_ref().is_some_and(|r| r.watching) {
+                    "recovery pending".into()
+                } else {
+                    "no recovery observed".into()
+                }
+            },
+            |r| format!("next success {}", stamp(r.at)),
+        )
+    }
+
     fn start(&mut self, m: &Arc<Monitor>, test: bool) -> Result<(), &'static str> {
         let addr = address(&self.host, if test { &self.port } else { &self.service })?;
         let revision = m.lock().revision;
@@ -195,7 +214,7 @@ impl Panel {
                     if !monitor.current_network(revision) {
                         break "Network changed. Start a new measurement.";
                     }
-                    if send.send(Event::Sample(r)).is_err() {
+                    if send.send(Event::Sample(start, r)).is_err() {
                         return;
                     }
                     let next = (start + Duration::from_secs(5)).min(until);
@@ -214,9 +233,11 @@ impl Panel {
             .map_err(|_| "Could not start a measurement.")?;
         if !test {
             self.samples.clear();
+            self.summary.clear();
             self.target = Some(addr);
         }
         self.running = Some(Run {
+            watching: !test,
             stop,
             updates,
             caption,
@@ -232,15 +253,12 @@ impl Panel {
     }
 
     pub(super) fn drain_history(&mut self, history: &mut history::Panel) {
+        let previous_count = self.samples.len();
         if let Some(run) = &self.running {
             loop {
                 match run.updates.try_recv() {
-                    Ok(Event::Sample(r)) => {
-                        history.inter_site(
-                            r.at,
-                            r.result.ok(),
-                            self.samples.last().map(|last| last.result.is_ok()),
-                        );
+                    Ok(Event::Sample(start, r)) => {
+                        history.inter_site(start, r.at, r.result.ok(), self.samples.is_empty());
                         self.samples.push(r);
                     }
                     Ok(Event::Test(msg, rate)) => {
@@ -266,6 +284,9 @@ impl Panel {
                 }
             }
         }
+        if self.samples.len() != previous_count {
+            self.summary = stats(&self.samples);
+        }
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, m: &Arc<Monitor>, enabled: bool) {
@@ -275,17 +296,16 @@ impl Panel {
             self.port = "5201".into();
             self.limit = 100;
         }
-        label(ui, text("Inter-site tests", 20., Weight::Semibold, TEXT));
         description(
             ui,
-            "Use the other site's IP for a direct test or its Tailscale IP to compare paths. Only test servers you manage.",
+            "Use a direct or Tailscale IP. Only test servers you manage.",
         );
         let mut start = None;
         ui.add_enabled_ui(enabled && self.running.is_none(),|ui|{
             widgets::field(ui,"Remote IP",&mut self.host,"IPv4 or IPv6",ui.available_width().min(390.));
             card(ui,|ui|{
                 label(ui,text("TCP availability",15.,Weight::Semibold,TEXT));
-                description(ui,"Connect to one service every 5 seconds in the background. No sign-in or files. A new watch replaces the previous timeline.");
+                description(ui,"Checks every 5 seconds in the background. Starting a watch replaces the previous timeline.");
                 ui.horizontal_wrapped(|ui|{
                     widgets::field(ui,"Service port",&mut self.service,"443",96.);
                     widgets::segmented(ui,&mut self.minutes,&[(5,"5 min"),(15,"15 min"),(60,"1 h")]);
@@ -294,18 +314,34 @@ impl Panel {
             });
             card(ui,|ui|{
                 label(ui,text("iPerf3 throughput",15.,Weight::Semibold,TEXT));
-                description(ui,"Requires an iPerf3 server at the other site. One 10-second TCP transfer. Upload sends to the server. Download tests the reverse direction.");
-                ui.horizontal_wrapped(|ui|{
-                    widgets::field(ui,"iPerf3 port",&mut self.port,"5201",96.);
-                    widgets::segmented(ui,&mut self.reverse,&[(false,"Upload"),(true,"Download")]);
-                    widgets::segmented(ui,&mut self.limit,&[(30,"30"),(100,"100"),(300,"300"),(1000,"1000")]);
-                    label(ui,text("Mb/s",12.,Weight::Medium,TEXT_2));
+                description(ui,"Runs one 10-second TCP transfer with a remote iPerf3 server.");
+                let narrow = ui.available_width() < 600.;
+                let mut rate = |ui: &mut Ui| {
+                    widgets::segmented(ui, &mut self.limit, &[(30, "30"), (100, "100"), (300, "300"), (1000, "1000")]);
+                    label(ui, text("Mb/s", 12., Weight::Medium, TEXT_2));
+                };
+                ui.horizontal(|ui| {
+                    widgets::field(ui, "iPerf3 port", &mut self.port, "5201", 96.);
+                    widgets::segmented(ui, &mut self.reverse, &[(false, "Upload"), (true, "Download")]);
+                    if !narrow {
+                        rate(ui);
+                    }
                 });
+                if narrow {
+                    ui.horizontal(rate);
+                }
                 ui.horizontal_wrapped(|ui|{
-                    let installed=system::on_path("iperf3");
+                    let installed = match self.iperf_available {
+                        Some((at, available)) if at.elapsed() < Duration::from_secs(10) => available,
+                        _ => {
+                            let available = system::on_path("iperf3");
+                            self.iperf_available = Some((Instant::now(), available));
+                            available
+                        }
+                    };
                     if Button::new("Run iPerf3").enabled(installed).show(ui).clicked(){start=Some(true)}
                     if installed {description(ui,&format!("About {:.1} MB at the target rate. Can affect live traffic.",self.limit as f64*1.25))}
-                    else{description(ui,"Install iPerf3 on this PC and add it to PATH, then restart Waypoint.")}
+                    else{description(ui,"Install iPerf3 and add it to PATH.")}
                 });
             });
         });
@@ -326,14 +362,14 @@ impl Panel {
         if let Some(addr) = self.target
             && let Some(last) = self.samples.last()
         {
-            label(
-                ui,
-                text(
-                    format!("{addr} · {}", stats(&self.samples)),
+            ui.add(
+                egui::Label::new(text(
+                    format!("{addr} · {}", self.summary),
                     14.,
                     Weight::Semibold,
                     TEXT,
-                ),
+                ))
+                .wrap(),
             );
             plot(ui, &self.samples);
             description(
@@ -346,12 +382,7 @@ impl Panel {
                     .iter()
                     .rposition(|r| r.result.is_ok())
                     .map_or(0, |i| i + 1);
-                let end = self
-                    .samples
-                    .get(i + 1)
-                    .map_or("recovery pending".into(), |r| {
-                        format!("next success {}", stamp(r.at))
-                    });
+                let end = self.failure_end(i);
                 description(
                     ui,
                     &format!(
@@ -386,6 +417,7 @@ impl Panel {
                     .clicked()
                 {
                     self.samples.clear();
+                    self.summary.clear();
                     self.results.clear();
                     self.target = None;
                     self.notice = None;
@@ -398,6 +430,52 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_watch_does_not_promise_more_checks() {
+        let mut panel = Panel::default();
+        assert_eq!(panel.failure_end(0), "no recovery observed");
+        panel.running = Some(Run {
+            stop: mpsc::channel().0,
+            updates: mpsc::channel().1,
+            caption: String::new(),
+            watching: true,
+        });
+        assert_eq!(panel.failure_end(0), "recovery pending");
+        panel.running.as_mut().unwrap().watching = false;
+        assert_eq!(panel.failure_end(0), "no recovery observed");
+    }
+    #[test]
+    fn throughput_controls_fit_across_the_rate_row_breakpoint() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let monitor = Monitor::without_workers(ctx.clone());
+        for installed in [true, false] {
+            let mut panel = Panel {
+                iperf_available: Some((Instant::now(), installed)),
+                ..Default::default()
+            };
+            for width in [450., 482., 580., 632., 633., 634., 635., 640., 1100.] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(width, 1000.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            panel.show(ui, &monitor, true);
+                            assert!(
+                                ui.min_rect().width() <= width + 1.,
+                                "width {width}, used {:?}",
+                                ui.min_rect()
+                            );
+                        });
+                });
+            }
+        }
+    }
+
     #[test]
     fn one_address_and_one_port_only() {
         for (a, p) in [
@@ -424,9 +502,20 @@ mod tests {
             path: None,
             at: SystemTime::now(),
         });
+        assert_eq!(stats(&rows[1..2]), "1 check · 1 failed");
+        assert!(stats(&rows[..1]).contains("median 11.0 ms"));
+        let mut odd = [35, 11, 16].map(|ms| Reading {
+            result: Ok(Duration::from_millis(ms)),
+            route: None,
+            path: None,
+            at: SystemTime::now(),
+        });
+        assert!(stats(&odd).contains("median 16.0 ms"));
+        odd.reverse();
+        assert!(stats(&odd).contains("median 16.0 ms"));
         assert_eq!(
             stats(&rows),
-            "3 checks · 1 failed · median 11.0 ms · p95 35.0 ms · peak 35.0 ms"
+            "3 checks · 1 failed · median 23.0 ms · p95 35.0 ms · peak 35.0 ms"
         );
     }
 }

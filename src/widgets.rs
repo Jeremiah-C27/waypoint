@@ -35,6 +35,7 @@ pub enum Icon {
     Undo,
     Copy,
     Chevron,
+    Down,
     Keyboard,
     Import,
     #[cfg(feature = "dev-vault")]
@@ -247,6 +248,7 @@ pub fn icon(ui: &Ui, rect: Rect, which: Icon, color: Color32) {
             rrect(5., 5., 9., 9., 2);
             poly(&[(11., 2.), (2., 2.), (2., 11.)]);
         }
+        Icon::Down => poly(&[(3.5, 6.), (8., 10.5), (12.5, 6.)]),
         Icon::Chevron => poly(&[(6., 3.5), (10.5, 8.), (6., 12.5)]),
         Icon::Keyboard => {
             rrect(1.5, 3.5, 13., 9., 2);
@@ -527,8 +529,10 @@ impl<'a> Button<'a> {
 }
 
 pub fn spinner(ui: &Ui, center: Pos2, r: f32, color: Color32) {
-    let t = ui.input(|i| i.time) as f32;
-    let start = t * 5.;
+    if !ui.is_rect_visible(Rect::from_center_size(center, Vec2::splat(2. * r + 2.))) {
+        return;
+    }
+    let start = ui.input(|i| (i.time * 5. % std::f64::consts::TAU) as f32);
     let pts: Vec<Pos2> = (0..=20)
         .map(|i| {
             let a = start + i as f32 / 20. * 4.4;
@@ -537,7 +541,8 @@ pub fn spinner(ui: &Ui, center: Pos2, r: f32, color: Color32) {
         .collect();
     ui.painter()
         .add(Shape::line(pts, Stroke::new(1.5_f32, color)));
-    ui.ctx().request_repaint();
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 pub fn kbd(ui: &mut Ui, keys: &str) -> Response {
@@ -596,7 +601,17 @@ pub fn mono_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
 }
 
 pub fn label(ui: &mut Ui, rt: RichText) -> Response {
-    ui.add(egui::Label::new(rt).truncate().selectable(false))
+    let label = egui::Label::new(rt.clone()).truncate().selectable(true);
+    let response = ui.add(label);
+    if response.secondary_clicked() || response.context_menu_opened() {
+        response.context_menu(|ui| {
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(rt.text().to_owned());
+                ui.close_menu();
+            }
+        });
+    }
+    response
 }
 
 /// Reserve a stable column in a wrapping row. Keep the full value available on hover.
@@ -799,26 +814,25 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         .corner_radius(R_MD)
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
+            ui.spacing_mut().item_spacing.x = 3.;
             ui.horizontal(|ui| {
                 let rtl = ui.layout().prefer_right_to_left();
-                let ordered: Vec<&(T, &str)> = if rtl {
-                    options.iter().rev().collect()
-                } else {
-                    options.iter().collect()
-                };
-                for (v, name) in ordered {
+                for index in 0..options.len() {
+                    let (v, name) = &options[if rtl {
+                        options.len() - 1 - index
+                    } else {
+                        index
+                    }];
                     let sel = *value == *v;
                     let g = ui.painter().layout_no_wrap(
                         (*name).to_owned(),
                         font(12., Weight::Medium),
                         Color32::PLACEHOLDER,
                     );
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(g.size().x + 20., 22.), Sense::click());
-                    let n = (*name).to_owned();
+                    let width = (g.size().x + 20.).max(54.);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.), Sense::click());
                     resp.widget_info(|| {
-                        WidgetInfo::selected(WidgetType::RadioButton, true, sel, &n)
+                        WidgetInfo::selected(WidgetType::RadioButton, true, sel, *name)
                     });
                     if sel {
                         ui.painter().rect_filled(rect, R_SM, ELEVATED);
@@ -898,14 +912,16 @@ pub fn search_field(
     );
     ui.put(
         edit,
-        egui::TextEdit::singleline(query)
-            .id(id)
-            .hint_text(RichText::new(hint).color(TEXT_3))
-            .font(font(13., Weight::Regular))
-            .frame(false)
-            .text_color(TEXT)
-            .vertical_align(Align::Center)
-            .margin(Margin::symmetric(0, 6)),
+        crate::widgets::edit(
+            egui::TextEdit::singleline(query)
+                .id(id)
+                .hint_text(RichText::new(hint).color(TEXT_3))
+                .font(font(13., Weight::Regular))
+                .frame(false)
+                .text_color(TEXT)
+                .vertical_align(Align::Center)
+                .margin(Margin::symmetric(0, 6)),
+        ),
     )
 }
 
@@ -945,16 +961,104 @@ pub fn align_center<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.with_layout(Layout::top_down(Align::Center), add).inner
 }
 
+pub fn edit(field: egui::TextEdit<'_>) -> impl egui::Widget + '_ {
+    editor(field, false)
+}
+
+fn private_edit(field: egui::TextEdit<'_>) -> impl egui::Widget + '_ {
+    editor(field.password(true), true)
+}
+
+fn editor(field: egui::TextEdit<'_>, private: bool) -> impl egui::Widget + '_ {
+    move |ui: &mut Ui| {
+        // egui moves the caret on any pointer press, including a context click.
+        let previous = if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
+            ui.memory(|m| m.focused()).and_then(|id| {
+                let range = egui::TextEdit::load_state(ui.ctx(), id)?
+                    .cursor
+                    .char_range()?;
+                (range.primary.index != range.secondary.index).then_some((id, range))
+            })
+        } else {
+            None
+        };
+        let mut output = field.show(ui);
+        let response = output.response;
+        if !response.enabled() {
+            return response;
+        }
+        if let Some((id, range)) = previous
+            && id == response.id
+            && response.hovered()
+        {
+            output.state.cursor.set_char_range(Some(range));
+            output.state.clone().store(ui.ctx(), id);
+        }
+        if response.secondary_clicked() {
+            response.request_focus();
+        }
+        response.context_menu(|ui| {
+            use egui::ViewportCommand::*;
+            ui.set_min_width(146.);
+            let selected = output
+                .state
+                .cursor
+                .range(&output.galley)
+                .is_some_and(|r| !r.is_empty());
+            for (name, shortcut, cmd) in [
+                ("Cut", "Ctrl+X", RequestCut),
+                ("Copy", "Ctrl+C", RequestCopy),
+                ("Paste", "Ctrl+V", RequestPaste),
+            ] {
+                let paste = matches!(cmd, RequestPaste);
+                if private && !paste {
+                    continue;
+                }
+                if ui
+                    .add_enabled(
+                        paste || selected,
+                        egui::Button::new(name).shortcut_text(shortcut),
+                    )
+                    .clicked()
+                {
+                    ui.close_menu();
+                    response.request_focus();
+                    ui.ctx().send_viewport_cmd(cmd);
+                    ui.ctx().request_repaint();
+                }
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    !output.galley.text().is_empty(),
+                    egui::Button::new("Select all").shortcut_text("Ctrl+A"),
+                )
+                .clicked()
+            {
+                output
+                    .state
+                    .cursor
+                    .set_range(Some(egui::text::CursorRange::select_all(&output.galley)));
+                output.state.clone().store(ui.ctx(), response.id);
+                ui.close_menu();
+                response.request_focus();
+            }
+        });
+        response
+    }
+}
+
 pub fn password(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, width: f32) -> bool {
     ui.vertical(|ui| {
         label(ui, text(caption, 12., Weight::Medium, TEXT_2));
         let field = ui.add_sized(
             vec2(width, 30.),
-            egui::TextEdit::singleline(value)
-                .password(true)
-                .hint_text(hint)
-                .font(font(13., Weight::Regular))
-                .margin(Margin::symmetric(8, 6)),
+            private_edit(
+                egui::TextEdit::singleline(value)
+                    .hint_text(hint)
+                    .font(font(13., Weight::Regular))
+                    .margin(Margin::symmetric(8, 6)),
+            ),
         );
         // Don't leave old passphrases in the text editor's undo history.
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
@@ -972,10 +1076,12 @@ pub fn field(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, w: f32)
         label(ui, text(caption, 12., Weight::Medium, TEXT_2));
         ui.add_sized(
             vec2(w, 30.),
-            egui::TextEdit::singleline(value)
-                .hint_text(RichText::new(hint).color(TEXT_3))
-                .font(font(13., Weight::Regular))
-                .margin(Margin::symmetric(8, 6)),
+            crate::widgets::edit(
+                egui::TextEdit::singleline(value)
+                    .hint_text(RichText::new(hint).color(TEXT_3))
+                    .font(font(13., Weight::Regular))
+                    .margin(Margin::symmetric(8, 6)),
+            ),
         )
     })
     .inner
@@ -1002,6 +1108,82 @@ pub fn move_selection<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_menu_paste_targets_the_clicked_field_and_respects_passwords() {
+        use egui::{Event, PointerButton, RawInput, ViewportCommand};
+        for private in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut value = String::from("office");
+            let mut other = String::from("unchanged");
+            let mut draw = |events| {
+                ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let field = egui::TextEdit::singleline(&mut value);
+                            if private {
+                                ui.add(private_edit(field));
+                            } else {
+                                ui.add(edit(field));
+                            }
+                            ui.add(edit(egui::TextEdit::singleline(&mut other)));
+                        });
+                    },
+                )
+            };
+            let button = |pos, button, pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]
+            };
+            let pos = pos2(72., 18.);
+            draw(vec![]);
+            draw(button(pos, PointerButton::Primary, true));
+            draw(button(pos, PointerButton::Primary, false));
+            draw(vec![Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]);
+            draw(button(pos, PointerButton::Secondary, true));
+            draw(button(pos, PointerButton::Secondary, false));
+            draw(vec![]);
+            let out = draw(vec![]);
+            let item = |name: &str| {
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == name => Some(t.pos + vec2(4., 5.)),
+                    _ => None,
+                })
+            };
+            assert_eq!(item("Copy").is_some(), !private);
+            assert_eq!(item("Cut").is_some(), !private);
+            assert!(item("Select all").is_some());
+            let paste = item("Paste").unwrap();
+            draw(button(paste, PointerButton::Primary, true));
+            let out = draw(button(paste, PointerButton::Primary, false));
+            assert!(out.viewport_output.values().any(|o| {
+                o.commands
+                    .iter()
+                    .any(|c| matches!(c, ViewportCommand::RequestPaste))
+            }));
+            draw(vec![Event::Paste("ℤ".into())]);
+            assert_eq!(value, "ℤ");
+            assert_eq!(other, "unchanged");
+        }
+    }
 
     #[test]
     fn inventory_controls_fit_narrow_windows_and_clamp_after_deletes() {

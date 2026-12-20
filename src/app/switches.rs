@@ -27,6 +27,10 @@ pub(super) struct Switches {
 }
 
 impl Switches {
+    pub(super) fn lock_inputs(&mut self) {
+        self.panel.lock_inputs();
+    }
+
     pub(super) fn shortcut(&mut self, port: u16) -> bool {
         if !self.panel.can_prepare() {
             return false;

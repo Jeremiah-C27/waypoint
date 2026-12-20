@@ -16,6 +16,10 @@ use std::{
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Peer {
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
+    #[serde(default, rename = "RouterID")]
+    pub router_id: String,
     pub name: String,
     #[serde(rename = "IP")]
     pub ip: String,
@@ -35,8 +39,7 @@ pub struct Status {
     pub peers: Vec<Peer>,
     #[serde(skip)]
     pub routes: std::sync::OnceLock<super::hosts::RouteIndex>,
-    pub rx: u64,
-    pub tx: u64,
+    pub rates: Option<[f32; 2]>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -52,6 +55,10 @@ pub enum Event {
     #[serde(skip)]
     Crashed,
     Inventory {
+        #[serde(rename = "RequestID")]
+        request_id: u64,
+        #[serde(rename = "RouterID")]
+        router_id: String,
         inventory: String,
         router: String,
         hosts: Option<Vec<std::net::Ipv4Addr>>,
@@ -64,9 +71,13 @@ pub enum Event {
     },
     Stopped {
         watch_stopped: bool,
+        #[serde(rename = "WatchID")]
+        watch_id: u64,
     },
     Ping {
         ping: String,
+        #[serde(rename = "WatchID")]
+        watch_id: u64,
         path: String,
         ms: f64,
     },

@@ -148,7 +148,10 @@ impl Log {
     }
     fn push(&mut self, now: u64, event: Event) {
         self.dirty = true;
-        self.events.push_front((now, event));
+        // Background checks can complete out of order. Preserve newest-first
+        // pagination and keep a delayed result from evicting a newer event.
+        let index = self.events.partition_point(|(at, _)| *at > now);
+        self.events.insert(index, (now, event));
         self.events.truncate(MAX_EVENTS);
     }
 }
@@ -198,7 +201,9 @@ pub(super) struct Panel {
     range: u64,
     confirm: bool,
     more: usize,
-    alert: Option<Event>,
+    alerts: [Option<Event>; 3],
+    cleared: Option<Instant>,
+    last_inter_site: Option<bool>,
 }
 
 impl Desktop {
@@ -209,11 +214,19 @@ impl Desktop {
             return;
         }
         self.intersite.tick(ctx, panel);
-        if let Some(event) = panel.alert.take()
-            && v.settings.notifications
+        self.collect_history(ctx, v, now);
+        for event in std::mem::take(&mut self.history.alerts)
+            .into_iter()
+            .flatten()
         {
-            self.m.info(event.message(), Tone::Error);
+            if v.settings.notifications {
+                self.m.info(event.message(), Tone::Error);
+            }
         }
+    }
+
+    fn collect_history(&mut self, ctx: &Context, v: &View, now: u64) {
+        let panel = &mut self.history;
         let instant = Instant::now();
         let idle = v.link.device.is_empty()
             && self.page != Page::History
@@ -221,10 +234,7 @@ impl Desktop {
             && panel.switch.is_none();
         let interval = Duration::from_secs(if idle { 30 } else { 5 });
         if panel.revision == Some(v.revision)
-            && !v
-                .checks
-                .as_ref()
-                .is_some_and(|c| panel.checked != Some(c.at))
+            && !v.checks.as_ref().is_some_and(|c| panel.unseen(c.at))
             && let Some(last) = panel.tick
             && instant.duration_since(last) < interval
         {
@@ -235,16 +245,6 @@ impl Desktop {
         }
         ctx.request_repaint_after(interval);
         panel.tick = Some(instant);
-        if panel
-            .revision
-            .replace(v.revision)
-            .is_some_and(|r| r != v.revision)
-        {
-            panel.log.push(now, Event::NetworkChanged);
-            panel.latency = Latency::default();
-            panel.verdict = None;
-            panel.outage = None;
-        }
         panel.capture(&self.m, instant, now);
         let accounts = self.tailnets.connected();
         if accounts != panel.accounts {
@@ -307,6 +307,24 @@ fn availability(checks: u64, offline: u64) -> Option<f64> {
 }
 
 impl Panel {
+    fn unseen(&self, at: Instant) -> bool {
+        self.checked.is_none_or(|last| at > last)
+    }
+
+    fn network(&mut self, revision: u64, at: u64) {
+        if self
+            .revision
+            .replace(revision)
+            .is_some_and(|old| old != revision)
+        {
+            self.log.push(at, Event::NetworkChanged);
+            self.latency = Latency::default();
+            self.verdict = None;
+            self.outage = None;
+            self.alerts[0] = None;
+        }
+    }
+
     fn capture(&mut self, monitor: &Monitor, instant: Instant, now: u64) {
         let state = monitor.lock();
         let samples = state.traffic.series();
@@ -319,12 +337,11 @@ impl Panel {
             peak(&mut m.up, s.up_mbps);
             self.sampled = Some(s.at);
         }
-        let n = state
-            .history
-            .partition_point(|r| self.checked.is_none_or(|at| r.checks.at > at));
+        let n = state.history.partition_point(|r| self.unseen(r.checks.at));
         for record in state.history.range(..n).rev() {
             self.check(record);
         }
+        self.network(state.revision, now);
     }
     fn finish_write(&mut self) {
         if let Some(writer) = self.saving.take() {
@@ -342,23 +359,29 @@ impl Panel {
         self.latency = Latency::default();
         self.log.minutes.clear();
         self.log.events.clear();
-        self.alert = None;
+        self.alerts = [None; 3];
+        self.cleared = Some(instant);
+        self.last_inter_site = None;
         self.more = 0;
         self.confirm = false;
         self.flush = true;
     }
     fn event(&mut self, at: u64, event: Event) {
         self.log.push(at, event);
-        if matches!(
-            event,
-            Event::Slow | Event::InterSiteDown | Event::SwitchIssue | Event::SwitchLoss(_)
-        ) {
-            self.alert = Some(event);
+        match event {
+            Event::Slow => self.alerts[0] = Some(event),
+            Event::Normal => self.alerts[0] = None,
+            Event::InterSiteDown => self.alerts[1] = Some(event),
+            Event::InterSiteRecovered => self.alerts[1] = None,
+            Event::SwitchIssue | Event::SwitchLoss(_) => self.alerts[2] = Some(event),
+            Event::SwitchRecovered => self.alerts[2] = None,
+            _ => {}
         }
     }
     fn check(&mut self, record: &CheckRecord) {
         self.checked = Some(record.checks.at);
         let at = seconds(record.at);
+        self.network(record.revision, at);
         let event = match record.verdict {
             Verdict::Online => Event::Online,
             Verdict::Offline(_) => Event::Offline,
@@ -404,10 +427,18 @@ impl Panel {
     }
     pub(super) fn inter_site(
         &mut self,
+        started: Instant,
         at: SystemTime,
         result: Option<Duration>,
-        previous: Option<bool>,
+        first: bool,
     ) {
+        if self.cleared.is_some_and(|cutoff| started <= cutoff) {
+            return;
+        }
+        if first {
+            self.last_inter_site = None;
+        }
+        let previous = self.last_inter_site.replace(result.is_some());
         let at = seconds(at);
         let bucket = self.log.minute(at);
         bucket.attempts = bucket.attempts.saturating_add(1);
@@ -432,6 +463,10 @@ impl Panel {
                 self.ready = true;
                 match result {
                     Ok(mut data) if data.keep => {
+                        // Older logs used insertion order for delayed measurements.
+                        data.events
+                            .make_contiguous()
+                            .sort_by_key(|(at, _)| std::cmp::Reverse(*at));
                         data.trim(now);
                         let rows = data.minutes.make_contiguous();
                         rows.sort_unstable_by_key(|m| m.at);
@@ -537,7 +572,11 @@ impl Panel {
         let now = seconds(SystemTime::now());
         let first = (now / 60 + 1).saturating_sub(self.range);
         let start = self.log.minutes.partition_point(|m| m.at < first);
-        let rows = self.log.minutes.range(start..);
+        let rows = self
+            .log
+            .minutes
+            .range(start..)
+            .take_while(|m| m.at <= now / 60);
         let mut checks = 0u64;
         let mut offline = 0u64;
         let mut degraded = 0u64;
@@ -583,7 +622,10 @@ impl Panel {
                     .on_hover_text(AVAILABILITY_HINT);
                     description(
                         ui,
-                        &format!("{checks} checks · {offline} offline · {degraded} degraded"),
+                        &format!(
+                            "{checks} {} · {offline} offline · {degraded} degraded",
+                            if checks == 1 { "check" } else { "checks" }
+                        ),
                     );
                 } else {
                     description(ui, "No internet checks in this period");
@@ -617,7 +659,7 @@ impl Panel {
             if tcp.is_some() {
                 self.chart(ui, first, "Inter-site TCP", tcp, WARNING, |m| m.tcp, ms);
             }
-            if down.is_none() && latency.is_none() && tcp.is_none() {
+            if down.is_none() && up.is_none() && latency.is_none() && tcp.is_none() {
                 description(ui, "Waiting for traffic or latency samples.");
             } else {
                 description(ui, "Gaps indicate missing samples. Hover for UTC times.");
@@ -627,7 +669,7 @@ impl Panel {
         label(ui, text("Events · UTC", 15., Weight::Semibold, TEXT));
         let mut rendered = 0;
         for &(at, event) in &self.log.events {
-            if at / 60 < first {
+            if at > now || at / 60 < first {
                 continue;
             }
             if rendered == 25 + self.more {
@@ -696,11 +738,17 @@ impl Panel {
         let width = rect.width() / self.range as f32;
         let mut bars = egui::Mesh::default();
         for m in self.log.minutes.iter().rev().take_while(|m| m.at >= first) {
+            if m.at - first >= self.range {
+                continue;
+            }
             if let Some(v) = get(m) {
                 let x = rect.left() + width * (m.at - first) as f32;
                 let h = (v / max.max(f32::EPSILON) * 42.).max(2.);
                 bars.add_colored_rect(
-                    Rect::from_min_size(pos2(x, rect.bottom() - h), vec2((width - 1.).max(1.), h)),
+                    Rect::from_min_size(
+                        pos2(x, rect.bottom() - h),
+                        vec2((width - 1.).max(1.).min(width), h),
+                    ),
                     color,
                 );
             }
@@ -729,6 +777,7 @@ mod tests {
         let mut panel = Panel::default();
         let err = "private-site.invalid";
         let record = CheckRecord {
+            revision: 0,
             at: SystemTime::now(),
             verdict: Verdict::Offline(err.into()),
             checks: Checks {
@@ -753,9 +802,98 @@ mod tests {
         assert!(panel.outage.is_none());
     }
     #[test]
+    fn queued_checks_cannot_recover_another_network_or_combine_slow_samples() {
+        let mut panel = Panel::default();
+        let mut record = CheckRecord {
+            revision: 1,
+            at: SystemTime::UNIX_EPOCH,
+            verdict: Verdict::Offline(String::new()),
+            checks: Checks {
+                gateway: Probe::Failed(String::new()),
+                dns_ms: Probe::Failed(String::new()),
+                internet_ms: Probe::Failed(String::new()),
+                internet_target: None,
+                public_ip: None,
+                at: Instant::now(),
+            },
+        };
+        panel.check(&record);
+        record.verdict = Verdict::Online;
+        record.checks.internet_ms = Probe::Ok(170.);
+        for revision in [2, 3] {
+            record.revision = revision;
+            record.at += Duration::from_secs(10);
+            record.checks.at += Duration::from_secs(10);
+            panel.check(&record);
+        }
+        assert_eq!(panel.log.minutes[0].checks, 3);
+        assert_eq!(panel.log.minutes[0].offline, 1);
+        assert_eq!(
+            panel
+                .log
+                .events
+                .iter()
+                .filter(|(_, e)| *e == Event::NetworkChanged)
+                .count(),
+            2
+        );
+        assert!(
+            !panel
+                .log
+                .events
+                .iter()
+                .any(|(_, e)| matches!(e, Event::Recovery { .. } | Event::Slow))
+        );
+        panel.check(&record);
+        assert!(panel.alerts.contains(&Some(Event::Slow)));
+        panel.network(4, 30);
+        assert!(!panel.alerts.contains(&Some(Event::Slow)));
+    }
+
+    #[test]
+    fn clear_rejects_inflight_samples_and_resets_transitions() {
+        let mut panel = Panel::default();
+        let cutoff = Instant::now();
+        let at = SystemTime::UNIX_EPOCH;
+        panel.inter_site(cutoff, at, None, true);
+        panel.clear(cutoff);
+        assert!(!panel.unseen(cutoff - Duration::from_millis(1)));
+        assert!(!panel.unseen(cutoff));
+        assert!(panel.unseen(cutoff + Duration::from_millis(1)));
+        panel.inter_site(cutoff, at, None, false);
+        assert!(panel.log.minutes.is_empty() && panel.log.events.is_empty());
+        panel.inter_site(
+            cutoff + Duration::from_secs(1),
+            at,
+            Some(Duration::from_millis(10)),
+            false,
+        );
+        assert_eq!(panel.log.minutes[0].attempts, 1);
+        assert!(panel.log.events.is_empty());
+    }
+
+    #[test]
+    fn queued_recovery_cancels_only_the_matching_warning() {
+        let mut panel = Panel::default();
+        panel.event(1, Event::Slow);
+        panel.event(2, Event::SwitchLoss(3));
+        panel.event(3, Event::InterSiteDown);
+        panel.event(4, Event::Normal);
+        panel.event(5, Event::InterSiteRecovered);
+        assert_eq!(
+            panel.alerts.into_iter().flatten().collect::<Vec<_>>(),
+            [Event::SwitchLoss(3)]
+        );
+        panel.event(6, Event::SwitchRecovered);
+        assert!(panel.alerts.into_iter().flatten().next().is_none());
+        assert_eq!(panel.log.events.len(), 6);
+    }
+
+    #[test]
     fn failed_checks_are_grouped_until_a_response() {
         let mut panel = Panel::default();
         let mut record = CheckRecord {
+            revision: 0,
             at: SystemTime::UNIX_EPOCH,
             verdict: Verdict::Offline(String::new()),
             checks: Checks {
@@ -828,6 +966,24 @@ mod tests {
         assert!(log.minutes.is_empty() && log.events.is_empty());
     }
     #[test]
+    fn late_events_keep_the_newest_page_in_timestamp_order() {
+        let mut log = Log::default();
+        for i in 1..=MAX_EVENTS as u64 {
+            log.push(i * 2, Event::Online);
+        }
+        log.push(1, Event::Offline);
+        assert_eq!(log.events.back(), Some(&(2, Event::Online)));
+        log.push(301, Event::SwitchIssue);
+        log.push(301, Event::SwitchRecovered);
+        let index = log.events.iter().position(|e| e.0 == 301).unwrap();
+        assert_eq!(log.events[index - 1].0, 302);
+        assert_eq!(log.events[index].1, Event::SwitchRecovered);
+        assert_eq!(log.events[index + 1].1, Event::SwitchIssue);
+        assert_eq!(log.events[index + 2].0, 300);
+        assert_eq!(log.events.len(), MAX_EVENTS);
+    }
+
+    #[test]
     fn late_measurements_preserve_peaks_and_gaps() {
         let mut log = Log::default();
         peak(&mut log.minute(180).down, 23.);
@@ -851,9 +1007,9 @@ mod tests {
     fn intersite_counts_all_attempts_but_only_records_transitions() {
         let mut panel = Panel::default();
         let at = SystemTime::UNIX_EPOCH;
-        panel.inter_site(at, None, None);
-        panel.inter_site(at, None, Some(false));
-        panel.inter_site(at, Some(Duration::from_millis(20)), Some(false));
+        panel.inter_site(Instant::now(), at, None, true);
+        panel.inter_site(Instant::now(), at, None, false);
+        panel.inter_site(Instant::now(), at, Some(Duration::from_millis(20)), false);
         let log: Log = serde_json::from_slice(&serde_json::to_vec(&panel.log).unwrap()).unwrap();
         let bucket = &log.minutes[0];
         assert_eq!(

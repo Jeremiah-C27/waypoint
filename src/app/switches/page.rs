@@ -491,13 +491,13 @@ impl Devices {
                 ui,
                 "Include Model and IP Address. Add MAC Address or a unique device name in its own column to match inventory.",
             );
-            let response = ui.add(
+            let response = ui.add(crate::widgets::edit(
                 egui::TextEdit::multiline(&mut **input)
                     .desired_rows(3)
                     .desired_width(510.)
                     .char_limit(262145)
                     .hint_text("USW Pro 48 PoE    02:00:00:00:00:01    192.168.1.20"),
-            );
+            ));
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
                 state.clear_undoer();
                 state.store(ui.ctx(), response.id);

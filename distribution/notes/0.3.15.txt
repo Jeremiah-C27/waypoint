@@ -1,0 +1,5 @@
+Waypoint 0.3.15 validation build
+
+Wi-Fi assessments now check for workspace conflicts before saving. You can remove individual visits and choose whether PDFs list changed sections. Reports show sample counts for the current link. Exported PDFs are unencrypted.
+
+NetworkManager checks whether profiles still exist before switching and restoring connections. Windows Setup now includes the device health helper.

@@ -1,0 +1,5 @@
+Waypoint 0.3.21 for Windows
+
+UniFi Teleport now offers UI Account and Invitation. WiFiman Desktop automation has been removed.
+Pair gateway consumes a one-time invitation. Save the pairing by name in your OS keyring before closing. Enter the gateway's private IPv4 subnets and choose Connect.
+Invitation support is experimental. Updating may disconnect Waypoint tunnels. This installer is unsigned.

@@ -1,9 +1,27 @@
 //! Read-only radio telemetry for the associated access point. No scans or persisted history.
 use super::*;
 
+mod compliance;
+mod coverage;
 mod insights;
+mod pdf;
+mod quality;
+mod reviews;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Overview,
+    Interfaces,
+    Quality,
+    Diagnostics,
+    Security,
+    Reports,
+}
+
 #[cfg(any(not(windows), test))]
 mod linux;
+mod pineapple;
 #[cfg(any(windows, test))]
 mod windows;
 
@@ -50,12 +68,20 @@ struct Point {
     at: Instant,
     value: Option<i32>,
     changed_ap: bool,
+    rx: Option<f32>,
+    tx: Option<f32>,
     channel: Option<u32>,
     band: String,
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
+    sensor: pineapple::Sensor,
+    tab: Tab,
+    reviews: reviews::Workspace,
+    map: bool,
+    diagnostics: bool,
+    quality: quality::Quality,
     job: Job<Result<Radio, &'static str>>,
     next: Option<Instant>,
     paused: bool,
@@ -70,7 +96,17 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn lock(&mut self) {
+        self.reviews.clear_transient();
+        #[cfg(windows)]
+        self.sensor.stop_session();
+    }
+
     pub(super) fn tick(&mut self, ctx: &Context, visible: bool) {
+        self.sensor.tick(
+            ctx,
+            visible && matches!(self.tab, Tab::Overview | Tab::Interfaces),
+        );
         if !visible || self.paused {
             self.job.poll();
             self.next = None;
@@ -109,6 +145,38 @@ impl Panel {
         ctx.request_repaint_after(delay);
     }
 
+    pub(super) fn observe(
+        &mut self,
+        link: &Link,
+        checks: Option<&Checks>,
+        monitor: &Monitor,
+        notify: bool,
+    ) {
+        let matching = self
+            .latest
+            .as_ref()
+            .zip(link.wifi.as_ref())
+            .is_some_and(|(r, w)| {
+                r.adapter == link.device
+                    && r.ssid == w.ssid
+                    && !r.bssid.is_empty()
+                    && r.bssid.eq_ignore_ascii_case(&w.bssid)
+            });
+        let empty = VecDeque::new();
+        self.quality.record(
+            Instant::now(),
+            link,
+            checks,
+            if matching { &self.points } else { &empty },
+        );
+        for msg in self.sensor.notifications.drain(..) {
+            monitor.info(msg, Tone::Info);
+            if notify {
+                crate::monitor::notify("Waypoint · Mark VII", msg);
+            }
+        }
+    }
+
     fn record(&mut self, at: Instant, reading: Result<Radio, &'static str>) {
         self.busy = None;
         let mut changed_ap = false;
@@ -144,6 +212,8 @@ impl Panel {
             at,
             value,
             changed_ap,
+            rx: self.latest.as_ref().and_then(|r| r.rx),
+            tx: self.latest.as_ref().and_then(|r| r.tx),
             channel: self
                 .latest
                 .as_ref()
@@ -158,6 +228,94 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, link: &Link, checks: Option<&Checks>) {
+        let compact = ui.available_width() < 450.;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = if compact { 10. } else { 22. };
+            for (tab, title) in [
+                (Tab::Overview, "Overview"),
+                (Tab::Interfaces, "Radios"),
+                (Tab::Quality, "Performance"),
+                (Tab::Security, "Security"),
+                (Tab::Reports, "Reports"),
+            ] {
+                let selected = self.tab == tab;
+                let color = if selected { TEXT } else { TEXT_2 };
+                let response = ui.add(
+                    egui::Button::new(text(
+                        title,
+                        if compact { 12. } else { 13. },
+                        Weight::Medium,
+                        color,
+                    ))
+                    .frame(false)
+                    .min_size(vec2(0., 30.)),
+                );
+                if response.clicked() {
+                    self.tab = tab;
+                }
+                if selected || response.hovered() {
+                    ui.painter().hline(
+                        response.rect.x_range(),
+                        response.rect.bottom(),
+                        Stroke::new(2_f32, if selected { ACCENT_TEXT } else { BORDER }),
+                    );
+                }
+            }
+        });
+        ui.add_space(6.);
+        let fresh = self.error.is_none()
+            && !self.paused
+            && self
+                .points
+                .back()
+                .is_some_and(|p| p.value.is_some() && p.at.elapsed() < Duration::from_secs(6));
+        match self.tab {
+            Tab::Security | Tab::Reports => {
+                self.reviews.show(ui, self.tab, &self.quality, None);
+                if self.tab == Tab::Reports {
+                    ui.add_space(10.);
+                    self.sensor.health_reports(ui);
+                }
+                return;
+            }
+            Tab::Quality => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.map, false, "Connection");
+                    ui.selectable_value(&mut self.map, true, "Floor plan");
+                });
+                ui.add_space(8.);
+                if self.map {
+                    self.reviews.show(
+                        ui,
+                        self.tab,
+                        &self.quality,
+                        self.latest.as_ref().filter(|_| fresh),
+                    );
+                } else {
+                    self.quality.performance(ui, &self.points);
+                    ui.add_space(10.);
+                    self.quality.show(ui);
+                }
+                return;
+            }
+            Tab::Interfaces => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.diagnostics, false, "Interfaces");
+                    ui.selectable_value(&mut self.diagnostics, true, "Diagnostics & alerts");
+                });
+                ui.add_space(8.);
+                self.sensor.show(
+                    ui,
+                    if self.diagnostics {
+                        Tab::Diagnostics
+                    } else {
+                        Tab::Interfaces
+                    },
+                );
+                return;
+            }
+            _ => self.sensor.show(ui, self.tab),
+        }
         if let Some(msg) = self.error {
             banner(ui, WARNING, msg);
             if Button::ghost("Retry").size(Size::Small).show(ui).clicked() {
@@ -226,16 +384,16 @@ impl Panel {
             ui.add_space(10.);
             widgets::divider(ui);
             ui.add_space(6.);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(14., 6.);
                 widgets::segmented(
                     ui,
                     &mut self.channels,
                     &[(false, "Signal"), (true, "Channels")],
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    widgets::segmented(ui, &mut self.long, &[(false, "1 min"), (true, "5 min")]);
-                });
+                widgets::segmented(ui, &mut self.long, &[(false, "1 min"), (true, "5 min")]);
             });
+            ui.add_space(6.);
             let span = if self.long { 300. } else { 60. };
             if self.channels {
                 #[cfg(not(windows))]
@@ -254,7 +412,7 @@ impl Panel {
             insights::overview(ui, &self.points, r, span, link, checks, self.paused);
         });
         ui.add_space(10.);
-        card(ui, |ui| {
+        ui.collapsing("Adapter details", |ui| {
             widgets::kv_row(ui, "Adapter", show_or_dash(&r.adapter), false);
             widgets::kv_row(ui, "Access point", show_or_dash(&r.bssid), true);
             if let Some(freq) = r.mhz {
@@ -336,7 +494,9 @@ fn history(ui: &mut Ui, points: &VecDeque<Point>, dbm: bool, span: f32) {
     let mut prev = None;
     let mut hover = None;
     let mut nearest = 12.;
-    let cursor = response.hover_pos();
+    let cursor = response
+        .hover_pos()
+        .filter(|pos| plot.expand(5.).contains(*pos));
     for sample in points {
         let age = last.at.duration_since(sample.at).as_secs_f32();
         if age > span {
@@ -373,17 +533,36 @@ fn history(ui: &mut Ui, points: &VecDeque<Point>, dbm: bool, span: f32) {
         );
         if let Some(cursor) = cursor {
             let dx = (cursor.x - p.x).abs();
-            if dx < nearest {
+            if dx <= nearest {
                 nearest = dx;
-                hover = Some((p, age, v, sample.changed_ap));
+                hover = Some((p, age, v, sample));
             }
         }
         prev = Some((p, age));
     }
-    if let Some((p, age, v, change)) = hover {
+    if let Some((p, age, v, sample)) = hover {
+        painter.vline(p.x, plot.y_range(), Stroke::new(1_f32, TEXT_3));
+        painter.circle_filled(p, 4., SERIES_DOWN);
         painter.circle_stroke(p, 5., Stroke::new(1_f32, TEXT));
-        let event = if change { " · AP changed" } else { "" };
-        response.on_hover_text(format!("{v} {unit} · {age:.0}s before latest{event}"));
+        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), response.id, |ui| {
+            ui.strong(format!("{v} {unit}"));
+            ui.label(if age < 0.5 {
+                "Latest sample".into()
+            } else {
+                format!("{age:.0}s before latest")
+            });
+            if let Some(channel) = sample.channel {
+                ui.label(format!("Channel {channel}  {}", sample.band));
+            } else if !sample.band.is_empty() {
+                ui.label(&sample.band);
+            }
+            if sample.rx.is_some() || sample.tx.is_some() {
+                ui.label(format!("RX {}   TX {}", speed(sample.rx), speed(sample.tx)));
+            }
+            if sample.changed_ap {
+                ui.label("Access point changed");
+            }
+        });
     }
 }
 
@@ -399,6 +578,55 @@ mod tests {
             ..Radio::default()
         }
     }
+    #[test]
+    fn hover_uses_the_historical_sample_and_clears_in_gaps() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = Panel::default();
+        let start = Instant::now();
+        let mut first = radio("test", "old");
+        first.channel = Some(36);
+        first.rx = Some(72.2);
+        first.band = "5 GHz".into();
+        panel.record(start, Ok(first));
+        panel.record(start + Duration::from_secs(30), Ok(radio("test", "new")));
+        let render = |x| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(600., 400.))),
+                    events: vec![egui::Event::PointerMoved(pos2(x, 66.))],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| history(ui, &panel.points, true, 60.));
+                },
+            )
+        };
+        render(317.);
+        render(317.);
+        let labels = |x| {
+            render(x)
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let old = labels(317.);
+        assert!(
+            old.contains("Channel 36")
+                && old.contains("72.2 Mbps")
+                && old.contains("30s before latest"),
+            "{old}"
+        );
+        assert!(!labels(430.).contains("72.2 Mbps"));
+    }
+
     #[test]
     fn gap_roam_and_network_change() {
         let mut panel = Panel::default();

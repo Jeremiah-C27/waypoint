@@ -24,6 +24,16 @@ pub struct Reading {
 }
 
 impl Reading {
+    pub(crate) fn needs_attention(&self, all_ports: bool) -> bool {
+        self.error.is_some()
+            || self.delta.as_ref().is_some_and(Delta::has_loss)
+            || !all_ports
+                && self
+                    .last
+                    .as_ref()
+                    .is_some_and(|p| p.admin != Some(2) && !p.is_up())
+    }
+
     fn new(index: u32) -> Self {
         Self {
             index,
@@ -115,15 +125,10 @@ impl Status {
 
     pub fn needs_attention(&self) -> bool {
         self.problem.is_some()
-            || self.ports.iter().any(|reading| {
-                reading.error.is_some()
-                    || reading.delta.as_ref().is_some_and(Delta::has_loss)
-                    || !self.all
-                        && reading
-                            .last
-                            .as_ref()
-                            .is_some_and(|p| p.admin != Some(2) && p.oper != Some(1))
-            })
+            || self
+                .ports
+                .iter()
+                .any(|reading| reading.needs_attention(self.all))
     }
 
     fn update(&mut self, poll: Result<Poll, Problem>) {

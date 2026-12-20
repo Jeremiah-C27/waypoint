@@ -79,7 +79,7 @@ def licenses(target, go_env, inventory_path):
     template = '{{if .Module}}{{.Module.Path}} {{.Module.Version}}|{{.Module.Dir}}{{end}}'
     modules = set()
     add("telepy-cli protocol reference", [TELEPORT / "LICENSE-telepy"])
-    for directory in ([CLIENT, TAILNETS, TELEPORT, LBFO] if go_env["GOOS"] == "windows" else [CLIENT, TAILNETS, TELEPORT]):
+    for directory in ([CLIENT, TAILNETS, TELEPORT, LBFO, TELEPORT / "cmd/health"] if go_env["GOOS"] == "windows" else [CLIENT, TAILNETS, TELEPORT]):
         modules.update(output("go", "list", "-mod=readonly", "-deps", "-f", template, ".",
                               cwd=directory, env=go_env).splitlines())
     for line in sorted(modules):
@@ -234,12 +234,17 @@ def main():
                  "New VLAN profiles use manual activation and keep the existing default route and DNS.\n")
         if windows:
             add_wintun(folder)
+            health = folder / "waypoint-health.exe"
+            subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
+                            "-ldflags=-s -w -H windowsgui", "-o", str(health), "./cmd/health"],
+                           cwd=TELEPORT, env=env, check=True)
+            cargo_env["WAYPOINT_HEALTH_SHA256"] = helper_digest(health, args.certificate)
             driver_tool = folder / "waypoint-lbfo.exe"
             subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
                             "-ldflags=-s -w -H windowsgui", "-o", str(driver_tool), "."],
                            cwd=LBFO, env=env, check=True)
             cargo_env["WAYPOINT_LBFO_SHA256"] = helper_digest(driver_tool, args.certificate)
-            extra = ("Keep wintun.dll and waypoint-lbfo.exe in this folder.\n"
+            extra = ("Keep wintun.dll and all helpers including waypoint-health.exe in this folder.\n"
                      "Ctrl+3 opens Windows Teaming. Existing teams appear automatically.\n"
                      "Add VLAN creates a tagged team interface. Set VLAN changes one standalone Ethernet tag.\n"
                      "Check the switch port before applying changes. An incorrect tag can disconnect this PC.\n"
@@ -249,7 +254,7 @@ def main():
         messages = (json.loads(line) for line in output(*cargo, env=cargo_env).splitlines())
         app = next(Path(msg["executable"]) for msg in messages
                    if msg.get("executable") and msg["target"]["name"] == "waypoint")
-        helpers = [helper, tailnets, teleport] + ([driver_tool] if windows else [])
+        helpers = [helper, tailnets, teleport] + ([driver_tool, health] if windows else [])
         app_bytes = app.read_bytes()
         for path in helpers:
             if sha256(path).encode() not in app_bytes:
@@ -270,13 +275,23 @@ def main():
             policy = ROOT / "src/app/lock/com.astra.waypoint.unlock.policy"
             shutil.copy2(policy, folder / policy.name)
             shutil.copy2(policy.with_name("README.md"), folder / "App lock.md")
-        shutil.copy2(ROOT / "README.md", folder / "README.md")
+        # The portable archive has a flat checksum manifest. Inline the setup guides.
+        guide = (ROOT / "GUIDE.md").read_text(encoding="utf-8")
+        for source, anchor in (("docs/mark-vii-usb.md", "mark-vii-health-on-windows"),
+                               ("src/app/lock/README.md", "waypoint-app-lock")):
+            guide = guide.replace(f"]({source})", f"](#{anchor})")
+            guide += "\n" + (ROOT / source).read_text(encoding="utf-8")
+        guide = guide.replace("[release instructions](distribution/README.md)",
+                              "distribution/README.md in the source repository")
+        (folder / "README.md").write_text(guide, encoding="utf-8")
         shutil.copy2(ROOT / "LICENSE", folder / "LICENSE")
         (folder / "Third-party notices.txt").write_text(licenses(target, env, folder / "dependencies.json"), encoding="utf-8")
         (folder / "Start here.txt").write_text(
             f"Waypoint {release} for {args.system.title()} x64\n\n"
-            f"Quit any older copy with Ctrl+Q. Extract the whole archive and open {executable}.\n"
-            f"Check for v{release} beside Waypoint in the sidebar. Settings shows the running file.\n"
+            f"Extract the whole archive and open {executable}.\n"
+            + ("Approve the switch if Waypoint is running. Versions before 0.3.19 need Ctrl+Q once.\n"
+               if windows else "Quit any older copy with Ctrl+Q before launching.\n")
+            + f"Check for v{release} beside Waypoint in the sidebar. Settings shows the running file.\n"
             "If the login command points elsewhere, choose Use this copy in Settings to change it.\n"
             "Home includes shortcuts to the UniFi port map and VLANs & LACP.\n"
             f"Keep waypoint-tailnets{suffix} beside Waypoint for concurrent Tailscale connections.\n"
@@ -284,7 +299,7 @@ def main():
             "Press Ctrl+9 for IPMI. Enter the BMC address, username and password, then Connect.\n"
             "Ctrl+6 opens Tailscale. Choose Install Tailscale if the client is missing.\n"
             "Ctrl+0 opens UniFi Teleport. Choose Direct and sign in to your UI Account.\n"
-            "When prompted, enter an authenticator code or wait for push approval. WiFiman is optional.\n"
+            "When prompted, enter an authenticator code or wait for push approval. Or use Invitation without a UI Account.\n"
             "Your sites shows separate VPN and account counts. Copy counts omits private details.\n"
             "If only one site or no switches appear, use Site Manager key > Open API Keys.\n"
             "Enter a read-only key covering your sites. For automatic sync, turn on Sync after\n"
@@ -293,10 +308,10 @@ def main():
             "Network links add individual Teleport targets only. If a gateway reports no LANs,\n"
             "sync that site with Network read access, then choose Review to load its LANs.\n"
             "If Direct stops, use Copy connection details on the review screen for a summary\n"
-            "without names or addresses. Load WiFiman sites opens the optional site picker.\n"
+            "without names or addresses.\n"
             f"Keep waypoint-teleport{suffix} in the application folder. Review a site and its private\n"
             "IPv4 networks before connecting. Administrator approval creates the temporary adapter.\n"
-            "Direct is experimental. Use the WiFiman tab for invitations or browser sign-in.\n"
+            "Direct is experimental. Pair once and save the pairing before closing.\n"
             "Ctrl+7 opens Switches. After signing in, choose UniFi switches and Use in SNMP.\n"
             "Verify the address and use the switch's SNMPv3 login. Choose Preview port map for a snapshot.\n"
             "Use Monitor all ports for live traffic and history. A preview never starts polling.\n"

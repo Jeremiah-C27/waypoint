@@ -1,0 +1,5 @@
+Waypoint 0.3.17 validation build
+
+Locking clears unfinished login forms. Active tunnels and switch monitoring continue. Reloading the same switch login now preserves the selected ports. Copied destination reports identify stale and incomplete results. Hidden dashboards skip graph copies while traffic sampling continues.
+
+Quit all older copies and extract the whole ZIP before opening the new version. This build is unsigned.

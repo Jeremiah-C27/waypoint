@@ -32,6 +32,12 @@ const LIMIT: u64 = 16 * 1024 * 1024;
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Request<'a> {
+    Pair {
+        links: &'a str,
+    },
+    Resume {
+        key: &'a str,
+    },
     Login {
         user: &'a str,
         password: &'a str,
@@ -276,6 +282,11 @@ impl HandshakeReport {
 #[derive(Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Event {
+    Paired {
+        pairing: Option<String>,
+        error: Option<String>,
+        wireguard: Option<HandshakeReport>,
+    },
     ConsoleLans {
         console: ConsoleLans,
     },
@@ -429,9 +440,13 @@ fn parse(data: &[u8]) -> Result<Event, &'static str> {
 
 pub fn message(code: &str) -> &'static str {
     match code {
-        "login" => {
-            "UI Account sign-in failed. Check your email and password, or use WiFiman for browser sign-in."
+        "invite" => {
+            "Use the original https://teleport.ui.link/ invitation or check the saved pairing."
         }
+        "invite_rejected" => {
+            "The gateway rejected the invitation or pairing. Check whether it expired, was used or was revoked."
+        }
+        "login" => "UI Account sign-in failed. Check your email and password.",
         "code" => "The authenticator code was not accepted. Check the time and sign in again.",
         "push" => "Approval was declined or expired. Sign in again to start a new request.",
         "limited" => "Ubiquiti has limited requests. Wait before trying again.",
@@ -450,7 +465,7 @@ pub fn message(code: &str) -> &'static str {
             "UniFi reports a blocked console in these links. Remove it and try again."
         }
         "site_link" => {
-            "Paste one unifi.ui.com Network link per line, using /consoles/ or /network-servers/ followed by the ID and /network/site. Open Teleport invitations in WiFiman."
+            "Paste one unifi.ui.com Network link per line, using /consoles/ or /network-servers/ followed by the ID and /network/site. Use Invitation on the sign-in screen for Teleport links."
         }
         "manager_key" => {
             "UniFi denied the read request. Check the key’s scope and site access in Site Manager."
@@ -524,7 +539,7 @@ pub fn message(code: &str) -> &'static str {
             "Could not confirm adapter removal. Check your system’s network adapters before reconnecting."
         }
         "busy" => "A Teleport operation is already in progress.",
-        _ => "Unexpected Teleport response. Try refreshing or use WiFiman.",
+        _ => "Unexpected Teleport response. Try again.",
     }
 }
 
@@ -661,7 +676,7 @@ fn run(
     let reader = thread::spawn(move || {
         let mut reader = BufReader::new(output);
         loop {
-            let mut line = Vec::new();
+            let mut line = Zeroizing::new(Vec::new());
             if reader
                 .by_ref()
                 .take(LIMIT)

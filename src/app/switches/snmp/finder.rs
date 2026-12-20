@@ -130,10 +130,12 @@ impl Finder {
                     if ui
                         .add_enabled(
                             self.pending.is_none(),
-                            egui::TextEdit::singleline(&mut self.vlan)
-                                .hint_text("VLAN (optional)")
-                                .char_limit(5)
-                                .desired_width(134.),
+                            crate::widgets::edit(
+                                egui::TextEdit::singleline(&mut self.vlan)
+                                    .hint_text("VLAN (optional)")
+                                    .char_limit(5)
+                                    .desired_width(134.),
+                            ),
                         )
                         .changed()
                     {

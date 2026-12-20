@@ -1,0 +1,8 @@
+Waypoint 0.3.15 for Windows x64
+Unsigned validation build
+
+Quit all running copies of Waypoint before updating. For the portable version, extract the whole ZIP into a new folder and start Waypoint-0.3.15.exe.
+
+The installer now ships the device health helper. Wi-Fi reviews can delete individual visits and reload shared workspace changes. PDFs keep earlier evidence out of new exports and show sample counts for the current route. Existing visits keep their original data until deleted. Treat exported PDFs as private.
+
+Before storing customer data, enable local inventory protection in Settings. Keep backups when testing an update.

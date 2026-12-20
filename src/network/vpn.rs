@@ -39,6 +39,10 @@ pub fn active(sites: &[Site]) -> Active {
 impl Undo {
     pub fn still_applies(&self, sites: &[Site]) -> bool {
         active(sites) == self.expected
+            && self
+                .restore
+                .iter()
+                .all(|id| sites.iter().any(|row| &row.uuid == id))
     }
 }
 
@@ -109,7 +113,7 @@ fn run(backend: &mut impl Backend, op: Op) -> (Outcome, Option<Undo>) {
             "Disconnected all VPNs".into()
         }
         Op::Undo(u) => {
-            if before != u.expected {
+            if !u.still_applies(&sites) {
                 return fail(
                     "VPNs have changed since that action. Review the active connections.".into(),
                 );
@@ -217,6 +221,12 @@ fn apply(
                 ));
             }
             *current = observed;
+            // A removed target cannot be activated. Stop before taking more VPNs down.
+            if !up && desired.iter().any(|id| !rows.iter().any(|s| &s.uuid == id)) {
+                return Err(Failure::Confirmed(
+                    "VPN target disappeared during the change.".into(),
+                ));
+            }
             let reason = match result {
                 Err(e) => format!(
                     "Could not {} {}. {e}",

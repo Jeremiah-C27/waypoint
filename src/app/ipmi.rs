@@ -165,6 +165,19 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    pub(super) fn lock_inputs(&mut self) {
+        self.dialog = None;
+        if self.task == Some(Task::Load) {
+            // Drop the receiver so a late keyring reply cannot refill this form.
+            self.job = Job::default();
+            self.task = None;
+        }
+        if self.form.loaded || !self.form.password.is_empty() {
+            self.form.clear_secret();
+            self.message = None;
+        }
+    }
+
     pub(super) fn shortcut(&mut self, port: u16) -> bool {
         if self.job.busy() || self.session.is_some() || self.dialog.is_some() {
             return false;

@@ -377,13 +377,13 @@ impl Direct {
                     "For standalone gateways, check that each link matches the console and ends in /network/default. Remove any you don’t recognize. For shared servers, paste the exact site link.",
                 );
             }
-            ui.add(
+            ui.add(crate::widgets::edit(
                 egui::TextEdit::multiline(&mut *self.links)
                     .hint_text("Office | https://unifi.ui.com/consoles/…/network/default")
                     .desired_width(ui.available_width())
                     .desired_rows(2)
                     .char_limit(49152),
-            );
+            ));
             if !self.inventory.subject.is_empty() && !self.inventory.link_issue {
                 ui.horizontal_wrapped(|ui| {
                     widgets::toggle(ui, &mut self.remember_links, "Remember links");
@@ -783,11 +783,11 @@ impl Direct {
             ui.add_space(5.);
             if (self.sites.len() > 4 || !self.filter.is_empty())
                 && ui
-                    .add(
+                    .add(crate::widgets::edit(
                         egui::TextEdit::singleline(&mut self.filter)
                             .hint_text("Filter by site or network")
                             .desired_width(ui.available_width().min(340.)),
-                    )
+                    ))
                     .changed()
             {
                 self.site_page = 0;
@@ -1433,15 +1433,6 @@ impl Direct {
                         .clicked()
                 {
                     action = Some(Action::Connect)
-                }
-                if (self.routes.is_empty() || self.problem.is_some())
-                    && Button::new("Load WiFiman sites")
-                        .enabled(allowed)
-                        .tooltip("Open WiFiman’s site list and choose the site there. No connection starts automatically.")
-                        .show(ui)
-                        .clicked()
-                {
-                    self.open_wifiman = true;
                 }
                 if self.routes.is_empty() || self.problem.is_some() {
                     let copied = self.details_copied.is_some_and(|at| at.elapsed().as_secs()<2);

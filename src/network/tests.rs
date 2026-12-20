@@ -358,6 +358,7 @@ fn ping_parses_iputils_output() {
     assert_eq!(
         parse_ping(out, ""),
         Probe::Ok(Ping {
+            jitter_ms: None,
             avg_ms: 2.5,
             loss_pct: 0.,
         })
@@ -409,6 +410,7 @@ fn ping_parses_busybox_output() {
     assert_eq!(
         parse_ping(out, ""),
         Probe::Ok(Ping {
+            jitter_ms: None,
             avg_ms: 0.75,
             loss_pct: 0.,
         })
@@ -566,6 +568,7 @@ fn checks_with(gateway: Probe<Ping>, dns: Probe<f32>, internet: Probe<f32>) -> C
 #[test]
 fn verdict_cases() {
     let good = Ping {
+        jitter_ms: None,
         avg_ms: 3.,
         loss_pct: 0.,
     };
@@ -610,6 +613,7 @@ fn verdict_cases() {
     assert_eq!(verdict(&wired, &icmp_dropped), Verdict::Online);
     let lossy = checks_with(
         Probe::Ok(Ping {
+            jitter_ms: None,
             avg_ms: 3.,
             loss_pct: 25.,
         }),
@@ -619,6 +623,7 @@ fn verdict_cases() {
     assert!(matches!(verdict(&wired, &lossy), Verdict::Degraded(r) if r.contains("25%")));
     let slow_router = checks_with(
         Probe::Ok(Ping {
+            jitter_ms: None,
             avg_ms: 150.,
             loss_pct: 0.,
         }),
@@ -925,4 +930,22 @@ fn vlan_ids_use_the_same_strict_range_on_windows_and_linux() {
     ] {
         assert_eq!(vlan_id(s), None, "{s}");
     }
+}
+
+#[test]
+fn jitter_is_per_check_and_requires_two_real_replies() {
+    assert_eq!(reply_jitter(&[]), None);
+    assert_eq!(reply_jitter(&[2.]), None);
+    assert_eq!(reply_jitter(&[2., 5., 4.]), Some(2.));
+    let result = parse_ping(
+        "reply time=2 ms\nreply time=5 ms\nreply time=4 ms\n4 packets transmitted, 3 received, 25% packet loss\nrtt min/avg/max/mdev = 2/3.667/5/1 ms\n",
+        "",
+    );
+    assert!(matches!(
+        result,
+        Probe::Ok(Ping {
+            jitter_ms: Some(2.),
+            ..
+        })
+    ));
 }

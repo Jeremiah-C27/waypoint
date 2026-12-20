@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"time"
 )
 
@@ -38,19 +39,43 @@ type negotiation struct {
 }
 
 func (a *account) rpc(ctx context.Context, g grant, access accessGrant, payload map[string]any, target any) error {
-	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	limit := 35 * time.Second
+	signed := &g
+	endpoint := cloudURL + "/teleport"
+	suffix := ""
+	expected := ""
+	if g.invited {
+		signed = nil
+		endpoint += "/"
+		suffix = "?token=" + url.QueryEscape(access.Token)
+		switch payload["request_type"] {
+		case "REQUEST_ACCESS":
+			expected = "ACCESS_GRANTED"
+			limit = 120 * time.Second
+		case "GET_ICE_CONFIGURATION":
+			expected = "ICE_CONFIGURATION"
+		case "CONNECT":
+			expected = "CONNECT_RESPONSE"
+		default:
+			return errInvalid
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	payload["secret"] = access.Secret
-	code, data, err := send(ctx, a.api, cloudURL+"/teleport", map[string]any{"token": access.Token, "payload": payload}, &g)
+	code, data, err := send(ctx, a.api, endpoint, map[string]any{"token": access.Token, "payload": payload}, signed)
 	if err != nil {
 		return err
 	}
+	if g.invited && (code == 400 || code == 401 || code == 403 || code == 404 || code == 410) {
+		return errRejected
+	}
 	var response struct{ TeleportRequestID string }
-	if code != 200 || json.Unmarshal(data, &response) != nil || !identifier(response.TeleportRequestID) {
+	if (code != 200 && !(g.invited && code == 201)) || json.Unmarshal(data, &response) != nil || !identifier(response.TeleportRequestID) {
 		return errSignaling
 	}
 	for ctx.Err() == nil {
-		code, data, err = send(ctx, a.api, cloudURL+"/teleport/"+response.TeleportRequestID, nil, &g)
+		code, data, err = send(ctx, a.api, cloudURL+"/teleport/"+response.TeleportRequestID+suffix, nil, signed)
 		if err != nil {
 			return err
 		}
@@ -63,11 +88,19 @@ func (a *account) rpc(ctx context.Context, g grant, access accessGrant, payload 
 				return errProtocol
 			}
 			if kind.Type != "" {
+				if g.invited && kind.Type != expected {
+					return errRejected
+				}
 				if json.Unmarshal(data, target) != nil {
 					return errProtocol
 				}
 				return nil
 			}
+		case 401, 403, 410:
+			if g.invited {
+				return errRejected
+			}
+			return errSignaling
 		case 202, 204, 404:
 		default:
 			return errSignaling

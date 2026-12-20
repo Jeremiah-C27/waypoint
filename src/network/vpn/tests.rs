@@ -13,6 +13,8 @@ struct Fake {
     change_on_error: bool,
     other_change: bool,
     actions: Vec<(String, bool)>,
+    missing_after_change: Option<&'static str>,
+    read_failures: usize,
 }
 
 impl Fake {
@@ -29,8 +31,13 @@ impl Fake {
 
 impl Backend for Fake {
     fn inventory(&mut self) -> Result<Vec<Site>, String> {
+        if !self.actions.is_empty() && self.read_failures > 0 {
+            self.read_failures -= 1;
+            return Err("Busy".into());
+        }
         Ok([A, B, C]
             .into_iter()
+            .filter(|id| self.actions.is_empty() || self.missing_after_change != Some(*id))
             .map(|id| Site {
                 uuid: id.into(),
                 kind: VpnKind::WireGuard,
@@ -181,4 +188,37 @@ fn real_networkmanager_switch_and_recovery() {
     let (result, _) = execute(Op::Undo(undo.unwrap()), |_| {});
     assert!(matches!(result, Outcome::Done(_)), "{result:?}");
     assert_eq!(current(), before);
+}
+
+#[test]
+fn missing_switch_target_stops_early_and_restores_previous() {
+    let mut nm = Fake::with(&[A, B]);
+    nm.missing_after_change = Some(C);
+    let (result, undo) = run(&mut nm, Op::Switch(C.into()));
+    assert!(matches!(result, Outcome::Failed(_)));
+    assert!(undo.is_none());
+    assert_eq!(nm.actions, [(A.into(), false), (A.into(), true)]);
+    assert_eq!(nm.active, Fake::with(&[A, B]).active);
+}
+#[test]
+fn disconnect_all_retries_readback_and_undo_requires_restore_targets() {
+    let mut nm = Fake::with(&[A, B]);
+    nm.read_failures = 1;
+    let (result, undo) = run(&mut nm, Op::DisconnectAll);
+    assert!(matches!(result, Outcome::Done(_)));
+    assert!(nm.active.is_empty());
+    nm.missing_after_change = Some(A);
+    let undo = undo.unwrap();
+    assert!(!undo.still_applies(&nm.inventory().unwrap()));
+    assert!(matches!(run(&mut nm, Op::Undo(undo)).0, Outcome::Failed(_)));
+    assert_eq!(nm.actions.len(), 2);
+}
+#[test]
+fn unreadable_readback_stops_changes_without_guessing() {
+    let mut nm = Fake::with(&[A, B]);
+    nm.read_failures = 2;
+    let (result, undo) = run(&mut nm, Op::Switch(C.into()));
+    assert!(matches!(result, Outcome::Failed(_)));
+    assert!(undo.is_none());
+    assert_eq!(nm.actions, [(A.into(), false)]);
 }

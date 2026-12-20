@@ -119,6 +119,13 @@ fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("com", "Astra", "Waypoint").map(|d| d.config_dir().to_owned())
 }
 
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir)
+}
+
 pub mod privacy;
 pub use privacy::{load_json, load_json as load_inventory, remove_inventory, save_json};
 
@@ -176,10 +183,12 @@ impl Settings {
 
     pub fn save(&self) -> Result<(), String> {
         let dir = config_dir().ok_or("No configuration directory")?;
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join("settings.conf.tmp");
-        fs::write(&tmp, self.render()).map_err(|e| e.to_string())?;
-        fs::rename(tmp, dir.join("settings.conf")).map_err(|e| e.to_string())
+        self.save_in(&dir)
+    }
+
+    fn save_in(&self, dir: &std::path::Path) -> Result<(), String> {
+        create_private_dir(dir).map_err(|e| e.to_string())?;
+        privacy::write(dir, "settings.conf", self.render().as_bytes())
     }
 }
 
@@ -330,6 +339,14 @@ pub fn set_start_at_login(on: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+pub fn follows_login(path: &str) -> bool {
+    windows_registry::CURRENT_USER
+        .open(RUN)
+        .and_then(|k| k.get_string("Waypoint"))
+        .is_ok_and(|value| windows_login(&value, path) == Login::Current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +368,31 @@ mod tests {
             "sample_ms=0\ngraph_seconds=100000\ncheck_interval=bogus\nfuture=1\nnotifications=maybe\n",
         );
         assert_eq!(p, Settings::default());
+    }
+
+    #[test]
+    fn settings_replace_privately_without_reusing_another_writers_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Waypoint");
+        let mut settings = Settings::default();
+        settings.save_in(&dir).unwrap();
+        let path = dir.join("settings.conf");
+        let other = dir.join("settings.conf.tmp");
+        fs::write(&other, b"in progress").unwrap();
+        settings.public_ip = false;
+        settings.save_in(&dir).unwrap();
+        assert_eq!(fs::read(other).unwrap(), b"in progress");
+        assert_eq!(
+            Settings::parse(&fs::read_to_string(&path).unwrap()),
+            settings
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for entry in [dir, path] {
+                assert_eq!(fs::metadata(entry).unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
     }
 
     #[test]

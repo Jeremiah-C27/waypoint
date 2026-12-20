@@ -1,0 +1,6 @@
+Waypoint 0.3.24 for Windows
+
+Tailscale traffic charts now use per-peer counter changes and elapsed time measured by the account helper.
+Starting a new ping ignores delayed samples and stop events from the previous ping.
+Saved hosts remain visible under their selected subnet when a router goes offline.
+Save your work before upgrading. Setup closes Waypoint and stops its tunnels. This installer is unsigned.
