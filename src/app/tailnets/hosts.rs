@@ -466,14 +466,30 @@ impl Panel {
         if saved.is_empty() {
             return;
         }
-        ui.add_space(10.);
-        label(ui, text("Saved hosts", 14., Weight::Semibold, TEXT));
-        for &ip in saved {
+        let visible: Vec<_> = saved
+            .iter()
+            .copied()
+            .filter(|ip| in_filter(status, *ip, &edit.book.filter))
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        ui.add_space(12.);
+        label(
+            ui,
+            text(
+                format!("Saved hosts ({})", visible.len()),
+                12.,
+                Weight::Semibold,
+                TEXT_2,
+            ),
+        );
+        ui.add_space(4.);
+        for (idx, ip) in visible.into_iter().enumerate() {
             let matched = route(status, ip);
-            if !in_filter(status, ip, &edit.book.filter) {
-                continue;
+            if idx > 0 {
+                widgets::divider(ui);
             }
-            widgets::divider(ui);
             ui.push_id(ip, |ui| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(

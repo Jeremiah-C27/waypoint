@@ -704,30 +704,37 @@ impl Panel {
         let running = n.running();
         let mut edit = n.editor.take().unwrap_or_default();
         let mut auto = p.auto;
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!pending, |ui| {
-                ui.checkbox(&mut auto, "Connect on startup");
-            });
+        widgets::divider(ui);
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
             if running {
-                let info = if ui.max_rect().width() >= 550. && n.status.ip.len() <= 15 {
-                    format!("{}  ·  {}", n.status.user, n.status.network)
-                } else {
-                    format!(
-                        "{}  ·  {}  ·  {}",
-                        n.status.user, n.status.network, n.status.ip
-                    )
-                };
-                label(ui, text(&info, 12., Weight::Regular, TEXT_2)).on_hover_text(info);
-            } else if n.session.is_none()
-                && Button::ghost("Remove")
-                    .size(Size::Small)
-                    .enabled(!self.removing.busy() && !pending)
-                    .show(ui)
-                    .clicked()
-            {
-                edit.confirm = true;
+                let info =
+                    if !n.status.user.is_empty() && !n.status.user.eq_ignore_ascii_case(&p.name) {
+                        format!("Signed in as {}  ·  {}", n.status.user, n.status.network)
+                    } else {
+                        n.status.network.clone()
+                    };
+                if !info.is_empty() {
+                    label(ui, text(&info, 12., Weight::Regular, TEXT_2)).on_hover_text(&info);
+                }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(!pending, |ui| {
+                    ui.checkbox(&mut auto, "Connect on startup");
+                });
+                if !running
+                    && n.session.is_none()
+                    && Button::ghost("Remove")
+                        .size(Size::Small)
+                        .enabled(!self.removing.busy() && !pending)
+                        .show(ui)
+                        .clicked()
+                {
+                    edit.confirm = true;
+                }
+            });
         });
+        ui.add_space(4.);
         if edit.confirm && n.session.is_none() {
             description(
                 ui,
@@ -876,16 +883,16 @@ impl Panel {
         for index in 0..self.profiles.len() {
             let key = ui.make_persistent_id(("tailnet", &self.profiles[index].id));
             if index > 0 {
-                widgets::divider(ui);
+                ui.add_space(10.);
             }
-            if let Some(tool) = ui.push_id(key, |ui| self.account(ui, index)).inner {
+            if let Some(tool) = card(ui, |ui| ui.push_id(key, |ui| self.account(ui, index)).inner) {
                 action = Some(tool);
             }
         }
         action
     }
     fn tools(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<(String, u16)> {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if widgets::segmented(
                 ui,
                 &mut edit.mode,
@@ -897,28 +904,30 @@ impl Panel {
             ) {
                 edit.route_confirm = None;
             }
-            if edit.mode == ViewMode::Peers {
-                ui.add(crate::widgets::edit(
-                    egui::TextEdit::singleline(&mut edit.search)
-                        .hint_text("Filter devices and routes")
-                        .desired_width(245.)
-                        .char_limit(160),
-                ));
-            }
-            if edit.mode == ViewMode::Routes
-                && Button::new(if edit.book.open {
-                    "Close import"
-                } else {
-                    "Import IPs"
-                })
-                .size(Size::Small)
-                .show(ui)
-                .clicked()
-            {
-                edit.book.open = !edit.book.open;
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if edit.mode == ViewMode::Routes
+                    && Button::new(if edit.book.open {
+                        "Close import"
+                    } else {
+                        "Import IPs"
+                    })
+                    .size(Size::Small)
+                    .show(ui)
+                    .clicked()
+                {
+                    edit.book.open = !edit.book.open;
+                }
+                if edit.mode == ViewMode::Peers {
+                    ui.add(crate::widgets::edit(
+                        egui::TextEdit::singleline(&mut edit.search)
+                            .hint_text("Filter devices and routes")
+                            .desired_width(245.)
+                            .char_limit(160),
+                    ));
+                }
+            });
         });
-        ui.add_space(5.);
+        ui.add_space(8.);
         match edit.mode {
             ViewMode::Peers => {
                 self.devices(ui, id, edit);
@@ -1012,21 +1021,6 @@ impl Panel {
                     });
                 let can_open = hosts::can_open(&n.status, edit.target.trim(), &edit.book.filter);
 
-                if let Some(ip) = host {
-                    if let Some((cidr, router)) = hosts::route(&n.status, ip) {
-                        label(
-                            ui,
-                            text(
-                                format!("{cidr}   ·   {router}"),
-                                12.,
-                                Weight::Medium,
-                                TEXT_2,
-                            ),
-                        );
-                    }
-                } else if !can_open && !edit.target.trim().is_empty() {
-                    description(ui, "No available route or online peer matches this target.");
-                }
                 if edit
                     .route_confirm
                     .as_ref()
@@ -1039,36 +1033,51 @@ impl Panel {
                 {
                     edit.route_confirm = None;
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(ip) = host
-                        && !p.hosts.contains(&ip)
-                        && Button::new("Save IP").show(ui).clicked()
-                    {
-                        edit.book.save = Some(ip);
-                    }
-                    if Button::new("Ping host")
-                        .enabled(host.is_some())
-                        .show(ui)
-                        .clicked()
-                        && let Some(ip) = host
-                        && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
-                    {
-                        let ip = ip.to_string();
-                        if n.start_ping(&ip,json!({"op":"icmp","target":ip,"subnet":subnet,"routerID":peer.router_id})) {
-                            edit.mode = ViewMode::Traffic;
-                            edit.route_confirm = None;
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    if let Some(ip) = host {
+                        if let Some((cidr, router)) = hosts::route(&n.status, ip) {
+                            let route_text = format!("{cidr}  ·  {router}");
+                            label(ui, text(&route_text, 12., Weight::Medium, TEXT_2))
+                                .on_hover_text(&route_text);
                         }
+                    } else if !can_open && !edit.target.trim().is_empty() {
+                        description(ui, "No available route or online peer matches this target.");
                     }
-                    if cfg!(windows)
-                        && Button::new("Route in Windows")
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if cfg!(windows)
+                            && Button::new("Route in Windows")
+                                .size(Size::Small)
+                                .enabled(host.is_some())
+                                .show(ui)
+                                .clicked()
+                            && let Some(ip) = host
+                            && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
+                        {
+                            edit.route_confirm =
+                                Some((peer.router_id.clone(), ip, subnet.to_owned()));
+                        }
+                        if Button::new("Ping host")
+                            .size(Size::Small)
                             .enabled(host.is_some())
                             .show(ui)
                             .clicked()
-                        && let Some(ip) = host
-                        && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
-                    {
-                        edit.route_confirm = Some((peer.router_id.clone(), ip, subnet.to_owned()));
-                    }
+                            && let Some(ip) = host
+                            && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
+                        {
+                            let ip = ip.to_string();
+                            if n.start_ping(&ip,json!({"op":"icmp","target":ip,"subnet":subnet,"routerID":peer.router_id})) {
+                                edit.mode = ViewMode::Traffic;
+                                edit.route_confirm = None;
+                            }
+                        }
+                        if let Some(ip) = host
+                            && !p.hosts.contains(&ip)
+                            && Button::new("Save IP").size(Size::Small).show(ui).clicked()
+                        {
+                            edit.book.save = Some(ip);
+                        }
+                    });
                 });
                 if let Some((router, ip, subnet)) = edit.route_confirm.clone() {
                     let warning = format!(
@@ -1086,68 +1095,96 @@ impl Panel {
                         }
                     });
                 }
-                if n.links.iter().any(|f| f.service != "Windows") {
-                    description(
-                        ui,
-                        "Other local programs can use these shortcuts until closed.",
-                    );
+                let active_shortcuts = n.links.iter().filter(|f| f.service != "Windows").count();
+                if active_shortcuts > 0 {
+                    ui.add_space(8.);
+                    widgets::divider(ui);
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        label(
+                            ui,
+                            text(
+                                format!("Active shortcuts ({active_shortcuts})"),
+                                12.,
+                                Weight::Semibold,
+                                TEXT_2,
+                            ),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let hint = if n
+                                .links
+                                .iter()
+                                .any(|f| f.service.starts_with("HTTP") || f.service == "Proxmox")
+                            {
+                                "Localhost only until closed  ·  Use separate browser profiles"
+                            } else {
+                                "Localhost only until closed"
+                            };
+                            label(ui, text(hint, 11., Weight::Regular, TEXT_2)).on_hover_text(
+                                "Other local programs can use these shortcuts until closed. Use a separate browser profile per account. Redirects can leave the shortcut. If the certificate name differs, stop and use the site’s trusted address.",
+                            );
+                        });
+                    });
                 }
                 let mut close = None;
                 for f in n.links.iter().filter(|f| f.service != "Windows") {
                     ui.push_id(f.local, |ui| {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             let detail =
                                 format!("{}  ·  {}  ·  port {}", f.service, f.target, f.port);
-                            label(ui, text(detail, 13., Weight::Semibold, TEXT));
+                            ui.allocate_ui_with_layout(
+                                vec2(260., 28.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    label(ui, text(detail, 13., Weight::Semibold, TEXT));
+                                },
+                            );
                             let endpoint = format!("127.0.0.1:{}", f.local);
                             if Button::ghost(&endpoint)
+                                .size(Size::Small)
                                 .tooltip("Copy local endpoint")
                                 .show(ui)
                                 .clicked()
                             {
                                 ui.ctx().copy_text(endpoint.clone())
                             }
-                            if Button::new("Open").show(ui).clicked() {
-                                match f.service.as_str() {
-                                    "Proxmox" | "HTTPS" | "HTTP" => {
-                                        let scheme =
-                                            if f.service == "HTTP" { "http" } else { "https" };
-                                        let account = &p.id[..10];
-                                        let port = f.local;
-                                        let url = format!(
-                                            "{scheme}://wp-{account}-{port}.localhost:{port}/"
-                                        );
-                                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                                    }
-                                    "IPMI" | "SNMP" => tool = Some((f.service.clone(), f.local)),
-                                    _ => {
-                                        let alias =
-                                            format!("waypoint-{}-{}-{}", p.id, f.target, f.port);
-                                        if !system::tailnet_client(&f.service, f.local, &alias) {
-                                            n.problem =
-                                                "Copy the endpoint to use your preferred client."
-                                                    .into();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if Button::ghost("Close").size(Size::Small).show(ui).clicked() {
+                                    close = Some(f.local)
+                                }
+                                if Button::new("Open").size(Size::Small).show(ui).clicked() {
+                                    match f.service.as_str() {
+                                        "Proxmox" | "HTTPS" | "HTTP" => {
+                                            let scheme =
+                                                if f.service == "HTTP" { "http" } else { "https" };
+                                            let account = &p.id[..10];
+                                            let port = f.local;
+                                            let url = format!(
+                                                "{scheme}://wp-{account}-{port}.localhost:{port}/"
+                                            );
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                        }
+                                        "IPMI" | "SNMP" => tool = Some((f.service.clone(), f.local)),
+                                        _ => {
+                                            let alias = format!(
+                                                "waypoint-{}-{}-{}",
+                                                p.id, f.target, f.port
+                                            );
+                                            if !system::tailnet_client(&f.service, f.local, &alias)
+                                            {
+                                                n.problem =
+                                                    "Copy the endpoint to use your preferred client."
+                                                        .into();
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if Button::ghost("Close").show(ui).clicked() {
-                                close = Some(f.local)
-                            }
+                            });
                         });
                     });
                 }
                 if let Some(port) = close {
                     n.send(json!({"op":"close","port":port}));
-                }
-                if n.links
-                    .iter()
-                    .any(|f| f.service.starts_with("HTTP") || f.service == "Proxmox")
-                {
-                    description(
-                        ui,
-                        "Use a separate browser profile per account. Redirects can leave the shortcut. If the certificate name differs, stop and use the site’s trusted address.",
-                    );
                 }
             }
         });
@@ -1305,17 +1342,35 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
+            ctx.run(input, |ctx| {
                 egui::CentralPanel::default()
                     .frame(Frame::NONE)
                     .show(ctx, |ui| {
                         panel.show(ui);
                         assert!(ui.min_rect().width() <= 471.);
                     });
-            });
+            })
         };
-        let click = |panel: &mut Panel, y| {
-            let pos = pos2(50., y);
+        let row_pos = |output: &egui::FullOutput, label: &str, nth: usize| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape
+                        && t.galley.job.text == label
+                    {
+                        Some(pos2(
+                            t.pos.x + t.galley.size().x * 0.5,
+                            t.pos.y + t.galley.size().y * 0.5,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .nth(nth)
+                .unwrap_or_else(|| panic!("row label {label:?} #{nth} not found"))
+        };
+        let click = |panel: &mut Panel, pos| {
             for pressed in [true, false] {
                 draw(
                     panel,
@@ -1330,12 +1385,16 @@ mod tests {
                     ],
                 );
             }
-            draw(panel, vec![]);
+            draw(panel, vec![])
         };
-        draw(&mut panel, vec![]);
+        let out = draw(&mut panel, vec![]);
         assert!(panel.nodes.values().all(|n| !n.expanded));
-        click(&mut panel, 55.);
-        assert!(panel.nodes[&second].expanded);
+        let second_pos = row_pos(&out, "Same label", 1);
+        let out = click(&mut panel, second_pos);
+        assert!(
+            panel.nodes[&second].expanded,
+            "clicking {second_pos:?} did not expand second account"
+        );
         panel
             .nodes
             .get_mut(&second)
@@ -1344,7 +1403,8 @@ mod tests {
             .as_mut()
             .unwrap()
             .search = "storage".into();
-        click(&mut panel, 14.);
+        let first_pos = row_pos(&out, "Same label", 0);
+        let out = click(&mut panel, first_pos);
         assert!(panel.nodes.values().all(|n| n.expanded));
         let edit = panel
             .nodes
@@ -1355,7 +1415,8 @@ mod tests {
             .unwrap();
         edit.confirm = true;
         edit.target = "10.2.3.4".into();
-        click(&mut panel, 14.);
+        let first_pos = row_pos(&out, "Same label", 0);
+        click(&mut panel, first_pos);
         assert!(!panel.nodes[&first].expanded);
         assert!(!panel.nodes[&first].editor.as_ref().unwrap().confirm);
         assert!(panel.nodes[&second].expanded);

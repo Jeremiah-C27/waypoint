@@ -1,0 +1,5 @@
+Waypoint 0.3.28
+
+Cleaner Tailscale accounts layout with a single unified header bar, `Add account` grouped on the left, separate account cards, clearer spacing, and right-aligned toolbar/host actions.
+Removes duplicate account names next to "Connect on startup" (showing "Signed in as ..." only when the login differs).
+Organizes active shortcuts and saved hosts into aligned lists with concise hints (full security guidance in tooltip).

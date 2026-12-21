@@ -1226,8 +1226,8 @@ impl Desktop {
                 }
             }
             if self.page == Page::Tailscale {
-                ui.add_space(10.);
-                let compact = ui.available_width() < 415.;
+                ui.add_space(12.);
+                let compact = ui.available_width() < 520.;
                 widgets::segmented(
                     ui,
                     &mut self.tailnets.parallel,
@@ -1236,13 +1236,24 @@ impl Desktop {
                         (
                             true,
                             if compact {
-                                "Parallel accounts"
+                                "Parallel"
                             } else {
                                 "Simultaneous accounts"
                             },
                         ),
                     ],
                 );
+                if self.tailnets.parallel && !self.tailnets.add_form_open() {
+                    ui.add_space(12.);
+                    if Button::primary("Add account")
+                        .icon(Icon::Plus)
+                        .size(Size::Small)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.tailnets.adding = true;
+                    }
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.);
@@ -1293,17 +1304,7 @@ impl Desktop {
                     }
                     Page::Teleport => self.teleport.refresh_button(ui),
                     Page::Ipmi => self.ipmi.refresh_button(ui, &self.m),
-                    Page::Tailscale if self.tailnets.parallel => {
-                        if !self.tailnets.add_form_open()
-                            && Button::primary("Add account")
-                                .icon(Icon::Plus)
-                                .size(Size::Small)
-                                .show(ui)
-                                .clicked()
-                        {
-                            self.tailnets.adding = true;
-                        }
-                    }
+                    Page::Tailscale if self.tailnets.parallel => {}
                     Page::Tailscale => {
                         if Button::new("Refresh")
                             .icon(Icon::Refresh)

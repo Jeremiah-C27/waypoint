@@ -4,7 +4,7 @@
 
 Waypoint is a desktop app for Windows and Linux. Check the route to a server, switch Tailscale accounts, find the switch port for a cable, watch port traffic and manage servers over IPMI.
 
-## 0.3.27
+## 0.3.28
 
 Wi-Fi includes device health, interface traffic, host connection quality and local reports. See [Mark VII setup and monitoring](docs/mark-vii-usb.md) for pairing, saved-password reconnect and reporting limits.
 
@@ -19,7 +19,7 @@ Wi-Fi includes device health, interface traffic, host connection quality and loc
 ## Get started
 
 - **Windows x64 Setup** — Run the new setup executable, choose **Install**, then approve closing Waypoint. Setup updates your Start menu copy and opens it. When moving from 0.3.18 or earlier, press **Ctrl+Q** in the old window once and click **Retry**. Save your work first. Waypoint-managed tunnels, temporary routes and monitoring can stop.
-- **Windows portable** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.3.27.exe`. Keep all five helper executables and `wintun.dll` alongside it.
+- **Windows portable** — Extract the whole ZIP or 7z archive to a new folder. Open the versioned Waypoint executable, such as `Waypoint-0.3.28.exe`. Keep all five helper executables and `wintun.dll` alongside it.
 - **Linux x64** — Extract the tar.gz or tar.xz archive. Open `waypoint` in the versioned folder and keep `waypoint-tailnets`, `waypoint-ipmi` and `waypoint-teleport` alongside it.
 - **Check which copy is running.** The version is beside Waypoint in the sidebar. Settings shows the full path. If another startup command is saved, choose **Use this copy** to start this build at sign-in. On Windows, approving the switch also moves Start at login if it pointed to the running copy. Other startup commands stay unchanged.
 - **Open a tool.** Home opens **UniFi port map** and **VLANs & LACP** directly. Use **Teaming & VLANs** for local interfaces and **UniFi Teleport** to sign in and manage sites.
