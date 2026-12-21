@@ -879,6 +879,165 @@ pub fn dropdown_icon(
         .add(Shape::line(pts, Stroke::new(1.35_f32, color)));
 }
 
+pub fn select<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut T,
+    options: &[(T, String)],
+) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let current = options
+        .iter()
+        .find(|(v, _)| v == value)
+        .map_or("", |(_, label)| label.as_str());
+    let g = ui.painter().layout_no_wrap(
+        current.to_owned(),
+        font(12.5, Weight::Medium),
+        Color32::PLACEHOLDER,
+    );
+    let btn_w = (g.size().x + 36.).max(88.);
+    let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, 28.), Sense::click());
+    let is_open = ui.memory(|m| m.is_popup_open(id));
+    if resp.clicked() && ui.is_enabled() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    let hot = ui.is_enabled() && resp.hovered();
+    let dim = if ui.is_enabled() { 1. } else { 0.45 };
+    let p = ui.painter();
+    let bg = if is_open || hot { ELEVATED } else { RAISED }.gamma_multiply(dim);
+    let border = if is_open || hot {
+        BORDER_STRONG
+    } else {
+        BORDER
+    }
+    .gamma_multiply(dim);
+    p.rect_filled(rect, R_MD, bg);
+    p.rect_stroke(rect, R_MD, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    p.galley(
+        pos2(rect.left() + 10., rect.center().y - g.size().y * 0.5),
+        g,
+        TEXT.gamma_multiply(dim),
+    );
+    let chev = Rect::from_center_size(pos2(rect.right() - 12., rect.center().y), vec2(12., 12.));
+    icon(
+        ui,
+        chev,
+        Icon::Down,
+        if is_open || hot { TEXT } else { TEXT_3 }.gamma_multiply(dim),
+    );
+    let mut changed = false;
+    egui::popup_below_widget(
+        ui,
+        id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(btn_w.max(132.));
+            ui.spacing_mut().item_spacing.y = 2.;
+            for (opt, label_text) in options {
+                let selected = *opt == *value;
+                let og = ui.painter().layout_no_wrap(
+                    label_text.clone(),
+                    font(
+                        12.5,
+                        if selected {
+                            Weight::Medium
+                        } else {
+                            Weight::Regular
+                        },
+                    ),
+                    Color32::PLACEHOLDER,
+                );
+                let (row_r, row_resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
+                if row_resp.hovered() {
+                    ui.painter().rect_filled(row_r, R_SM, HOVER);
+                } else if selected {
+                    ui.painter().rect_filled(row_r, R_SM, white(8));
+                }
+                ui.painter().galley(
+                    pos2(row_r.left() + 8., row_r.center().y - og.size().y * 0.5),
+                    og,
+                    if selected || row_resp.hovered() {
+                        TEXT
+                    } else {
+                        TEXT_2
+                    },
+                );
+                if selected {
+                    icon_at(
+                        ui,
+                        pos2(row_r.right() - 12., row_r.center().y),
+                        Icon::Check,
+                        12.,
+                        ACCENT_TEXT,
+                    );
+                }
+                if row_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if !selected {
+                        *value = *opt;
+                        changed = true;
+                    }
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+        },
+    );
+    if ui.is_enabled() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    changed
+}
+
+pub fn collapsing<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let id = ui.make_persistent_id(("wp-collapse", title));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, false));
+    let g = ui.painter().layout_no_wrap(
+        title.to_owned(),
+        font(13., Weight::Medium),
+        Color32::PLACEHOLDER,
+    );
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+    if resp.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_persisted(id, open));
+    }
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, R_SM, HOVER);
+    }
+    let ic_rect = Rect::from_center_size(pos2(rect.left() + 8., rect.center().y), vec2(12., 12.));
+    icon(
+        ui,
+        ic_rect,
+        if open { Icon::Down } else { Icon::Chevron },
+        if open || resp.hovered() { TEXT } else { TEXT_3 },
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 22., rect.center().y - g.size().y * 0.5),
+        g,
+        if open || resp.hovered() { TEXT } else { TEXT_2 },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if open {
+        Some(
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 22,
+                    right: 0,
+                    top: 4,
+                    bottom: 4,
+                })
+                .show(ui, add)
+                .inner,
+        )
+    } else {
+        None
+    }
+}
+
 pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(32., 18.), Sense::click());
     if resp.clicked() {

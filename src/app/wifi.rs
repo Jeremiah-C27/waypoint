@@ -412,7 +412,7 @@ impl Panel {
             insights::overview(ui, &self.points, r, span, link, checks, self.paused);
         });
         ui.add_space(10.);
-        ui.collapsing("Adapter details", |ui| {
+        crate::widgets::collapsing(ui, "Adapter details", |ui| {
             widgets::kv_row(ui, "Adapter", show_or_dash(&r.adapter), false);
             widgets::kv_row(ui, "Access point", show_or_dash(&r.bssid), true);
             if let Some(freq) = r.mhz {

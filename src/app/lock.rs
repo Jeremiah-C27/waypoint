@@ -226,43 +226,51 @@ impl Panel {
     }
 
     pub(super) fn settings(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("App lock");
-            ui.add_enabled_ui(!self.verification.busy(), |ui| {
-                egui::ComboBox::from_id_salt("lock-minutes")
-                    .icon(crate::widgets::dropdown_icon)
-                    .selected_text(interval(self.choice))
-                    .show_ui(ui, |ui| {
-                        for m in CHOICES {
-                            ui.selectable_value(&mut self.choice, m, interval(m));
-                        }
-                    });
+        ui.horizontal(|ui| {
+            ui.set_min_height(44.);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.;
+                crate::widgets::label(
+                    ui,
+                    crate::widgets::text("App lock", 13., Weight::Medium, TEXT),
+                );
+                crate::widgets::label(
+                    ui,
+                    crate::widgets::text(
+                        "Locks at startup and after inactivity. Tunnels stay active.",
+                        12.,
+                        Weight::Regular,
+                        TEXT_3,
+                    ),
+                )
+                .on_hover_text(
+                    "The tray only offers Open and Quit. Requires the Waypoint polkit policy and a desktop authentication agent.",
+                );
             });
-            if self.choice != self.minutes
-                && Button::new("Verify and save")
-                    .busy(self.verification.busy())
-                    .show(ui)
-                    .clicked()
-            {
-                self.verify(Action::Set(self.choice));
-                ui.ctx().request_repaint();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!self.verification.busy(), |ui| {
+                    let options: Vec<(u8, String)> =
+                        CHOICES.iter().map(|&m| (m, interval(m).to_owned())).collect();
+                    crate::widgets::select(ui, "lock-minutes", &mut self.choice, &options);
+                });
+                if self.choice != self.minutes
+                    && Button::new("Verify and save")
+                        .size(Size::Small)
+                        .busy(self.verification.busy())
+                        .show(ui)
+                        .clicked()
+                {
+                    self.verify(Action::Set(self.choice));
+                    ui.ctx().request_repaint();
             }
-            if self.enabled() && Button::new("Lock now").show(ui).clicked() {
-                self.lock();
-                ui.ctx().request_repaint();
-            }
+                if self.enabled()
+                    && Button::new("Lock now").size(Size::Small).show(ui).clicked()
+                {
+                    self.lock();
+                    ui.ctx().request_repaint();
+                }
+            });
         });
-        description(
-            ui,
-            "Locks at startup and after inactivity. Tunnels stay active. The tray only offers Open and Quit.",
-        );
-        #[cfg(windows)]
-        description(ui, "Requires Windows Hello on Windows 11.");
-        #[cfg(not(windows))]
-        description(
-            ui,
-            "Requires the Waypoint polkit policy and a desktop authentication agent.",
-        );
         if let Some(error) = self.error {
             banner(ui, WARNING, error);
         }

@@ -954,7 +954,7 @@ fn preview(
             "Select a square for details. Start monitoring for live traffic and history."
         },
     );
-    ui.collapsing("Choose up to 16 interfaces to monitor", |ui| {
+    crate::widgets::collapsing(ui, "Choose up to 16 interfaces to monitor", |ui| {
         interface_picker(
             ui,
             state.ports.iter().map(|row| {

@@ -598,7 +598,7 @@ fn render(ui: &mut Ui, item: &Observation, previous: Option<&Observation>, revis
         }
     }
     if let Some(old) = previous {
-        ui.collapsing("What changed?", |ui| {
+        crate::widgets::collapsing(ui, "What changed?", |ui| {
             description(
                 ui,
                 &format!(
@@ -625,7 +625,7 @@ fn render(ui: &mut Ui, item: &Observation, previous: Option<&Observation>, revis
             }
         });
     }
-    ui.collapsing("Preview summary without identifying details", |ui| {
+    crate::widgets::collapsing(ui, "Preview summary without identifying details", |ui| {
         let summary = item.summary(revision);
         description(ui, &summary);
         if Button::new("Copy summary")

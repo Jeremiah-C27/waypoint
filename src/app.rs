@@ -2740,19 +2740,32 @@ impl Desktop {
             widgets::divider(ui);
             config::privacy::settings(ui);
             widgets::divider(ui);
-            ui.collapsing("Credential review reminder",|ui|{
-            let left=s.review_day.saturating_sub(Self::today());
-            ui.label(if s.review_day==0 {"Off".into()} else if left==0 {"Review due".into()}else{format!("Due in {left} days")});
-            ui.weak("Review saved logins in Switches, IPMI and VPN accounts. This local reminder never changes or expires a password.");
-            ui.horizontal_wrapped(|ui|{
-                for days in [30,60,90,0]{
-                    if ui.button(if days==0 {"Off".into()}else{format!("In {days} days")}).clicked(){
-                        s.review_day=if days==0 {0}else{Self::today()+days};
-                        changed=true;
+            widgets::collapsing(ui, "Credential review reminder", |ui| {
+                let left = s.review_day.saturating_sub(Self::today());
+                ui.label(if s.review_day == 0 {
+                    "Off".into()
+                } else if left == 0 {
+                    "Review due".into()
+                } else {
+                    format!("Due in {left} days")
+                });
+                ui.weak("Review saved logins in Switches, IPMI and VPN accounts. This local reminder never changes or expires a password.");
+                ui.horizontal_wrapped(|ui| {
+                    for days in [30, 60, 90, 0] {
+                        if ui
+                            .button(if days == 0 {
+                                "Off".into()
+                            } else {
+                                format!("In {days} days")
+                            })
+                            .clicked()
+                        {
+                            s.review_day = if days == 0 { 0 } else { Self::today() + days };
+                            changed = true;
+                        }
                     }
-                }
+                });
             });
-        });
         });
         ui.add_space(12.);
         card(ui, |ui| {
