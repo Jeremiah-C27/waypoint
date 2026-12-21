@@ -56,7 +56,7 @@ When cutting a release (`X.Y.Z`):
 
 ## UI & Documentation Guidelines
 
-- **Single unified header bar** on Windows (`.with_decorations(!cfg!(windows))` with integrated minimize/maximize/close buttons and draggable chrome).
-- **Compact, scannable layouts:** Prefer flat hairline-divided rows over bulky nested rounded boxes, keep related controls grouped inline (avoid stranding buttons across wide screens), cap wide list views comfortably (~`980px`), and indent expanded details under their parent row.
-- **Dark-theme contrast:** Keep borders, unchecked checkboxes, placeholders, and secondary text clearly legible (`BORDER` / `BORDER_STRONG`, `TEXT_2`, `TEXT_3`).
-- **Concise copy:** Keep hints to one short line with full security details in `.on_hover_text()`. Keep `GUIDE.md` concise and task-oriented—avoid walls of text.
+- **Information hierarchy & density:** Prefer flat, compact, hairline-divided rows over bulky nested rounded boxes. Indent expanded details under their parent row and keep wide list views comfortably bounded (~`980px`).
+- **Control grouping:** Keep related actions grouped near the controls they affect rather than stranding buttons on opposite edges of wide screens. Add filter bars and counts for lists that can grow large.
+- **Legibility & contrast:** Keep borders, unchecked checkboxes, placeholders, and secondary text clearly readable in dark theme (`BORDER` / `BORDER_STRONG`, `TEXT_2`, `TEXT_3`).
+- **Concise copy:** Show one short hint line inline with full details in `.on_hover_text()`. Keep `README.md` and `GUIDE.md` concise and task-oriented—avoid walls of text.
