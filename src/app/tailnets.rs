@@ -720,66 +720,81 @@ impl Panel {
         }
         let running = n.running();
         let mut edit = n.editor.take().unwrap_or_default();
-        let mut auto = p.auto;
-        ui.add_space(2.);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!pending, |ui| {
-                ui.checkbox(&mut auto, "Connect on startup");
-            });
-            if running {
-                let info =
-                    if !n.status.user.is_empty() && !n.status.user.eq_ignore_ascii_case(&p.name) {
-                        format!("Signed in as {}  ·  {}", n.status.user, n.status.network)
-                    } else {
-                        n.status.network.clone()
-                    };
-                if !info.is_empty() {
-                    ui.add_space(6.);
-                    label(ui, text(&info, 12., Weight::Regular, TEXT_2)).on_hover_text(&info);
+        let profile_name = p.name.clone();
+        let prev_auto = p.auto;
+        let mut auto = prev_auto;
+        let user = n.status.user.clone();
+        let network = n.status.network.clone();
+        let has_session = n.session.is_some();
+        let result = egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 0,
+                top: 2,
+                bottom: 4,
+            })
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(!pending, |ui| {
+                        ui.checkbox(&mut auto, "Connect on startup");
+                    });
+                    if running {
+                        let info = if !user.is_empty() && !user.eq_ignore_ascii_case(&profile_name)
+                        {
+                            format!("Signed in as {user}  ·  {network}")
+                        } else {
+                            network.clone()
+                        };
+                        if !info.is_empty() {
+                            ui.add_space(6.);
+                            label(ui, text(&info, 12., Weight::Regular, TEXT_2))
+                                .on_hover_text(&info);
+                        }
+                    } else if !has_session
+                        && Button::ghost("Remove")
+                            .size(Size::Small)
+                            .enabled(!self.removing.busy() && !pending)
+                            .show(ui)
+                            .clicked()
+                    {
+                        edit.confirm = true;
+                    }
+                });
+                ui.add_space(4.);
+                if edit.confirm && !has_session {
+                    description(
+                        ui,
+                        "Remove this local sign-in and saved IPs? The device stays registered in Tailscale.",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if Button::danger("Remove from Waypoint")
+                            .enabled(!self.removing.busy())
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.pending_removal = Some(id.clone());
+                            edit.confirm = false;
+                            let key = id.clone();
+                            self.removing
+                                .start(move || (key.clone(), session::forget(&key)));
+                        }
+                        if Button::ghost("Cancel").show(ui).clicked() {
+                            edit.confirm = false;
+                        }
+                    });
                 }
-            } else if n.session.is_none()
-                && Button::ghost("Remove")
-                    .size(Size::Small)
-                    .enabled(!self.removing.busy() && !pending)
-                    .show(ui)
-                    .clicked()
-            {
-                edit.confirm = true;
-            }
-        });
-        ui.add_space(4.);
-        if edit.confirm && n.session.is_none() {
-            description(
-                ui,
-                "Remove this local sign-in and saved IPs? The device stays registered in Tailscale.",
-            );
-            ui.horizontal_wrapped(|ui| {
-                if Button::danger("Remove from Waypoint")
-                    .enabled(!self.removing.busy())
-                    .show(ui)
-                    .clicked()
-                {
-                    self.pending_removal = Some(id.clone());
-                    edit.confirm = false;
-                    let key = id.clone();
-                    self.removing
-                        .start(move || (key.clone(), session::forget(&key)));
+                if auto != prev_auto {
+                    let mut rows = self.profiles.clone();
+                    rows[index].auto = auto;
+                    self.save(rows);
                 }
-                if Button::ghost("Cancel").show(ui).clicked() {
-                    edit.confirm = false;
+                if running {
+                    self.tools(ui, &id, &mut edit)
+                } else {
+                    None
                 }
-            });
-        }
-        if auto != p.auto {
-            let mut rows = self.profiles.clone();
-            rows[index].auto = auto;
-            self.save(rows);
-        }
-        let result = if running {
-            self.tools(ui, &id, &mut edit)
-        } else {
-            None
-        };
+            })
+            .inner;
         self.nodes.get_mut(&id).unwrap().editor = Some(edit);
         result
     }

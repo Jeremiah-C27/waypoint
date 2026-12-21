@@ -1,0 +1,5 @@
+Waypoint 0.3.32
+
+Single unified header bar on Windows (no double OS title bar) with draggable chrome, double-click maximize, and integrated minimize/maximize/close buttons.
+Stronger dark-theme contrast across secondary text, placeholders, checkboxes, and widget borders for much better readability.
+Indents expanded Tailscale account contents clearly under each account header and improves spacing in Saved hosts rows.

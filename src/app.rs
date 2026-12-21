@@ -1199,6 +1199,20 @@ impl Desktop {
 
     fn topbar(&mut self, ui: &mut Ui, v: &View) {
         let ctx = ui.ctx().clone();
+        let bar_rect = ui.max_rect();
+        if cfg!(windows) {
+            let drag = ui.interact(
+                bar_rect,
+                ui.id().with("titlebar-drag"),
+                Sense::click_and_drag(),
+            );
+            if drag.double_clicked() {
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+            } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+        }
         ui.horizontal_centered(|ui| {
             ui.add_space(20.);
             let crumbs = self.breadcrumb(v);
@@ -1256,6 +1270,41 @@ impl Desktop {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                #[cfg(windows)]
+                {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    let win_btn = |ui: &mut Ui, glyph: &str, hover_bg: Color32, tip: &str| {
+                        let (r, resp) = ui.allocate_exact_size(vec2(42., TOPBAR_H), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(r, 0, hover_bg);
+                        }
+                        let fg = if resp.hovered() { TEXT } else { TEXT_2 };
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            glyph,
+                            font(12., Weight::Regular),
+                            fg,
+                        );
+                        resp.on_hover_text(tip).clicked()
+                    };
+                    if win_btn(ui, "×", DANGER, "Close") {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    if win_btn(
+                        ui,
+                        if is_max { "❐" } else { "□" },
+                        HOVER,
+                        if is_max { "Restore" } else { "Maximize" },
+                    ) {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+                    }
+                    if win_btn(ui, "—", HOVER, "Minimize") {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    }
+                    ui.add_space(4.);
+                }
+                #[cfg(not(windows))]
                 ui.add_space(12.);
                 match self.page.clone() {
                     Page::Home | Page::Diagnostics => {

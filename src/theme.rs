@@ -23,15 +23,15 @@ pub const INPUT: Color32 = rgb(14, 15, 17);
 pub const HOVER: Color32 = white(10);
 pub const SELECTED: Color32 = white(18);
 pub const PRESSED: Color32 = white(24);
-pub const BORDER_SUBTLE: Color32 = white(15);
-pub const BORDER: Color32 = white(23);
-pub const BORDER_STRONG: Color32 = white(36);
-pub const GRID: Color32 = white(10);
+pub const BORDER_SUBTLE: Color32 = white(24);
+pub const BORDER: Color32 = white(42);
+pub const BORDER_STRONG: Color32 = white(68);
+pub const GRID: Color32 = white(14);
 
-pub const TEXT: Color32 = rgb(237, 238, 240);
-pub const TEXT_2: Color32 = rgb(161, 164, 173);
-pub const TEXT_3: Color32 = from_rgb(crate::icon::CHECKING);
-pub const TEXT_DISABLED: Color32 = rgb(75, 78, 86);
+pub const TEXT: Color32 = rgb(242, 243, 246);
+pub const TEXT_2: Color32 = rgb(188, 192, 202);
+pub const TEXT_3: Color32 = rgb(142, 147, 160);
+pub const TEXT_DISABLED: Color32 = rgb(112, 116, 128);
 
 pub const ACCENT: Color32 = from_rgb(crate::icon::ACCENT);
 pub const ACCENT_HOVER: Color32 = rgb(124, 120, 234);
@@ -188,10 +188,10 @@ pub fn install(ctx: &egui::Context) {
     v.selection.stroke = Stroke::new(1.0_f32, TEXT);
     v.text_cursor.stroke = Stroke::new(1.5_f32, ACCENT_TEXT);
     v.widgets.noninteractive = widget(SURFACE, BORDER_SUBTLE, TEXT_2);
-    v.widgets.inactive = widget(RAISED, BORDER, TEXT);
-    v.widgets.hovered = widget(ELEVATED, BORDER_STRONG, TEXT);
+    v.widgets.inactive = widget(RAISED, BORDER_STRONG, TEXT);
+    v.widgets.hovered = widget(ELEVATED, white(95), TEXT);
     v.widgets.active = widget(ELEVATED, ACCENT, TEXT);
-    v.widgets.open = widget(ELEVATED, BORDER_STRONG, TEXT);
+    v.widgets.open = widget(ELEVATED, white(95), TEXT);
     v.striped = false;
     v.indent_has_left_vline = false;
     ctx.set_visuals(v);

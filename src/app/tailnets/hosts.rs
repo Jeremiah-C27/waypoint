@@ -493,7 +493,7 @@ impl Panel {
             ui.push_id(ip, |ui| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        vec2(126., 28.),
+                        vec2(138., 28.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             label(ui, mono_text(ip.to_string(), 13., TEXT));
@@ -507,7 +507,7 @@ impl Panel {
                         vec2((ui.available_width() - 150.).max(80.), 28.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            label(ui, text(&detail, 12., Weight::Regular, TEXT_2))
+                            label(ui, text(&detail, 12.5, Weight::Regular, TEXT_2))
                                 .on_hover_text(detail);
                         },
                     );

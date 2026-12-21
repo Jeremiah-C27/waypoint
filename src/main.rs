@@ -38,6 +38,7 @@ fn main() -> eframe::Result<()> {
             viewport: ViewportBuilder::default()
                 .with_title("Waypoint")
                 .with_app_id("waypoint")
+                .with_decorations(!cfg!(windows))
                 .with_icon(IconData {
                     rgba: tray::app_icon(64, None),
                     width: 64,
