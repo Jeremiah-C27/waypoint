@@ -275,6 +275,7 @@ pub(super) struct Panel {
     nodes: HashMap<String, Node>,
     reveal: Option<String>,
     name: String,
+    query: String,
     error: String,
     invalid: bool,
     removing: Job<(String, Result<(), &'static str>)>,
@@ -704,8 +705,7 @@ impl Panel {
         let running = n.running();
         let mut edit = n.editor.take().unwrap_or_default();
         let mut auto = p.auto;
-        widgets::divider(ui);
-        ui.add_space(4.);
+        ui.add_space(2.);
         ui.horizontal(|ui| {
             if running {
                 let info =
@@ -880,14 +880,68 @@ impl Panel {
             return None;
         }
         let mut action = None;
+        let connected = self.connected();
+        let total = self.profiles.len();
+        if total >= 4 {
+            ui.horizontal(|ui| {
+                ui.add(crate::widgets::edit(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Filter accounts…")
+                        .desired_width(240.)
+                        .char_limit(64),
+                ));
+                if !self.query.is_empty()
+                    && Button::ghost("Clear").size(Size::Small).show(ui).clicked()
+                {
+                    self.query.clear();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    label(
+                        ui,
+                        text(
+                            format!("{connected} connected  ·  {total} accounts"),
+                            12.,
+                            Weight::Regular,
+                            TEXT_2,
+                        ),
+                    );
+                });
+            });
+            ui.add_space(6.);
+        }
+        let filter = self.query.trim().to_ascii_lowercase();
+        let mut shown = 0usize;
         for index in 0..self.profiles.len() {
-            let key = ui.make_persistent_id(("tailnet", &self.profiles[index].id));
-            if index > 0 {
-                ui.add_space(10.);
+            let p = &self.profiles[index];
+            let matches = filter.is_empty()
+                || p.name.to_ascii_lowercase().contains(&filter)
+                || self.nodes.get(&p.id).is_some_and(|n| {
+                    n.status.user.to_ascii_lowercase().contains(&filter)
+                        || n.status.network.to_ascii_lowercase().contains(&filter)
+                        || n.status.ip.to_ascii_lowercase().contains(&filter)
+                });
+            if !matches {
+                continue;
             }
-            if let Some(tool) = card(ui, |ui| ui.push_id(key, |ui| self.account(ui, index)).inner) {
+            let key = ui.make_persistent_id(("tailnet", &p.id));
+            let was_expanded = self.nodes.get(&p.id).is_some_and(|n| n.expanded);
+            if shown > 0 {
+                widgets::divider(ui);
+                if was_expanded {
+                    ui.add_space(4.);
+                }
+            }
+            shown += 1;
+            if let Some(tool) = ui.push_id(key, |ui| self.account(ui, index)).inner {
                 action = Some(tool);
             }
+            if was_expanded {
+                ui.add_space(8.);
+            }
+        }
+        if shown == 0 {
+            ui.add_space(8.);
+            description(ui, "No accounts match this filter.");
         }
         action
     }

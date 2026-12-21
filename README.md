@@ -9,12 +9,12 @@
 *Switches · 52 physical ports on a simulated switch. The amber dot on port 7 flags a change in its counters. Select the port to inspect its traffic.*
 
 > [!IMPORTANT]
-> **0.3.28** · Windows x64 and Linux x64. See [release checks](GUIDE.md#release-criteria) and [0.3.26 review notes](docs/0.3.26-review.md).
+> **0.3.29** · Windows x64 and Linux x64. See [release checks](GUIDE.md#release-criteria) and [0.3.26 review notes](docs/0.3.26-review.md).
 
 ## Quick start
 
 1. **On Windows, run Setup** to install or update your Start menu copy. Approve closing Waypoint when prompted. Builds before 0.3.19 need **Ctrl+Q** once. For portable builds, extract the complete package to a new folder and keep the helpers beside the app. Quit the old copy first on Linux.
-2. **Launch Waypoint.** On Windows, open `Waypoint.exe` from the Start menu (or `Waypoint-0.3.28.exe` for portable builds). On Linux, run `./waypoint` from the extracted folder in a graphical session. Check the [runtime requirements](GUIDE.md#runtime-dependencies) if it fails to open.
+2. **Launch Waypoint.** On Windows, open `Waypoint.exe` from the Start menu (or `Waypoint-0.3.29.exe` for portable builds). On Linux, run `./waypoint` from the extracted folder in a graphical session. Check the [runtime requirements](GUIDE.md#runtime-dependencies) if it fails to open.
 3. **Establish a baseline.** On **Home**, choose **Run checks**. Look at Internet, Gateway and Resolver separately. No VPN account or switch login is required.
 4. **Check a server.** Press **Ctrl+8**, enter a hostname or IP you manage and leave the port blank to inspect the route. Add the service port to test whether it accepts TCP connections.
 

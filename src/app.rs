@@ -2669,9 +2669,13 @@ impl Desktop {
             changed |= setting_row(
                 ui,
                 "Notifications",
-                "Alert when the internet drops or a VPN disconnects unexpectedly.",
+                if crate::app::lock::ui_locked() {
+                    "Suppressed while App Lock is enabled."
+                } else {
+                    "Alert when the internet drops or a VPN disconnects unexpectedly."
+                },
                 &mut s.notifications,
-                true,
+                !crate::app::lock::ui_locked(),
             );
         });
         ui.add_space(12.);

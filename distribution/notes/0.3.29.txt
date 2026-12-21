@@ -1,0 +1,6 @@
+Waypoint 0.3.29
+
+Compact flat Tailscale account rows with clean hairline dividers instead of bulky outer rounded boxes.
+Adds an account filter bar and connected count when 4+ accounts are configured so large account lists stay easy to scan.
+Keeps the unified header bar, right-aligned toolbar/host actions, and concise hints from 0.3.28.
+Clarifies in Settings when Notifications are suppressed by App Lock.
