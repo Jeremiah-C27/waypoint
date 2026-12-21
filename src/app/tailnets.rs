@@ -571,6 +571,22 @@ impl Panel {
     pub(super) fn connected(&self) -> usize {
         self.nodes.values().filter(|node| node.running()).count()
     }
+    pub(super) fn connected_summaries(&self) -> Vec<(String, String, String, Color32)> {
+        self.profiles
+            .iter()
+            .filter_map(|p| {
+                let n = self.nodes.get(&p.id)?;
+                n.session.as_ref()?;
+                let (state, color) = n.indicator();
+                let detail = if n.running() && !n.status.ip.is_empty() {
+                    format!("{}  ·  {state}", n.status.ip)
+                } else {
+                    state.to_owned()
+                };
+                Some((p.id.clone(), p.name.clone(), detail, color))
+            })
+            .collect()
+    }
 
     fn account(&mut self, ui: &mut Ui, index: usize) -> Option<(String, u16)> {
         let p = &self.profiles[index];

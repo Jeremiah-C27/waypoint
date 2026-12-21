@@ -1,0 +1,4 @@
+Waypoint 0.3.30
+
+Shows connected simultaneous Tailscale accounts (not just the system client) in the Home VPN card with one-click Open links.
+Includes the compact flat Tailscale account rows, account filter bar, unified header bar, and App Lock notification note from 0.3.28–0.3.29.

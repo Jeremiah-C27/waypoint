@@ -1784,17 +1784,76 @@ impl Desktop {
                 });
             });
             ui.add_space(6.);
+            let parallel_rows = self.tailnets.connected_summaries();
             if cfg!(windows) {
-                let account = v.tailscale.current().and_then(|s| {
+                let sys_account = v.tailscale.current().and_then(|s| {
                     s.selected()
-                        .map(|a| format!("Tailscale · {} · {}", a.name(), s.connection.label()))
+                        .map(|a| (a.name().to_owned(), s.connection.label()))
                 });
-                description(
-                    ui,
-                    account
-                        .as_deref()
-                        .unwrap_or("Open VPNs for Windows connections and Tailscale accounts."),
-                );
+                let mut shown = false;
+                if let Some((name, state)) = sys_account {
+                    shown = true;
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(10., 18.), Sense::hover());
+                        ui.painter().circle_filled(
+                            r.center(),
+                            3.5,
+                            if v.tailscale.connected() {
+                                SUCCESS
+                            } else {
+                                TEXT_3
+                            },
+                        );
+                        label(
+                            ui,
+                            text(format!("Tailscale · {name}"), 13., Weight::Medium, TEXT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            label(
+                                ui,
+                                text(
+                                    state,
+                                    12.,
+                                    Weight::Regular,
+                                    if v.tailscale.connected() {
+                                        SUCCESS
+                                    } else {
+                                        TEXT_2
+                                    },
+                                ),
+                            );
+                        });
+                    });
+                }
+                let mut open_id = None;
+                for (id, name, detail, color) in parallel_rows {
+                    if shown {
+                        widgets::divider(ui);
+                    }
+                    shown = true;
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(10., 18.), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.5, color);
+                        label(ui, text(&name, 13., Weight::Medium, TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if Button::ghost("Open").size(Size::Small).show(ui).clicked() {
+                                open_id = Some(id.clone());
+                            }
+                            label(ui, text(&detail, 12., Weight::Regular, color));
+                        });
+                    });
+                }
+                if let Some(id) = open_id {
+                    self.tailnets.parallel = true;
+                    self.tailnets.open_profile(&id);
+                    self.go(Page::Tailscale);
+                }
+                if !shown {
+                    description(
+                        ui,
+                        "Open VPNs for Windows connections and Tailscale accounts.",
+                    );
+                }
                 return;
             }
             let active: Vec<Site> = v.active().cloned().collect();
@@ -1833,6 +1892,29 @@ impl Desktop {
             } else {
                 for s in &active {
                     self.site_row(ui, v, s);
+                }
+            }
+            if !parallel_rows.is_empty() {
+                ui.add_space(6.);
+                let mut open_id = None;
+                for (id, name, detail, color) in parallel_rows {
+                    widgets::divider(ui);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(10., 18.), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.5, color);
+                        label(ui, text(&name, 13., Weight::Medium, TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if Button::ghost("Open").size(Size::Small).show(ui).clicked() {
+                                open_id = Some(id.clone());
+                            }
+                            label(ui, text(&detail, 12., Weight::Regular, color));
+                        });
+                    });
+                }
+                if let Some(id) = open_id {
+                    self.tailnets.parallel = true;
+                    self.tailnets.open_profile(&id);
+                    self.go(Page::Tailscale);
                 }
             }
         });
