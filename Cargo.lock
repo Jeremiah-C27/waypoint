@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "waypoint"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "aes-gcm",
  "astra-kms-core",

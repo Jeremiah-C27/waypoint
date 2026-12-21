@@ -1,0 +1,6 @@
+Waypoint 0.3.27
+
+Prevents monitor startup panics within 60 seconds of OS boot.
+Hardens keyring encryption startup, inventory lock retries, and single-instance update handoff (including elevated Windows copies).
+Fixes switch faceplate narrow-viewport panics, SNMP zero-index table walks, expired Undo side effects, and Linux bond member MAC restoration.
+Improves Tailscale RFC1918 peer handling, custom Tailscale interface detection, IPv6-disabled Linux Teleport hosts, and Windows installer cleanup.
