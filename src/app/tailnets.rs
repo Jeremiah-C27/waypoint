@@ -736,7 +736,7 @@ impl Panel {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled_ui(!pending, |ui| {
-                        ui.checkbox(&mut auto, "Connect on startup");
+                        widgets::checkbox(ui, &mut auto, "Connect on startup");
                     });
                     if running {
                         let info = if !user.is_empty() && !user.eq_ignore_ascii_case(&profile_name)

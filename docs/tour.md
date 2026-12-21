@@ -2,7 +2,7 @@
 
 [Quick start](../README.md) · [Operator guide](../GUIDE.md) · [Troubleshooting](troubleshooting.md)
 
-These screenshots show an earlier Waypoint Windows build running under Wine in an isolated lab (current version: **0.3.32**). The switch uses synthetic data. Offline indicators, missing adapters and empty account lists reflect the lab environment. Select any image for a larger view.
+These screenshots show an earlier Waypoint Windows build running under Wine in an isolated lab (current version: **0.3.33**). The switch uses synthetic data. Offline indicators, missing adapters and empty account lists reflect the lab environment. Select any image for a larger view.
 
 [Home](#home-and-search) · [VPNs](#vpn-access) · [Ethernet](#ethernet) · [Switches](#switches) · [IPMI](#ipmi) · [Wi-Fi](#wi-fi-and-monitoring) · [Diagnostics](#diagnostics-and-settings)
 

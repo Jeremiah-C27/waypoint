@@ -399,7 +399,13 @@ impl Panel {
                                 ui.push_id(ip, |ui| {
                                     ui.horizontal(|ui| {
                                         let mut selected = book.chosen.contains(&ip);
-                                        if ui.checkbox(&mut selected, ip.to_string()).changed() {
+                                        if crate::widgets::checkbox(
+                                            ui,
+                                            &mut selected,
+                                            &ip.to_string(),
+                                        )
+                                        .changed()
+                                        {
                                             if selected {
                                                 book.chosen.insert(ip);
                                             } else {
@@ -491,12 +497,19 @@ impl Panel {
                 widgets::divider(ui);
             }
             ui.push_id(ip, |ui| {
+                let row_rect =
+                    Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 32.));
+                if ui.rect_contains_pointer(row_rect) {
+                    ui.painter()
+                        .rect_filled(row_rect.expand2(vec2(4., 0.)), R_SM, HOVER);
+                }
                 ui.horizontal(|ui| {
+                    ui.set_min_height(32.);
                     ui.allocate_ui_with_layout(
                         vec2(138., 28.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            label(ui, mono_text(ip.to_string(), 13., TEXT));
+                            label(ui, mono_text(ip.to_string(), 12.5, TEXT));
                         },
                     );
                     let detail = matched.map_or_else(
@@ -534,7 +547,7 @@ impl Panel {
                             );
                         }
                     });
-                })
+                });
             });
         }
         if let Some(ip) = forget {

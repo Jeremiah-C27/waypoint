@@ -549,7 +549,7 @@ fn login_form(ui: &mut Ui, issue: Issue, password: &mut String, remember: &mut b
     let action = ui
         .horizontal_wrapped(|ui| {
             if !password.is_empty() {
-                ui.checkbox(remember, "Remember on this PC");
+                crate::widgets::checkbox(ui, remember, "Remember on this PC");
             }
             if Button::ghost(if password.is_empty() {
                 "Use saved"

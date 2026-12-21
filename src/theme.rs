@@ -14,24 +14,24 @@ pub const fn white(alpha: u8) -> Color32 {
     Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
 }
 
-pub const APP: Color32 = rgb(11, 12, 14);
-pub const SURFACE: Color32 = rgb(17, 18, 20);
-pub const RAISED: Color32 = rgb(23, 24, 27);
-pub const ELEVATED: Color32 = rgb(27, 28, 32);
-pub const INPUT: Color32 = rgb(14, 15, 17);
+pub const APP: Color32 = rgb(9, 9, 11);
+pub const SURFACE: Color32 = rgb(13, 13, 16);
+pub const RAISED: Color32 = rgb(19, 19, 22);
+pub const ELEVATED: Color32 = rgb(26, 26, 31);
+pub const INPUT: Color32 = rgb(12, 12, 15);
 
-pub const HOVER: Color32 = white(10);
-pub const SELECTED: Color32 = white(18);
-pub const PRESSED: Color32 = white(24);
-pub const BORDER_SUBTLE: Color32 = white(24);
-pub const BORDER: Color32 = white(42);
-pub const BORDER_STRONG: Color32 = white(68);
-pub const GRID: Color32 = white(14);
+pub const HOVER: Color32 = white(12);
+pub const SELECTED: Color32 = white(20);
+pub const PRESSED: Color32 = white(28);
+pub const BORDER_SUBTLE: Color32 = white(16);
+pub const BORDER: Color32 = white(26);
+pub const BORDER_STRONG: Color32 = white(46);
+pub const GRID: Color32 = white(12);
 
-pub const TEXT: Color32 = rgb(242, 243, 246);
-pub const TEXT_2: Color32 = rgb(188, 192, 202);
-pub const TEXT_3: Color32 = rgb(142, 147, 160);
-pub const TEXT_DISABLED: Color32 = rgb(112, 116, 128);
+pub const TEXT: Color32 = rgb(244, 244, 245);
+pub const TEXT_2: Color32 = rgb(174, 174, 182);
+pub const TEXT_3: Color32 = rgb(124, 124, 134);
+pub const TEXT_DISABLED: Color32 = rgb(88, 88, 98);
 
 pub const ACCENT: Color32 = from_rgb(crate::icon::ACCENT);
 pub const ACCENT_HOVER: Color32 = rgb(124, 120, 234);
@@ -48,10 +48,10 @@ pub const DANGER_HOVER: Color32 = rgb(238, 94, 99);
 pub const SERIES_DOWN: Color32 = rgb(142, 138, 247);
 pub const SERIES_UP: Color32 = rgb(78, 195, 207);
 
-pub const SIDEBAR_W: f32 = 240.;
+pub const SIDEBAR_W: f32 = 228.;
 pub const ROW_H: f32 = 28.;
-pub const TOPBAR_H: f32 = 48.;
-pub const STATUSBAR_H: f32 = 30.;
+pub const TOPBAR_H: f32 = 44.;
+pub const STATUSBAR_H: f32 = 28.;
 pub const CONTENT_MAX_W: f32 = 1440.;
 
 pub const R_SM: u8 = 4;
@@ -188,10 +188,10 @@ pub fn install(ctx: &egui::Context) {
     v.selection.stroke = Stroke::new(1.0_f32, TEXT);
     v.text_cursor.stroke = Stroke::new(1.5_f32, ACCENT_TEXT);
     v.widgets.noninteractive = widget(SURFACE, BORDER_SUBTLE, TEXT_2);
-    v.widgets.inactive = widget(RAISED, BORDER_STRONG, TEXT);
-    v.widgets.hovered = widget(ELEVATED, white(95), TEXT);
+    v.widgets.inactive = widget(RAISED, BORDER, TEXT);
+    v.widgets.hovered = widget(ELEVATED, BORDER_STRONG, TEXT);
     v.widgets.active = widget(ELEVATED, ACCENT, TEXT);
-    v.widgets.open = widget(ELEVATED, white(95), TEXT);
+    v.widgets.open = widget(ELEVATED, BORDER_STRONG, TEXT);
     v.striped = false;
     v.indent_has_left_vline = false;
     ctx.set_visuals(v);

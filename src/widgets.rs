@@ -440,9 +440,9 @@ impl<'a> Button<'a> {
                     if down {
                         PRESSED
                     } else if hot {
-                        HOVER
+                        white(14)
                     } else {
-                        white(5)
+                        white(7)
                     },
                     if hot { BORDER_STRONG } else { BORDER },
                     TEXT,
@@ -781,6 +781,72 @@ pub fn sidebar_heading(ui: &mut Ui, title: &str, trailing: Option<&str>) {
     ui.add_space(2.);
 }
 
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, label_text: &str) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        label_text.to_owned(),
+        font(12.5, Weight::Regular),
+        Color32::PLACEHOLDER,
+    );
+    let box_size = 14.;
+    let gap = 7.;
+    let total = vec2(box_size + gap + galley.size().x, 22.);
+    let (rect, mut resp) = ui.allocate_exact_size(total, Sense::click());
+    if resp.clicked() && ui.is_enabled() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    let val = *checked;
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), val, label_text)
+    });
+    if ui.is_rect_visible(rect) {
+        let dim = if ui.is_enabled() { 1. } else { 0.45 };
+        let hot = ui.is_enabled() && resp.hovered();
+        let bx = Rect::from_min_size(
+            pos2(rect.left(), rect.center().y - box_size * 0.5),
+            Vec2::splat(box_size),
+        );
+        let p = ui.painter();
+        if *checked {
+            p.rect_filled(bx, R_SM, ACCENT.gamma_multiply(dim));
+            icon(
+                ui,
+                bx.shrink(2.),
+                Icon::Check,
+                Color32::WHITE.gamma_multiply(dim),
+            );
+        } else {
+            p.rect_filled(
+                bx,
+                R_SM,
+                if hot { ELEVATED } else { INPUT }.gamma_multiply(dim),
+            );
+            p.rect_stroke(
+                bx,
+                R_SM,
+                Stroke::new(
+                    1.0_f32,
+                    if hot { white(95) } else { white(62) }.gamma_multiply(dim),
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        let fg = if *checked || hot { TEXT } else { TEXT_2 }.gamma_multiply(dim);
+        p.galley(
+            pos2(bx.right() + gap, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        if resp.has_focus() {
+            focus_ring(ui, bx, R_SM);
+        }
+    }
+    if ui.is_enabled() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(32., 18.), Sense::click());
     if resp.clicked() {
@@ -829,8 +895,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
                         font(12., Weight::Medium),
                         Color32::PLACEHOLDER,
                     );
-                    let width = (g.size().x + 20.).max(54.);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.), Sense::click());
+                    let width = (g.size().x + 18.).max(52.);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.), Sense::click());
                     resp.widget_info(|| {
                         WidgetInfo::selected(WidgetType::RadioButton, true, sel, *name)
                     });

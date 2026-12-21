@@ -1,0 +1,5 @@
+Waypoint 0.3.33
+
+Refined Linear/Cursor-inspired dark-theme palette with calmer hairline borders, crisper surface separation, and a tightened 44px header / 228px sidebar.
+Adds a custom high-contrast checkbox widget (replacing dim stock checkboxes) across Tailscale, Teleport, and Wi-Fi views.
+Polishes segmented controls, secondary buttons, and Saved hosts row hover/alignment.
