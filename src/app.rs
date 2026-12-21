@@ -1470,14 +1470,7 @@ impl Desktop {
             }
             if !v.link.device.is_empty() && ui.available_width() > 350. {
                 label(ui, text("·", 12., Weight::Regular, TEXT_3));
-                let width = (ui.available_width() - 245.).clamp(46., 260.);
-                ui.add_sized(
-                    [width, 18.],
-                    egui::Label::new(mono_text(&v.link.device, 11.5, TEXT_3))
-                        .truncate()
-                        .halign(Align::Min),
-                )
-                .on_hover_text(&v.link.device);
+                label(ui, mono_text(&v.link.device, 11.5, TEXT_3)).on_hover_text(&v.link.device);
             }
             if ui.available_width() > 270.
                 && let Some(c) = &v.checks

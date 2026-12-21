@@ -252,6 +252,7 @@ impl Panel {
         } else {
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("private-subnet")
+                    .icon(crate::widgets::dropdown_icon)
                     .width(250.)
                     .truncate()
                     .selected_text(if book.filter.is_empty() {

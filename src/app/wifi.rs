@@ -318,7 +318,7 @@ impl Panel {
         }
         if let Some(msg) = self.error {
             banner(ui, WARNING, msg);
-            if Button::ghost("Retry").size(Size::Small).show(ui).clicked() {
+            if Button::new("Retry").size(Size::Small).show(ui).clicked() {
                 self.next = None;
                 self.paused = false;
                 ui.ctx().request_repaint();

@@ -1137,6 +1137,7 @@ impl TeamingPage {
                             label(ui, text("Primary", 12., Weight::Medium, TEXT_2));
                             let current = d.options.primary.clone().unwrap_or_else(|| "Any".into());
                             egui::ComboBox::from_id_salt("team-primary")
+                    .icon(crate::widgets::dropdown_icon)
                                 .selected_text(current)
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut d.options.primary, None, "Any");

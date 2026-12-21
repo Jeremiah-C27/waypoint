@@ -358,6 +358,7 @@ impl View {
         };
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("vlan-filter")
+                .icon(crate::widgets::dropdown_icon)
                 .width(180.)
                 .selected_text(self.vlan_choice.map_or_else(|| "All VLANs".into(), caption))
                 .show_ui(ui, |ui| {

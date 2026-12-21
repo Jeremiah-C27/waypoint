@@ -1080,6 +1080,7 @@ impl Panel {
                     ui.add(crate::widgets::edit(input.desired_width(200.).char_limit(254)));
                     let before = edit.service;
                     egui::ComboBox::from_id_salt("tailnet-service")
+                    .icon(crate::widgets::dropdown_icon)
                         .width(96.)
                         .selected_text(SERVICES[before].0)
                         .show_ui(ui, |ui| {

@@ -252,6 +252,7 @@ impl Editor {
                 ui.add_space(6.);
                 label(ui, text("Load balancing", 12., Weight::Medium, TEXT_2));
                 egui::ComboBox::from_id_salt("lbfo-algorithm")
+                    .icon(crate::widgets::dropdown_icon)
                     .width(205.)
                     .selected_text(selected(ch.balance, ALGORITHMS))
                     .show_ui(ui, |ui| {

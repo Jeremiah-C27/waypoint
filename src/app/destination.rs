@@ -262,6 +262,7 @@ impl DestinationPage {
         }
         let mut selection = None;
         egui::ComboBox::from_id_salt("saved-target")
+            .icon(crate::widgets::dropdown_icon)
             .width(ui.available_width())
             .truncate()
             .selected_text("Load a saved destination…")
@@ -293,6 +294,7 @@ impl DestinationPage {
             |p| format!("{} · {} · {}", p.account, p.tailnet, p.id),
         );
         egui::ComboBox::from_id_salt("required-tailnet")
+            .icon(crate::widgets::dropdown_icon)
             .width(width)
             .truncate()
             .selected_text(selected)

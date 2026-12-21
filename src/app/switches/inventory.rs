@@ -320,6 +320,7 @@ impl Picker {
                 sites.get(id).map_or("Site unavailable", |s| &s.name)
             });
             egui::ComboBox::from_id_salt("unifi-inventory-site")
+                .icon(crate::widgets::dropdown_icon)
                 .width(186.)
                 .truncate()
                 .selected_text(selected)
@@ -339,6 +340,7 @@ impl Picker {
                     }
                 });
             egui::ComboBox::from_id_salt("device-kind")
+                .icon(crate::widgets::dropdown_icon)
                 .selected_text(self.kind.map_or("All devices", DeviceKind::label))
                 .show_ui(ui, |ui| {
                     changed |= ui
@@ -441,7 +443,8 @@ impl Picker {
                             description(ui, "No private IP");
                             let options=|| self.imported.rows().iter().filter(|r|r.site==d.site && r.host==d.host && r.kind==d.kind && r.mac.is_none() && r.id.starts_with("table-"));
                             if allowed && ready && !dir.busy && options().next().is_some() {
-                                egui::ComboBox::from_id_salt("match-ip").selected_text("Match IP").show_ui(ui, |ui|{
+                                egui::ComboBox::from_id_salt("match-ip")
+                    .icon(crate::widgets::dropdown_icon).selected_text("Match IP").show_ui(ui, |ui|{
                                     for r in options() {
                                         if let Some(ip)=r.address && ui.selectable_label(false,format!("{ip} · {}",r.model)).clicked(){
                                             link=Some(((*d).clone(),ip));

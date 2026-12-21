@@ -229,6 +229,7 @@ impl Workspace {
         let old = b.active;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("client-site")
+                .icon(crate::widgets::dropdown_icon)
                 .width(185.)
                 .selected_text(site_name(&b.sites[old], old))
                 .show_ui(ui, |ui| {
@@ -404,6 +405,7 @@ impl Workspace {
                         if !s.history.is_empty() {
                             widgets::divider(ui);
                             egui::ComboBox::from_id_salt("previous-visit")
+                                .icon(crate::widgets::dropdown_icon)
                                 .selected_text(format!(
                                     "Compare with {}",
                                     s.history[self.selected].when

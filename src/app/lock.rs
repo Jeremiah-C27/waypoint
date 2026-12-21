@@ -230,6 +230,7 @@ impl Panel {
             ui.label("App lock");
             ui.add_enabled_ui(!self.verification.busy(), |ui| {
                 egui::ComboBox::from_id_salt("lock-minutes")
+                    .icon(crate::widgets::dropdown_icon)
                     .selected_text(interval(self.choice))
                     .show_ui(ui, |ui| {
                         for m in CHOICES {

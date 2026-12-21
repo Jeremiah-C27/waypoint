@@ -387,6 +387,7 @@ impl Devices {
         if dir.active.is_none() {
             let mut next = self.selected.clone();
             egui::ComboBox::from_id_salt("device-import-site")
+                .icon(crate::widgets::dropdown_icon)
                 .width(260.)
                 .truncate()
                 .selected_text(

@@ -76,6 +76,7 @@ impl Draft {
         ui.add_space(6.);
         note(ui, "Parent interface");
         egui::ComboBox::from_id_salt("vlan-parent")
+            .icon(crate::widgets::dropdown_icon)
             .width(246.)
             .selected_text(
                 self.parent

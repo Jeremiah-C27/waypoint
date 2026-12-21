@@ -847,6 +847,38 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label_text: &str) -> Response {
     resp
 }
 
+pub fn dropdown_icon(
+    ui: &Ui,
+    rect: Rect,
+    visuals: &egui::style::WidgetVisuals,
+    is_open: bool,
+    _above_or_below: egui::AboveOrBelow,
+) {
+    let color = if is_open {
+        TEXT
+    } else {
+        visuals.fg_stroke.color.linear_multiply(0.75)
+    };
+    let s = 11.;
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let pts = if is_open {
+        vec![
+            pos2(cx - s * 0.34, cy + s * 0.16),
+            pos2(cx, cy - s * 0.18),
+            pos2(cx + s * 0.34, cy + s * 0.16),
+        ]
+    } else {
+        vec![
+            pos2(cx - s * 0.34, cy - s * 0.16),
+            pos2(cx, cy + s * 0.18),
+            pos2(cx + s * 0.34, cy - s * 0.16),
+        ]
+    };
+    ui.painter()
+        .add(Shape::line(pts, Stroke::new(1.35_f32, color)));
+}
+
 pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(32., 18.), Sense::click());
     if resp.clicked() {
