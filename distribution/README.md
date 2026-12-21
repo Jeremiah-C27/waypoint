@@ -14,11 +14,11 @@ From the checkout containing the release scripts, choose the source directory an
 
 ```bash
 unset WAYPOINT_RELEASE_URL
-distribution/build.sh . target/build-0.3.1 --windows
-distribution/stage-local.sh target/build-0.3.1 target/site-0.3.1
+distribution/build.sh . target/build-0.3.32 --windows
+distribution/stage-local.sh target/build-0.3.32 target/site-0.3.32
 ```
 
-Open `target/site-0.3.1/index.html` to inspect the result. The direct installers are usable locally. The bootstrap URL is intentionally reserved under .invalid. Local staging creates a temporary 30-day test key and deletes its secret afterwards. Do not reuse this key for production. The Windows setup is unsigned. Linux packages built on this VM require glibc 2.39 or newer. The tested installation target is Ubuntu 24.04 x86-64.
+Open `target/site-0.3.32/index.html` to inspect the result. The direct installers are usable locally. The bootstrap URL is intentionally reserved under .invalid. Local staging creates a temporary 30-day test key and deletes its secret afterwards. Do not reuse this key for production. The Windows setup is unsigned. Linux packages built on this VM require glibc 2.39 or newer. The tested installation target is Ubuntu 24.04 x86-64.
 
 Builds exclude the development vault with `--no-default-features`. The newer builder creates the matching Go helpers before compiling the desktop and checks their embedded hashes. Keep packaged binaries unchanged. The package installs a launcher and preserves the helper locations. The desktop uses the system keyring for supported features. MIT applies to Waypoint code. Third-party files keep their own terms, including Wintun and the vendored libraries.
 

@@ -9,7 +9,7 @@
 *Switches · 52 physical ports on a simulated switch. The amber dot on port 7 flags a change in its counters. Select the port to inspect its traffic.*
 
 > [!IMPORTANT]
-> **0.3.32** · Windows x64 and Linux x64. See [release checks](GUIDE.md#release-criteria) and [0.3.26 review notes](docs/0.3.26-review.md).
+> **0.3.32** · Windows x64 and Linux x64. See [release notes](distribution/notes/0.3.32.txt), [release checks](GUIDE.md#release-criteria) and [0.3.26 review notes](docs/0.3.26-review.md).
 
 ## Quick start
 

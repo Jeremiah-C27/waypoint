@@ -1,5 +1,8 @@
 # Waypoint 0.2.23 release review
 
+> [!NOTE]
+> Historical review for `0.2.23`. Current release is **`0.3.32`** — see [distribution/notes/0.3.32.txt](distribution/notes/0.3.32.txt) and [docs/0.3.26-review.md](docs/0.3.26-review.md).
+
 **Recommendation — controlled testing.** Keep Windows host routing experimental. The build is unsigned. A successful test against a simulated Proxmox port or a Windows GUI running under Wine does not establish native Wintun operation.
 
 ## Routing findings

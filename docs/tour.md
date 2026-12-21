@@ -2,7 +2,7 @@
 
 [Quick start](../README.md) · [Operator guide](../GUIDE.md) · [Troubleshooting](troubleshooting.md)
 
-These screenshots show the Windows 0.3.12 preview running under Wine in an isolated lab. The switch uses synthetic data. Offline indicators, missing adapters and empty account lists reflect the lab environment. Select any image for a larger view.
+These screenshots show an earlier Waypoint Windows build running under Wine in an isolated lab (current version: **0.3.32**). The switch uses synthetic data. Offline indicators, missing adapters and empty account lists reflect the lab environment. Select any image for a larger view.
 
 [Home](#home-and-search) · [VPNs](#vpn-access) · [Ethernet](#ethernet) · [Switches](#switches) · [IPMI](#ipmi) · [Wi-Fi](#wi-fi-and-monitoring) · [Diagnostics](#diagnostics-and-settings)
 
@@ -26,9 +26,9 @@ Press **Ctrl+K**, type part of a command and press **Enter**. Use **Esc** to ret
 
 ![Simultaneous accounts with an account label field and Add account button](images/parallel.png)
 
-**UniFi Teleport** offers experimental Direct sign-in or a WiFiman handoff. After signing in, review the site and the private networks you intend to reach. Check for local subnet overlap before connecting.
+**UniFi Teleport** supports Direct sign-in via your UI Account or a Teleport invitation link. After signing in, review the site and the private networks you intend to reach. Check for local subnet overlap before connecting.
 
-![UniFi Teleport with Direct selected and WiFiman available](images/teleport.png)
+![UniFi Teleport Direct sign-in view](images/teleport.png)
 
 [VPN profiles](../GUIDE.md#vpns) · [Tailscale routing](../GUIDE.md#proxmox-and-routed-hosts) · [UniFi discovery](../GUIDE.md#finding-all-your-sites-and-switches)
 
