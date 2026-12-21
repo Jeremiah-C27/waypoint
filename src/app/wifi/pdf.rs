@@ -238,7 +238,8 @@ mod tests {
             vec![],
         );
         let s = String::from_utf8(pdf).unwrap();
-        assert!(s.contains("A\\(B\\)\\\\?"));
+        assert!(s.contains("A\\(B\\)\\\\ "));
+        assert!(s.contains("bad?\\(x\\)"));
         assert!(!s.contains('\u{fffd}'));
     }
     #[test]

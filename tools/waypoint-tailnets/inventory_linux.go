@@ -128,7 +128,7 @@ func share(client, network string) error {
 	}
 	cfg := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
 		var bindErr error
-		if err := raw.Control(func(fd uintptr) { bindErr = unix.BindToDevice(int(fd), tsIface.Name) }); err != nil {
+		if err := raw.Control(func(fd uintptr) { bindErr = unix.BindToDevice(int(fd), tsIface) }); err != nil {
 			return err
 		}
 		return bindErr
