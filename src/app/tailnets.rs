@@ -722,7 +722,10 @@ impl Panel {
         let mut edit = n.editor.take().unwrap_or_default();
         let mut auto = p.auto;
         ui.add_space(2.);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!pending, |ui| {
+                ui.checkbox(&mut auto, "Connect on startup");
+            });
             if running {
                 let info =
                     if !n.status.user.is_empty() && !n.status.user.eq_ignore_ascii_case(&p.name) {
@@ -731,24 +734,18 @@ impl Panel {
                         n.status.network.clone()
                     };
                 if !info.is_empty() {
+                    ui.add_space(6.);
                     label(ui, text(&info, 12., Weight::Regular, TEXT_2)).on_hover_text(&info);
                 }
+            } else if n.session.is_none()
+                && Button::ghost("Remove")
+                    .size(Size::Small)
+                    .enabled(!self.removing.busy() && !pending)
+                    .show(ui)
+                    .clicked()
+            {
+                edit.confirm = true;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(!pending, |ui| {
-                    ui.checkbox(&mut auto, "Connect on startup");
-                });
-                if !running
-                    && n.session.is_none()
-                    && Button::ghost("Remove")
-                        .size(Size::Small)
-                        .enabled(!self.removing.busy() && !pending)
-                        .show(ui)
-                        .clicked()
-                {
-                    edit.confirm = true;
-                }
-            });
         });
         ui.add_space(4.);
         if edit.confirm && n.session.is_none() {
@@ -892,6 +889,7 @@ impl Panel {
         if !self.error.is_empty() {
             banner(ui, WARNING, &self.error);
         }
+        ui.set_max_width(ui.available_width().min(980.));
         if self.profiles.is_empty() {
             return None;
         }
@@ -962,7 +960,7 @@ impl Panel {
         action
     }
     fn tools(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<(String, u16)> {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if widgets::segmented(
                 ui,
                 &mut edit.mode,
@@ -974,30 +972,31 @@ impl Panel {
             ) {
                 edit.route_confirm = None;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if edit.mode == ViewMode::Routes
-                    && Button::new(if edit.book.open {
-                        "Close import"
-                    } else {
-                        "Import IPs"
-                    })
-                    .size(Size::Small)
-                    .show(ui)
-                    .clicked()
+            if edit.mode == ViewMode::Routes {
+                ui.add_space(6.);
+                if Button::new(if edit.book.open {
+                    "Close import"
+                } else {
+                    "Import IPs"
+                })
+                .size(Size::Small)
+                .show(ui)
+                .clicked()
                 {
                     edit.book.open = !edit.book.open;
                 }
-                if edit.mode == ViewMode::Peers {
-                    ui.add(crate::widgets::edit(
-                        egui::TextEdit::singleline(&mut edit.search)
-                            .hint_text("Filter devices and routes")
-                            .desired_width(245.)
-                            .char_limit(160),
-                    ));
-                }
-            });
+            }
+            if edit.mode == ViewMode::Peers {
+                ui.add_space(6.);
+                ui.add(crate::widgets::edit(
+                    egui::TextEdit::singleline(&mut edit.search)
+                        .hint_text("Filter devices and routes")
+                        .desired_width(245.)
+                        .char_limit(160),
+                ));
+            }
         });
-        ui.add_space(8.);
+        ui.add_space(6.);
         match edit.mode {
             ViewMode::Peers => {
                 self.devices(ui, id, edit);
@@ -1036,49 +1035,6 @@ impl Panel {
                 && let Some(n) = self.nodes.get_mut(&p.id)
                 && n.running()
             {
-                ui.horizontal_wrapped(|ui| {
-                    let input = egui::TextEdit::singleline(&mut edit.target)
-                        .hint_text("Private IP or peer name");
-                    ui.add(crate::widgets::edit(input.desired_width(208.).char_limit(254)));
-                    let before = edit.service;
-                    egui::ComboBox::from_id_salt("tailnet-service")
-                        .width(96.)
-                        .selected_text(SERVICES[before].0)
-                        .show_ui(ui, |ui| {
-                            for (idx, (s, _)) in SERVICES.iter().enumerate() {
-                                ui.selectable_value(&mut edit.service, idx, *s);
-                            }
-                        });
-                    if before != edit.service {
-                        edit.port = SERVICES[edit.service].1;
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut edit.port)
-                            .range(1..=65535)
-                            .prefix("Port "),
-                    );
-                    if Button::primary("Create shortcut")
-                        .tooltip(
-                            "Other programs on this computer can use the shortcut until closed.",
-                        )
-                        .enabled(hosts::can_open(
-                            &n.status,
-                            edit.target.trim(),
-                            &edit.book.filter,
-                        ))
-                        .show(ui)
-                        .clicked()
-                    {
-                        let service = SERVICES[edit.service].0;
-                        let target = edit.target.trim();
-                        let route = target.parse().ok().and_then(|ip| hosts::binding(&n.status, ip));
-                        let subnet = route.map(|(cidr, _)| cidr);
-                        let router = route.map(|(_, peer)| &peer.router_id);
-                        n.send(
-                            json!({"op":"open","target":target,"service":service,"port":edit.port,"subnet":subnet,"routerID":router}),
-                        );
-                    }
-                });
                 let host = edit
                     .target
                     .trim()
@@ -1103,52 +1059,87 @@ impl Panel {
                 {
                     edit.route_confirm = None;
                 }
-                ui.add_space(4.);
-                ui.horizontal(|ui| {
-                    if let Some(ip) = host {
-                        if let Some((cidr, router)) = hosts::route(&n.status, ip) {
-                            let route_text = format!("{cidr}  ·  {router}");
-                            label(ui, text(&route_text, 12., Weight::Medium, TEXT_2))
-                                .on_hover_text(&route_text);
-                        }
-                    } else if !can_open && !edit.target.trim().is_empty() {
-                        description(ui, "No available route or online peer matches this target.");
+                ui.horizontal_wrapped(|ui| {
+                    let input = egui::TextEdit::singleline(&mut edit.target)
+                        .hint_text("Private IP or peer name");
+                    ui.add(crate::widgets::edit(input.desired_width(200.).char_limit(254)));
+                    let before = edit.service;
+                    egui::ComboBox::from_id_salt("tailnet-service")
+                        .width(96.)
+                        .selected_text(SERVICES[before].0)
+                        .show_ui(ui, |ui| {
+                            for (idx, (s, _)) in SERVICES.iter().enumerate() {
+                                ui.selectable_value(&mut edit.service, idx, *s);
+                            }
+                        });
+                    if before != edit.service {
+                        edit.port = SERVICES[edit.service].1;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if cfg!(windows)
-                            && Button::new("Route in Windows")
-                                .size(Size::Small)
-                                .enabled(host.is_some())
-                                .show(ui)
-                                .clicked()
-                            && let Some(ip) = host
-                            && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
-                        {
-                            edit.route_confirm =
-                                Some((peer.router_id.clone(), ip, subnet.to_owned()));
+                    ui.add(
+                        egui::DragValue::new(&mut edit.port)
+                            .range(1..=65535)
+                            .prefix("Port "),
+                    );
+                    if Button::primary("Create shortcut")
+                        .tooltip(
+                            "Other programs on this computer can use the shortcut until closed.",
+                        )
+                        .enabled(can_open)
+                        .show(ui)
+                        .clicked()
+                    {
+                        let service = SERVICES[edit.service].0;
+                        let target = edit.target.trim();
+                        let route = target.parse().ok().and_then(|ip| hosts::binding(&n.status, ip));
+                        let subnet = route.map(|(cidr, _)| cidr);
+                        let router = route.map(|(_, peer)| &peer.router_id);
+                        n.send(
+                            json!({"op":"open","target":target,"service":service,"port":edit.port,"subnet":subnet,"routerID":router}),
+                        );
+                    }
+                    if let Some(ip) = host
+                        && !p.hosts.contains(&ip)
+                        && Button::new("Save IP").size(Size::Small).show(ui).clicked()
+                    {
+                        edit.book.save = Some(ip);
+                    }
+                    if Button::new("Ping")
+                        .size(Size::Small)
+                        .enabled(host.is_some())
+                        .tooltip("Ping selected host")
+                        .show(ui)
+                        .clicked()
+                        && let Some(ip) = host
+                        && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
+                    {
+                        let ip = ip.to_string();
+                        if n.start_ping(&ip,json!({"op":"icmp","target":ip,"subnet":subnet,"routerID":peer.router_id})) {
+                            edit.mode = ViewMode::Traffic;
+                            edit.route_confirm = None;
                         }
-                        if Button::new("Ping host")
+                    }
+                    if cfg!(windows)
+                        && Button::new("Route in Windows")
                             .size(Size::Small)
                             .enabled(host.is_some())
                             .show(ui)
                             .clicked()
-                            && let Some(ip) = host
-                            && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
-                        {
-                            let ip = ip.to_string();
-                            if n.start_ping(&ip,json!({"op":"icmp","target":ip,"subnet":subnet,"routerID":peer.router_id})) {
-                                edit.mode = ViewMode::Traffic;
-                                edit.route_confirm = None;
-                            }
-                        }
-                        if let Some(ip) = host
-                            && !p.hosts.contains(&ip)
-                            && Button::new("Save IP").size(Size::Small).show(ui).clicked()
-                        {
-                            edit.book.save = Some(ip);
-                        }
-                    });
+                        && let Some(ip) = host
+                        && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
+                    {
+                        edit.route_confirm =
+                            Some((peer.router_id.clone(), ip, subnet.to_owned()));
+                    }
                 });
+                if let Some(ip) = host {
+                    if let Some((cidr, router)) = hosts::route(&n.status, ip) {
+                        let route_text = format!("{cidr}  ·  {router}");
+                        label(ui, text(&route_text, 12., Weight::Medium, TEXT_2))
+                            .on_hover_text(&route_text);
+                    }
+                } else if !can_open && !edit.target.trim().is_empty() {
+                    description(ui, "No available route or online peer matches this target.");
+                }
                 if let Some((router, ip, subnet)) = edit.route_confirm.clone() {
                     let warning = format!(
                         "Route {ip}/32 through {} for all programs on this PC? Requires administrator access. TCP and ping only. Other protocols to this IP will be unavailable until you remove the route.",

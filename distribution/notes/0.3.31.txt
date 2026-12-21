@@ -1,0 +1,5 @@
+Waypoint 0.3.31
+
+Tighter, better-organized Tailscale layout with a comfortable 980px max width on wide monitors.
+Groups related controls together inline instead of spreading them across opposite edges: Connect on startup next to the tailnet domain, Import IPs next to the tabs, and Save IP / Ping / Route in Windows right beside Create shortcut.
+Includes the Home VPN card fix (showing connected simultaneous Tailscale accounts) and compact flat rows with account filtering from 0.3.29–0.3.30.
