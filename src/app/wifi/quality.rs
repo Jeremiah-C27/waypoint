@@ -179,8 +179,9 @@ impl Quality {
                 .fold((0f64, 0usize), |(sum, n), v| (sum + v as f64, n + 1));
             if n > 0 {
                 rows.push(format!(
-                    "{label} mean {:.1} {unit} ({n} readings)",
-                    sum / n as f64
+                    "{label} mean {:.1} {unit} ({n} {})",
+                    sum / n as f64,
+                    if n == 1 { "reading" } else { "readings" }
                 ));
             }
         }
@@ -206,7 +207,10 @@ impl Quality {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_sized([80., 18.], egui::Label::new(name));
                     ui.strong(ms((n > 0).then(|| sum / n as f32)));
-                    description(ui, &format!("{n} readings"));
+                    description(
+                        ui,
+                        &format!("{n} {}", if n == 1 { "reading" } else { "readings" }),
+                    );
                 });
             }
             widgets::divider(ui);
@@ -229,7 +233,7 @@ impl Quality {
                 description(ui, "Waiting for signal history");
             }
             if changes > 0 {
-                ui.collapsing("Roaming history", |ui| {
+                widgets::collapsing(ui, "Roaming history", |ui| {
                     for p in points.iter().rev().filter(|p| p.changed_ap) {
                         description(
                             ui,
@@ -293,6 +297,8 @@ impl Quality {
                         TEXT_2
                     } else if good == attempted {
                         SUCCESS
+                    } else if good == 0 {
+                        DANGER
                     } else {
                         WARNING
                     },
@@ -573,7 +579,7 @@ mod tests {
         assert!(
             q.summary()
                 .iter()
-                .any(|r| r.contains("mean 2.0 ms (1 readings)"))
+                .any(|r| r.contains("mean 2.0 ms (1 reading)"))
         );
         assert!(!q.summary().join(" ").contains("Ethernet"));
         q.record(t + WINDOW + Duration::from_secs(2), &link, None, &points);

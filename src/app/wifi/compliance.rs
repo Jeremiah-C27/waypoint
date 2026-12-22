@@ -203,12 +203,12 @@ impl Compliance {
                     description(ui, remedy);
                 }
                 if self.checks[i].is_some() {
-                    ui.add(
+                    ui.add(crate::widgets::edit(
                         egui::TextEdit::singleline(&mut self.evidence[i])
                             .char_limit(192)
                             .hint_text("Evidence reference")
                             .desired_width(f32::INFINITY),
-                    );
+                    ));
                 }
             });
         }
@@ -229,18 +229,35 @@ impl Compliance {
         {
             self.baseline = Some(self.checks);
         }
-        ui.collapsing("Import policy results",|ui|{
-        description(ui,"Paste policy results or normalized settings. Replaces all results and evidence.");
-        ui.monospace(r#"{"wpa":true,"pmf":true,"guest":true,"vlan":true,"cert":true,"firmware":true}"#);
-        if ui.button("Copy settings template").clicked(){ui.ctx().copy_text(r#"{"encryption":null,"management_frames":null,"guest_lan_blocked":null,"guest_peers_isolated":null,"vlan_ids":null,"validate_ca":null,"validate_server_name":null,"supported_release":null,"updates_reviewed":null}"#.into());}
-        description(ui,"Use wpa3 or wpa2-aes, required or optional, and [SSID, AP, port] VLAN IDs. Leave unknowns null.");
-        ui.add(egui::TextEdit::multiline(&mut self.import).char_limit(1024).desired_rows(2));
-        if ui.button("Apply results").clicked(){
-            let raw=zeroize::Zeroizing::new(std::mem::take(&mut self.import));
-            self.message=match import_policy(self,&raw){Ok(n)=>format!("Imported {n} controls"),Err(())=>"Check field names and values".into()};
-        }
-        description(ui,&self.message);
-    });
+        crate::widgets::collapsing(ui, "Import policy results", |ui| {
+            description(
+                ui,
+                "Paste policy results or normalized settings. Replaces all results and evidence.",
+            );
+            ui.monospace(
+                r#"{"wpa":true,"pmf":true,"guest":true,"vlan":true,"cert":true,"firmware":true}"#,
+            );
+            if ui.button("Copy settings template").clicked() {
+                ui.ctx().copy_text(r#"{"encryption":null,"management_frames":null,"guest_lan_blocked":null,"guest_peers_isolated":null,"vlan_ids":null,"validate_ca":null,"validate_server_name":null,"supported_release":null,"updates_reviewed":null}"#.into());
+            }
+            description(
+                ui,
+                "Use wpa3 or wpa2-aes, required or optional, and [SSID, AP, port] VLAN IDs. Leave unknowns null.",
+            );
+            ui.add(crate::widgets::edit(
+                egui::TextEdit::multiline(&mut self.import)
+                    .char_limit(1024)
+                    .desired_rows(2),
+            ));
+            if ui.button("Apply results").clicked() {
+                let raw = zeroize::Zeroizing::new(std::mem::take(&mut self.import));
+                self.message = match import_policy(self, &raw) {
+                    Ok(n) => format!("Imported {n} controls"),
+                    Err(()) => "Check field names and values".into(),
+                };
+            }
+            description(ui, &self.message);
+        });
     }
     pub(super) fn summary(&self) -> Vec<String> {
         let mut rows = vec![self.score()];

@@ -225,7 +225,7 @@ impl Alerts {
             description(ui, "Connect a verified device to customize alerts.");
             return;
         }
-        ui.collapsing("Device name and alerts", |ui| {
+        crate::widgets::collapsing(ui, "Device name and alerts", |ui| {
             let p = &mut self.draft;
             ui.add(widgets::edit(
                 egui::TextEdit::singleline(&mut p.name)
@@ -234,7 +234,8 @@ impl Alerts {
                     .char_limit(48),
             ));
             #[cfg(windows)]
-            ui.checkbox(
+            crate::widgets::checkbox(
+                ui,
                 &mut p.reconnect,
                 "Reconnect using saved password on USB return",
             );
