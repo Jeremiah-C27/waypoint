@@ -33,10 +33,25 @@ struct Preview {
     closed: bool,
 }
 
-fn serve(shared: &Mutex<Preview>) -> io::Result<()> {
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    while let Some(request) = frame(&mut input)? {
+fn serve(
+    shared: &Mutex<Preview>,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let result = exchange(shared, &mut input, &mut output);
+    if let Ok(mut p) = shared.lock() {
+        p.session.revoke();
+        p.closed = true;
+    }
+    result
+}
+
+fn exchange(
+    shared: &Mutex<Preview>,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    while let Some(request) = frame(input)? {
         let mut preview = shared.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
         let pairing = matches!(request, Request::Pair { .. });
         let reply = preview.session.handle(request, Instant::now());
@@ -149,11 +164,7 @@ fn main() -> eframe::Result<()> {
     }));
     let worker = Arc::clone(&shared);
     std::thread::spawn(move || {
-        let _ = serve(&worker);
-        if let Ok(mut p) = worker.lock() {
-            p.session.revoke();
-            p.closed = true;
-        }
+        let _ = serve(&worker, io::stdin().lock(), io::stdout().lock());
     });
     eframe::run_native(
         "Waypoint diagnostic preview",

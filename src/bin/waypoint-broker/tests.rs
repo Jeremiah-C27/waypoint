@@ -1,6 +1,32 @@
 use super::{frame, session::*};
 use std::time::{Duration, Instant};
 
+#[test]
+fn disconnect_revokes_and_only_allowlisted_results_leave_the_broker() {
+    let now = Instant::now();
+    let mut session = pending(now);
+    session.decide(true, now);
+    let shared = std::sync::Mutex::new(super::Preview {
+        session,
+        code: "00000000".into(),
+        entered: String::new(),
+        closed: false,
+    });
+    let mut output = Vec::new();
+    let input=b"{\"op\":\"read\",\"scope\":{\"site\":\"fixture_north\",\"check\":\"service_health\",\"conversation\":1}}\n";
+    super::serve(&shared, input.as_slice(), &mut output).unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(response.as_object().unwrap().len(), 5);
+    assert_eq!(response["synthetic"], true);
+    assert_eq!(response["health"], "healthy");
+    assert_eq!(response["state"], "active");
+    assert_eq!(response["version"], 1);
+    assert!(response["seconds_left"].as_u64().unwrap() <= 900);
+    let p = shared.into_inner().unwrap();
+    assert!(p.closed);
+    assert_eq!(p.session.state, State::Revoked);
+}
+
 const NORTH: Scope = Scope {
     site: Site::FixtureNorth,
     check: Check::ServiceHealth,
