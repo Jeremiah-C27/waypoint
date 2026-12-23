@@ -12,6 +12,7 @@ use std::{
 };
 
 const LIMIT: u64 = 4096;
+const WRITE_LIMIT: Duration = Duration::from_secs(2);
 
 fn frame(input: &mut impl BufRead) -> io::Result<Option<Request>> {
     let mut data = Vec::new();
@@ -35,10 +36,23 @@ struct Preview {
 }
 
 impl Preview {
+    fn begin_delivery(&mut self, now: Instant, health: bool) -> io::Result<()> {
+        self.session.tick(now);
+        if self.closed
+            || (health
+                && (self.session.state != State::Active
+                    || self.session.remaining(now) <= WRITE_LIMIT.as_secs()))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.writing_since = Some(now);
+        Ok(())
+    }
+
     fn must_stop(&mut self, now: Instant) -> bool {
         self.session.tick(now);
         self.writing_since.is_some_and(|start| {
-            now.saturating_duration_since(start) >= Duration::from_secs(2)
+            now.saturating_duration_since(start) >= WRITE_LIMIT
                 || self.session.state == State::Expired
         })
     }
@@ -52,12 +66,7 @@ fn deliver(
 ) -> io::Result<()> {
     {
         let mut p = shared.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
-        let now = Instant::now();
-        p.session.tick(now);
-        if p.closed || (health && p.session.state != State::Active) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        p.writing_since = Some(now);
+        p.begin_delivery(Instant::now(), health)?;
     }
     let result = output.write_all(bytes).and_then(|()| output.flush());
     shared
@@ -205,6 +214,21 @@ fn main() -> eframe::Result<()> {
         writing_since: None,
     }));
     let worker = Arc::clone(&shared);
+    let watchdog = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let Ok(mut p) = watchdog.lock() else {
+                std::process::exit(1)
+            };
+            if p.closed {
+                break;
+            }
+            if p.must_stop(Instant::now()) {
+                std::process::exit(1);
+            }
+        }
+    });
     std::thread::spawn(move || {
         let _ = serve(&worker, io::stdin().lock(), io::stdout().lock());
     });

@@ -35,6 +35,26 @@ const NORTH: Scope = Scope {
 };
 
 #[test]
+fn a_read_cannot_start_delivery_inside_the_write_budget_before_expiry() {
+    let start = Instant::now();
+    let mut session = pending(start);
+    session.decide(true, start);
+    let mut preview = super::Preview {
+        session,
+        code: String::new(),
+        entered: String::new(),
+        closed: false,
+        writing_since: None,
+    };
+    assert!(
+        preview
+            .begin_delivery(start + Duration::from_millis(899990), true)
+            .is_err()
+    );
+    assert!(preview.writing_since.is_none());
+}
+
+#[test]
 fn late_health_replies_are_discarded_and_stalled_writes_have_a_deadline() {
     for expire in [false, true] {
         let now = Instant::now();
