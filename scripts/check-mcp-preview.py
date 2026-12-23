@@ -10,10 +10,13 @@ def check(adapter, mode):
     with subprocess.Popen(
         [adapter], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as child:
+        sequence = 0
         def request(method, params, notify=False):
+            nonlocal sequence
             message = dict(jsonrpc="2.0", method=method, params=params)
             if not notify:
-                message["id"] = 1
+                sequence += 1
+                message["id"] = sequence
             child.stdin.write(json.dumps(message) + "\n")
             child.stdin.flush()
             if notify:
@@ -43,6 +46,18 @@ def check(adapter, mode):
                         synthetic=True, health="unavailable"
                     )
                     request("notifications/cancelled", {"requestId": 1}, True)
+                    assert tool("session_status")["state"] == "active"
+                    child.stdin.write(json.dumps(dict(jsonrpc="2.0",id=100,method="tools/call",params=dict(name="waypoint_service_health")))+"\n")
+                    child.stdin.flush()
+                    import time
+                    time.sleep(.02)
+                    request("notifications/cancelled", {"requestId": 100}, True)
+                    assert tool("session_status")["state"] == "active"
+                    tool("release_access")
+                elif mode == "denied":
+                    assert tool("service_health")["error"] == "denied"
+                    assert tool("request_access",site="fixture_north",check="site_health")["state"]=="pending"
+                    tool("release_access")
                 else:
                     assert tool("session_status")["error"] == mode
                 assert tool("session_status")["error"] == "no_session"
@@ -60,7 +75,7 @@ with tempfile.TemporaryDirectory() as directory:
     broker = adapter.with_name("waypoint-broker")
     for mode in ["version", "expired", "revoked", "denied", "active"]:
         broker.write_text(f"""#!{sys.executable}
-import json, sys
+import json, sys, time
 for line in sys.stdin:
     op = json.loads(line)["op"]
     reply = dict(version={2 if mode == 'version' else 1}, synthetic=True,
@@ -68,6 +83,7 @@ for line in sys.stdin:
     if op == "pair":
         reply.update(state="pending", pairing="ABCDEF12")
     if op == "read":
+        time.sleep(.1)
         reply.update(health="unavailable", pairing="private-field")
     print(json.dumps(reply), flush=True)
 """)

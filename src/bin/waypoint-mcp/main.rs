@@ -104,7 +104,7 @@ impl Server {
         let result = self.broker.as_mut().ok_or("no_session")?.call(check);
         match &result {
             Ok(v) if v["state"] != "pending" => self.window = None,
-            Err("denied") if check.is_some() => {}
+            Err("outside_grant") => return Err("denied"),
             Err(_) => self.release(),
             _ => {}
         }
@@ -126,7 +126,6 @@ impl Server {
         if msg.get("id").is_none() {
             match method {
                 "notifications/initialized" if self.initialized => self.ready = true,
-                "notifications/cancelled" => self.release(),
                 _ => {}
             }
             return None;
@@ -165,7 +164,38 @@ fn main() -> io::Result<()> {
         return operator::show();
     }
     let mut server = Server::default();
-    let mut input = io::stdin().lock();
+    let (incoming, requests) = std::sync::mpsc::sync_channel(16);
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        Value,
+        bool,
+    >::new()));
+    let reader = pending.clone();
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        while let Ok(Some(data)) = line(&mut input, 65536) {
+            let msg = serde_json::from_slice::<Value>(&data).ok();
+            if let Some(m) = &msg {
+                if m["jsonrpc"] == "2.0"
+                    && m["method"] == "notifications/cancelled"
+                    && m.get("id").is_none()
+                {
+                    if let Some(flag) = reader.lock().unwrap().get_mut(&m["params"]["requestId"]) {
+                        *flag = true;
+                    }
+                    continue;
+                }
+                if m["method"] == "tools/call"
+                    && let Some(id) = m.get("id")
+                    && reader.lock().unwrap().insert(id.clone(), false).is_some()
+                {
+                    break;
+                }
+            }
+            if incoming.send(msg).is_err() {
+                break;
+            }
+        }
+    });
     let (send, recv) = std::sync::mpsc::sync_channel::<Value>(1);
     let (ack, done) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -180,13 +210,37 @@ fn main() -> io::Result<()> {
             }
         }
     });
-    while let Some(data) = line(&mut input, 65536)? {
-        let response = match serde_json::from_slice(&data) {
-            Ok(msg) => server.rpc(msg),
-            Err(_) => Some(
+    for message in requests {
+        let ticket = message
+            .as_ref()
+            .filter(|m| m["method"] == "tools/call")
+            .and_then(|m| m.get("id"))
+            .cloned();
+        if let Some(id) = &ticket {
+            let mut entries = pending.lock().unwrap();
+            if entries.get(id) == Some(&true) {
+                entries.remove(id);
+                continue;
+            }
+        }
+        let opens = message
+            .as_ref()
+            .is_some_and(|m| m["params"]["name"] == "waypoint_request_access")
+            && server.broker.is_none();
+        let response = match message {
+            Some(msg) => server.rpc(msg),
+            None => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
         };
+        if let Some(id) = ticket
+            && pending.lock().unwrap().remove(&id) == Some(true)
+        {
+            if opens {
+                server.release();
+            }
+            continue;
+        }
         if let Some(reply) = response {
             send.send(reply).map_err(|_| io::ErrorKind::BrokenPipe)?;
             done.recv_timeout(std::time::Duration::from_millis(500))

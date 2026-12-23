@@ -111,7 +111,7 @@ impl Broker {
         }
         if let Some(check) = check {
             if self.scope["check"] != check || status.state != "active" {
-                return Err("denied");
+                return Err("outside_grant");
             }
             let r = self.exchange(json!({"op":"read","scope":self.scope}))?;
             if r.state != "active" {
