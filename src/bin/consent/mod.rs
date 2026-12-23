@@ -47,12 +47,15 @@ pub fn button(ui: &mut Ui, name: &str, width: f32, primary: bool) -> Response {
     let b = Button::new(bold(name, 14.))
         .corner_radius(8)
         .min_size(vec2(width, 40.));
-    ui.add(if primary {
-        b.fill(ACCENT).stroke(Stroke::NONE)
-    } else {
-        b.fill(Color32::from_rgb(32, 32, 40))
-            .stroke(Stroke::new(1_f32, LINE))
-    })
+    ui.add_sized(
+        [width, 40.],
+        if primary {
+            b.fill(ACCENT).stroke(Stroke::NONE)
+        } else {
+            b.fill(Color32::from_rgb(32, 32, 40))
+                .stroke(Stroke::new(1_f32, LINE))
+        },
+    )
 }
 pub fn page(ctx: &Context, left: bool, title: &str, remaining: u64, render: impl FnOnce(&mut Ui)) {
     if ctx.data_mut(|d| {

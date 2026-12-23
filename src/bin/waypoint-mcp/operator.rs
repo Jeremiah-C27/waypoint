@@ -54,9 +54,11 @@ impl eframe::App for Notice {
                     && let Some((conversation, check)) = scope.split_once('\n')
                 {
                     details(ui, &check.replace(" · ", "  ·  "), conversation);
-                    ui.label(bold("Confirm the site and conversation", 14.));
-                    ui.label(muted("Both windows should show the same request."));
-                    ui.add_space(5.);
+                    ui.label(bold("Before you share access", 14.));
+                    ui.label(muted("Check that the site and conversation match step 2."));
+                    ui.add_space(7.);
+                    ui.label(muted("Use the code only in Waypoint. Keep it out of chat."));
+                    ui.add_space(24.);
                     if self.2 {
                         ui.horizontal(|ui| {
                             ui.label(bold(code, 23.));
@@ -73,10 +75,6 @@ impl eframe::App for Notice {
                     {
                         self.2 = true;
                     }
-                    ui.add_space(10.);
-                    ui.label(muted(
-                        "Use this code only in Waypoint. Keep it out of chat.",
-                    ));
                 }
             },
         );

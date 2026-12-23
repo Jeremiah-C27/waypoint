@@ -135,7 +135,7 @@ impl eframe::App for Window {
         use consent::*;
         let title = match p.session.state {
             State::New => "Waiting for a request",
-            State::Pending => "2. Approve this check?",
+            State::Pending => "2. Review access",
             State::Active => "Access active",
             State::Denied => "Request denied",
             State::Expired => "Session expired",
