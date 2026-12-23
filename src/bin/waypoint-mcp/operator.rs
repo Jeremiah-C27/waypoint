@@ -34,26 +34,52 @@ impl Window {
         Ok(window)
     }
 }
-struct Notice(Zeroizing<String>, Instant);
+#[path = "../consent/mod.rs"]
+mod consent;
+struct Notice(Zeroizing<String>, Instant, bool);
 impl eframe::App for Notice {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.1.elapsed() >= Duration::from_secs(60) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Waypoint pairing");
-            ui.label("Synthetic data only. Match the conversation and scope in Waypoint.");
-            ui.separator();
-            if let Some((scope, code)) = self.0.split_once("\n\n") {
-                ui.monospace(scope);
-                ui.collapsing("Show pairing code", |ui| {
-                    ui.monospace(code);
-                });
-            }
-            ui.separator();
-            ui.label("Enter this code only in the Waypoint preview. Never send it to an agent.");
-        });
+        use consent::*;
+        page(
+            ctx,
+            true,
+            "1. Match your request",
+            60_u64.saturating_sub(self.1.elapsed().as_secs()),
+            |ui| {
+                if let Some((scope, code)) = self.0.split_once("\n\n")
+                    && let Some((conversation, check)) = scope.split_once('\n')
+                {
+                    details(ui, &check.replace(" · ", "  ·  "), conversation);
+                    ui.label(bold("Confirm the site and conversation", 14.));
+                    ui.label(muted("Both windows should show the same request."));
+                    ui.add_space(5.);
+                    if self.2 {
+                        ui.horizontal(|ui| {
+                            ui.label(bold(code, 23.));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if button(ui, "Hide code", 104., false).clicked() {
+                                        self.2 = false;
+                                    }
+                                },
+                            );
+                        });
+                    } else if button(ui, "Show pairing code", ui.available_width(), true).clicked()
+                    {
+                        self.2 = true;
+                    }
+                    ui.add_space(10.);
+                    ui.label(muted(
+                        "Use this code only in Waypoint. Keep it out of chat.",
+                    ));
+                }
+            },
+        );
     }
 }
 pub fn show() -> io::Result<()> {
@@ -65,10 +91,15 @@ pub fn show() -> io::Result<()> {
     eframe::run_native(
         "Waypoint pairing",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([360., 220.]),
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([460., 385.])
+                .with_min_inner_size([460., 385.]),
             ..Default::default()
         },
-        Box::new(move |_| Ok(Box::new(Notice(text, Instant::now())))),
+        Box::new(move |cc| {
+            consent::setup(&cc.egui_ctx);
+            Ok(Box::new(Notice(text, Instant::now(), false)))
+        }),
     )
     .map_err(|_| io::Error::other("operator unavailable"))
 }

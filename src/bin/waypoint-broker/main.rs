@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[path = "../consent/mod.rs"]
+mod consent;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -130,71 +132,118 @@ impl eframe::App for Window {
             std::process::exit(1);
         }
         ctx.request_repaint_after(Duration::from_millis(250));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Waypoint diagnostic preview");
-            ui.label("Synthetic data only. No network access.");
-            ui.separator();
+        use consent::*;
+        let title = match p.session.state {
+            State::New => "Waiting for a request",
+            State::Pending => "2. Approve this check?",
+            State::Active => "Access active",
+            State::Denied => "Request denied",
+            State::Expired => "Session expired",
+            State::Revoked | State::Released => "Access ended",
+        };
+        page(ctx, false, title, p.session.remaining(now), |ui| {
             if let Some(scope) = p.session.scope {
                 let site = match scope.site {
                     session::Site::FixtureNorth => "North test site",
                     session::Site::FixtureSouth => "South test site",
                 };
                 let action = match scope.check {
-                    session::Check::SiteHealth => "Read site health",
-                    session::Check::ServiceHealth => "Read test service health",
+                    session::Check::SiteHealth => "Site health",
+                    session::Check::ServiceHealth => "Test service health",
                 };
-                ui.label(format!("Conversation {} · {site}", scope.conversation));
-                ui.label(action);
+                details(
+                    ui,
+                    &format!("{site}  ·  {action}"),
+                    &format!("Conversation {}", scope.conversation),
+                );
             }
-            match p.session.state {
-                State::Pending => {
-                    ui.label("Enter the pairing code shown by your local controller.");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut p.entered)
-                            .char_limit(8)
-                            .password(true),
+            if p.session.state == State::Pending {
+                ui.label(bold("Pairing code", 14.));
+                ui.label(muted(
+                    "Match the conversation, then enter the code from step 1.",
+                ));
+                ui.add_space(3.);
+                let width = ui.available_width();
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1_f32, MUTED);
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut p.entered)
+                        .char_limit(8)
+                        .password(true)
+                        .hint_text("8 characters")
+                        .font(egui::FontId::monospace(16.))
+                        .margin(egui::Margin::symmetric(12, 10))
+                        .desired_width(width - 24.),
+                );
+                input.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Pairing code")
+                });
+                let valid = p.entered.eq_ignore_ascii_case(&p.code);
+                if p.entered.len() == 8 && !valid {
+                    ui.label(
+                        muted("Code doesn’t match. Check the other window.")
+                            .color(egui::Color32::LIGHT_RED),
                     );
-                    ui.horizontal(|ui| {
-                        let matches = p.entered == p.code;
-                        if ui
-                            .add_enabled(matches, egui::Button::new("Allow once for 15 minutes"))
-                            .clicked()
-                        {
-                            p.session.decide(true, Instant::now());
-                            p.entered.clear();
-                            p.code.clear();
-                        }
-                        if ui.button("Deny").clicked() {
-                            p.session.decide(false, Instant::now());
+                } else {
+                    ui.label(muted("Test data only. You can revoke access at any time."));
+                }
+                ui.add_space(13.);
+                ui.horizontal(|ui| {
+                    if button(ui, "Deny", 106., false).clicked() {
+                        p.session.decide(false, Instant::now());
+                    }
+                    if ui
+                        .add_enabled_ui(valid, |ui| {
+                            button(ui, "Allow for 15 minutes", width - 114., true)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        p.session.decide(true, Instant::now());
+                        p.entered.clear();
+                        p.code.clear();
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(bold("Activity", 15.));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(muted(format!(
+                            "{} reads   /   {} denied",
+                            p.session.reads, p.session.rejected
+                        )));
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(100.)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (at, event) in p.session.events.iter().rev() {
+                            ui.horizontal(|ui| {
+                                ui.label(muted(format!("{event:?}")));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(muted(format!(
+                                            "{}s ago",
+                                            now.saturating_duration_since(*at).as_secs()
+                                        )));
+                                    },
+                                );
+                            });
                         }
                     });
-                }
-                State::Active if ui.button("Revoke now").clicked() => {
-                    p.session.revoke();
-                    if p.writing_since.is_some() {
-                        std::process::exit(1);
+                ui.add_space(8.);
+                if p.session.state == State::Active {
+                    if button(ui, "Revoke access", ui.available_width(), false).clicked() {
+                        p.session.revoke();
+                        if p.writing_since.is_some() {
+                            std::process::exit(1);
+                        }
                     }
+                } else if button(ui, "Close", ui.available_width(), false).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                _ => {}
             }
-            ui.separator();
-            ui.label(format!(
-                "{:?} · {} seconds left",
-                p.session.state,
-                p.session.remaining(now)
-            ));
-            ui.label(format!(
-                "{} reads · {} rejected",
-                p.session.reads, p.session.rejected
-            ));
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (at, event) in p.session.events.iter().rev() {
-                    ui.label(format!(
-                        "{event:?} · {}s ago",
-                        now.saturating_duration_since(*at).as_secs()
-                    ));
-                }
-            });
         });
     }
 }
@@ -235,9 +284,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Waypoint diagnostic preview",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([460., 400.]),
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([460., 385.])
+                .with_min_inner_size([460., 385.]),
             ..Default::default()
         },
-        Box::new(move |_| Ok(Box::new(Window(shared)))),
+        Box::new(move |cc| {
+            consent::setup(&cc.egui_ctx);
+            Ok(Box::new(Window(shared)))
+        }),
     )
 }
