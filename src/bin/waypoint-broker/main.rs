@@ -120,10 +120,8 @@ impl eframe::App for Window {
                         }
                     });
                 }
-                State::Active => {
-                    if ui.button("Revoke now").clicked() {
-                        p.session.revoke();
-                    }
+                State::Active if ui.button("Revoke now").clicked() => {
+                    p.session.revoke();
                 }
                 _ => {}
             }
