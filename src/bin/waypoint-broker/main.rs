@@ -208,8 +208,14 @@ impl eframe::App for Window {
                     ui.label(bold("Activity", 15.));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(muted(format!(
-                            "{} reads   /   {} denied",
-                            p.session.reads, p.session.rejected
+                            "{} {}   /   {} denied",
+                            p.session.reads,
+                            if p.session.reads == 1 {
+                                "read"
+                            } else {
+                                "reads"
+                            },
+                            p.session.rejected
                         )));
                     });
                 });
@@ -219,7 +225,17 @@ impl eframe::App for Window {
                     .show(ui, |ui| {
                         for (at, event) in p.session.events.iter().rev() {
                             ui.horizontal(|ui| {
-                                ui.label(muted(format!("{event:?}")));
+                                use session::Event;
+                                ui.label(muted(match event {
+                                    Event::Requested => "Access requested",
+                                    Event::Allowed => "Access granted",
+                                    Event::Read => "Health checked",
+                                    Event::Denied => "Request denied",
+                                    Event::Expired => "Time expired",
+                                    Event::Revoked => "Access revoked",
+                                    Event::Released => "Session closed",
+                                    Event::Rejected => "Check denied",
+                                }));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
