@@ -1,0 +1,137 @@
+use super::{frame, session::*};
+use std::time::{Duration, Instant};
+
+const NORTH: Scope = Scope {
+    site: Site::FixtureNorth,
+    check: Check::ServiceHealth,
+    conversation: 1,
+};
+
+fn pending(now: Instant) -> Session {
+    let mut session = Session::new(now);
+    assert_eq!(
+        session
+            .handle(
+                Request::Pair {
+                    version: 1,
+                    scope: NORTH
+                },
+                now
+            )
+            .state,
+        State::Pending
+    );
+    session
+}
+
+#[test]
+fn grants_do_not_follow_a_conversation_or_cross_sessions() {
+    let now = Instant::now();
+    let mut a = pending(now);
+    let mut b = pending(now);
+    a.decide(true, now);
+    assert_eq!(
+        a.handle(Request::Read { scope: NORTH }, now).health,
+        Some(Health::Healthy)
+    );
+    for scope in [
+        Scope {
+            conversation: 2,
+            ..NORTH
+        },
+        Scope {
+            site: Site::FixtureSouth,
+            ..NORTH
+        },
+        Scope {
+            check: Check::SiteHealth,
+            ..NORTH
+        },
+    ] {
+        assert!(a.handle(Request::Read { scope }, now).health.is_none());
+    }
+    assert!(
+        b.handle(Request::Read { scope: NORTH }, now)
+            .health
+            .is_none()
+    );
+    assert_eq!((a.reads, a.rejected), (1, 3));
+    b.decide(false, now);
+    b.decide(true, now);
+    assert_eq!(b.state, State::Denied);
+    assert_eq!(a.state, State::Active);
+}
+
+#[test]
+fn consent_is_single_use_even_after_release_or_restart() {
+    let now = Instant::now();
+    let mut revoked = pending(now);
+    revoked.decide(true, now);
+    revoked.revoke();
+    let mut released = pending(now);
+    released.decide(true, now);
+    for _ in 0..2 {
+        assert_eq!(
+            released.handle(Request::Release {}, now).state,
+            State::Released
+        );
+    }
+    for mut session in [revoked, released, Session::new(now)] {
+        session.decide(true, now);
+        assert!(
+            session
+                .handle(Request::Read { scope: NORTH }, now)
+                .health
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn status_cannot_extend_deadlines() {
+    let now = Instant::now();
+    let mut s = pending(now);
+    s.decide(true, now + Duration::from_secs(60));
+    assert_eq!(s.state, State::Expired);
+    let mut s = pending(now);
+    s.decide(true, now);
+    assert_eq!(
+        s.handle(Request::Status {}, now + Duration::from_secs(899))
+            .seconds_left,
+        1
+    );
+    assert!(
+        s.handle(
+            Request::Read { scope: NORTH },
+            now + Duration::from_secs(900)
+        )
+        .health
+        .is_none()
+    );
+    assert_eq!(s.state, State::Expired);
+}
+
+#[test]
+fn protocol_rejects_control_fields_and_unbounded_frames() {
+    for text in [
+        "{\"op\":\"approve\"}\n",
+        "{\"op\":\"status\",\"password\":\"fixture\"}\n",
+        "{\"op\":\"release\"}",
+    ] {
+        assert!(frame(&mut text.as_bytes()).is_err());
+    }
+    assert!(frame(&mut vec![b'x'; 4097].as_slice()).is_err());
+    let mut s = Session::new(Instant::now());
+    assert_eq!(
+        s.handle(
+            Request::Pair {
+                version: 2,
+                scope: NORTH
+            },
+            Instant::now()
+        )
+        .state,
+        State::Denied
+    );
+    assert!(s.scope.is_none());
+}

@@ -1,5 +1,6 @@
 [package]
 name = "waypoint"
+default-run = "waypoint"
 version = "0.3.33"
 edition = "2024"
 publish = false
