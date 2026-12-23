@@ -156,21 +156,25 @@ impl Analytics {
         }
         for ((phy, _), members) in groups {
             if let Some(index) = phy {
-                egui::CollapsingHeader::new(format!(
+                let title = format!(
                     "Radio {index}   ·   {}",
                     members
                         .iter()
                         .map(|s| s.as_str())
                         .collect::<Vec<_>>()
                         .join("  /  ")
-                ))
-                .id_salt(("physical-radio", index))
-                .default_open(true)
-                .show(ui, |ui| {
-                    for name in members {
-                        self.interface(ui, r, traces, name);
-                    }
-                });
+                );
+                crate::widgets::collapsing_with(
+                    ui,
+                    ("physical-radio", index),
+                    &title,
+                    true,
+                    |ui| {
+                        for name in members {
+                            self.interface(ui, r, traces, name);
+                        }
+                    },
+                );
             } else {
                 for name in members {
                     self.interface(ui, r, traces, name);
@@ -276,13 +280,12 @@ impl Analytics {
                 description(ui, reason);
             }
             if let Some(d) = d {
-                egui::CollapsingHeader::new(format!(
+                let title = format!(
                     "RX {}    TX {}",
                     display(d.chart.last(0), 0, false),
                     display(d.chart.last(1), 1, false)
-                ))
-                .id_salt("history")
-                .show(ui, |ui| {
+                );
+                crate::widgets::collapsing_with(ui, "history", &title, false, |ui| {
                     metrics(
                         ui,
                         &d.chart,
@@ -308,7 +311,9 @@ impl Analytics {
                 });
             }
             if let Some(trace) = traces.get(name) {
-                ui.collapsing("Signal history", |ui| history(ui, trace, true, 300.));
+                crate::widgets::collapsing(ui, "Signal history", |ui| {
+                    history(ui, trace, true, 300.)
+                });
             }
             ui.add_space(3.);
         });

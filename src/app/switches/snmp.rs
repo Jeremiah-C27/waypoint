@@ -954,7 +954,7 @@ fn preview(
             "Select a square for details. Start monitoring for live traffic and history."
         },
     );
-    ui.collapsing("Choose up to 16 interfaces to monitor", |ui| {
+    crate::widgets::collapsing(ui, "Choose up to 16 interfaces to monitor", |ui| {
         interface_picker(
             ui,
             state.ports.iter().map(|row| {
@@ -994,7 +994,7 @@ fn interface_picker<'a>(
             ui.set_width(ui.available_width());
             for (index, name) in rows {
                 let mut checked = selected.contains(&index);
-                let choice = egui::Checkbox::new(&mut checked, format!("{index}  ·  {name}"));
+                let choice = crate::widgets::check(&mut checked, format!("{index}  ·  {name}"));
                 if ui
                     .add_enabled(
                         selected.len() < MAX_PORTS || selected.contains(&index),

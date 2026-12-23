@@ -230,11 +230,11 @@ impl Coverage {
         if self.adding_label {
             ui.horizontal(|ui| {
                 ui.label("Room name");
-                ui.add(
+                ui.add(crate::widgets::edit(
                     egui::TextEdit::singleline(&mut self.label_text)
                         .char_limit(28)
                         .desired_width(150.),
-                );
+                ));
             });
         }
         if let Some(i) = self.selected.filter(|i| *i < self.measurements.len()) {

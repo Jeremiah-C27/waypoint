@@ -440,11 +440,11 @@ impl<'a> Button<'a> {
                     if down {
                         PRESSED
                     } else if hot {
-                        HOVER
+                        white(14)
                     } else {
-                        white(5)
+                        white(7)
                     },
-                    if hot { BORDER_STRONG } else { BORDER },
+                    if hot { BORDER_HOVER } else { BORDER },
                     TEXT,
                 ),
                 Kind::Ghost => (
@@ -781,6 +781,305 @@ pub fn sidebar_heading(ui: &mut Ui, title: &str, trailing: Option<&str>) {
     ui.add_space(2.);
 }
 
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, label_text: &str) -> Response {
+    let box_size = 14.;
+    let gap = 7.;
+    let galley = ui.painter().layout(
+        label_text.to_owned(),
+        font(12.5, Weight::Regular),
+        Color32::PLACEHOLDER,
+        (ui.max_rect().width() - box_size - gap).max(120.),
+    );
+    let total = vec2(box_size + gap + galley.size().x, galley.size().y.max(22.));
+    let (rect, mut resp) = ui.allocate_exact_size(total, Sense::click());
+    if resp.clicked() && ui.is_enabled() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    let val = *checked;
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), val, label_text)
+    });
+    if ui.is_rect_visible(rect) {
+        let dim = if ui.is_enabled() { 1. } else { 0.45 };
+        let hot = ui.is_enabled() && resp.hovered();
+        let bx = Rect::from_min_size(
+            pos2(rect.left(), rect.center().y - box_size * 0.5),
+            Vec2::splat(box_size),
+        );
+        let p = ui.painter();
+        if *checked {
+            p.rect_filled(bx, R_SM, ACCENT.gamma_multiply(dim));
+            icon(
+                ui,
+                bx.shrink(2.),
+                Icon::Check,
+                Color32::WHITE.gamma_multiply(dim),
+            );
+        } else {
+            p.rect_filled(
+                bx,
+                R_SM,
+                if hot { ELEVATED } else { INPUT }.gamma_multiply(dim),
+            );
+            p.rect_stroke(
+                bx,
+                R_SM,
+                Stroke::new(
+                    1.0_f32,
+                    if hot { white(130) } else { BORDER_STRONG }.gamma_multiply(dim),
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        let fg = if *checked || hot { TEXT } else { TEXT_2 }.gamma_multiply(dim);
+        p.galley(
+            pos2(bx.right() + gap, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        if resp.has_focus() {
+            focus_ring(ui, bx, R_SM);
+        }
+    }
+    if ui.is_enabled() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// `checkbox` as a widget, for `ui.add_enabled`.
+pub fn check<'a>(checked: &'a mut bool, label_text: impl Into<String>) -> impl egui::Widget + 'a {
+    let label_text = label_text.into();
+    move |ui: &mut Ui| checkbox(ui, checked, &label_text)
+}
+
+pub fn dropdown_icon(
+    ui: &Ui,
+    rect: Rect,
+    visuals: &egui::style::WidgetVisuals,
+    is_open: bool,
+    _above_or_below: egui::AboveOrBelow,
+) {
+    let color = if is_open {
+        TEXT
+    } else {
+        visuals.fg_stroke.color.linear_multiply(0.75)
+    };
+    let s = 11.;
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let pts = if is_open {
+        vec![
+            pos2(cx - s * 0.34, cy + s * 0.16),
+            pos2(cx, cy - s * 0.18),
+            pos2(cx + s * 0.34, cy + s * 0.16),
+        ]
+    } else {
+        vec![
+            pos2(cx - s * 0.34, cy - s * 0.16),
+            pos2(cx, cy + s * 0.18),
+            pos2(cx + s * 0.34, cy - s * 0.16),
+        ]
+    };
+    ui.painter()
+        .add(Shape::line(pts, Stroke::new(1.35_f32, color)));
+}
+
+pub fn select<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut T,
+    options: &[(T, String)],
+) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let current = options
+        .iter()
+        .find(|(v, _)| v == value)
+        .map_or("", |(_, label)| label.as_str());
+    let g = ui.painter().layout_no_wrap(
+        current.to_owned(),
+        font(12.5, Weight::Medium),
+        Color32::PLACEHOLDER,
+    );
+    let btn_w = (g.size().x + 36.).max(88.);
+    let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, 28.), Sense::click());
+    let is_open = ui.memory(|m| m.is_popup_open(id));
+    if resp.clicked() && ui.is_enabled() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    let hot = ui.is_enabled() && resp.hovered();
+    let dim = if ui.is_enabled() { 1. } else { 0.45 };
+    let p = ui.painter();
+    let bg = if is_open || hot { ELEVATED } else { RAISED }.gamma_multiply(dim);
+    let border = if is_open || hot { BORDER_HOVER } else { BORDER }.gamma_multiply(dim);
+    p.rect_filled(rect, R_MD, bg);
+    p.rect_stroke(rect, R_MD, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    p.galley(
+        pos2(rect.left() + 10., rect.center().y - g.size().y * 0.5),
+        g,
+        TEXT.gamma_multiply(dim),
+    );
+    let chev = Rect::from_center_size(pos2(rect.right() - 12., rect.center().y), vec2(12., 12.));
+    icon(
+        ui,
+        chev,
+        Icon::Down,
+        if is_open || hot { TEXT } else { TEXT_3 }.gamma_multiply(dim),
+    );
+    let mut changed = false;
+    egui::popup_below_widget(
+        ui,
+        id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(btn_w.max(132.));
+            ui.spacing_mut().item_spacing.y = 2.;
+            for (opt, label_text) in options {
+                let selected = *opt == *value;
+                let og = ui.painter().layout_no_wrap(
+                    label_text.clone(),
+                    font(
+                        12.5,
+                        if selected {
+                            Weight::Medium
+                        } else {
+                            Weight::Regular
+                        },
+                    ),
+                    Color32::PLACEHOLDER,
+                );
+                let (row_r, row_resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
+                if row_resp.hovered() {
+                    ui.painter().rect_filled(row_r, R_SM, HOVER);
+                } else if selected {
+                    ui.painter().rect_filled(row_r, R_SM, white(8));
+                }
+                ui.painter().galley(
+                    pos2(row_r.left() + 8., row_r.center().y - og.size().y * 0.5),
+                    og,
+                    if selected || row_resp.hovered() {
+                        TEXT
+                    } else {
+                        TEXT_2
+                    },
+                );
+                if selected {
+                    icon_at(
+                        ui,
+                        pos2(row_r.right() - 12., row_r.center().y),
+                        Icon::Check,
+                        12.,
+                        ACCENT_TEXT,
+                    );
+                }
+                if row_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if !selected {
+                        *value = *opt;
+                        changed = true;
+                    }
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+        },
+    );
+    if ui.is_enabled() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    changed
+}
+
+/// Title-and-hint block of a settings row. A horizontal row top-aligns a block
+/// it can't measure in advance, so pad it away from the dividers.
+pub fn row_text(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.add_space(8.);
+        add(ui);
+        ui.add_space(8.);
+    });
+}
+
+/// egui starts a new modal 400px tall and then keeps the size it had. Call this
+/// first so a tall dialog can use the window.
+pub fn fill_height(ui: &mut Ui) {
+    let height = ui.ctx().screen_rect().height() - 80.;
+    ui.set_max_height(height);
+}
+
+pub fn collapsing<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    collapsing_with(ui, title, title, false, add)
+}
+
+/// For titles that change, such as ones carrying a count or a reading, and for
+/// sections that start open.
+pub fn collapsing_with<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let id = ui.make_persistent_id(("wp-collapse", id_salt));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default_open));
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        font(13., Weight::Medium),
+        Color32::PLACEHOLDER,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.available_width() - 26.).max(40.));
+    let g = ui.fonts(|f| f.layout_job(job));
+    let elided = g.elided;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, ui.is_enabled(), title));
+    if elided {
+        resp = resp.on_hover_text(title);
+    }
+    if resp.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_persisted(id, open));
+    }
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, R_SM, HOVER);
+    }
+    let ic_rect = Rect::from_center_size(pos2(rect.left() + 8., rect.center().y), vec2(12., 12.));
+    icon(
+        ui,
+        ic_rect,
+        if open { Icon::Down } else { Icon::Chevron },
+        if open || resp.hovered() { TEXT } else { TEXT_3 },
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 22., rect.center().y - g.size().y * 0.5),
+        g,
+        if open || resp.hovered() { TEXT } else { TEXT_2 },
+    );
+    if resp.has_focus() {
+        focus_ring(ui, rect, R_SM);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if open {
+        Some(
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 22,
+                    right: 0,
+                    top: 4,
+                    bottom: 4,
+                })
+                .show(ui, add)
+                .inner,
+        )
+    } else {
+        None
+    }
+}
+
 pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(32., 18.), Sense::click());
     if resp.clicked() {
@@ -808,14 +1107,33 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
 
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
+    // Wrap only when the control can't fit on a row of its own.
+    let natural: f32 = options
+        .iter()
+        .map(|(_, name)| {
+            let g = ui.painter().layout_no_wrap(
+                (*name).to_owned(),
+                font(12., Weight::Medium),
+                Color32::PLACEHOLDER,
+            );
+            (g.size().x + 18.).max(52.) + 3.
+        })
+        .sum();
+    let wrap = natural + 6. > ui.max_rect().width();
     Frame::new()
         .fill(INPUT)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(R_MD)
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(3., 3.);
+            let layout = Layout::left_to_right(Align::Center).with_main_wrap(wrap);
+            let layout = if ui.layout().prefer_right_to_left() {
+                Layout::right_to_left(Align::Center).with_main_wrap(wrap)
+            } else {
+                layout
+            };
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.), layout, |ui| {
                 let rtl = ui.layout().prefer_right_to_left();
                 for index in 0..options.len() {
                     let (v, name) = &options[if rtl {
@@ -829,8 +1147,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
                         font(12., Weight::Medium),
                         Color32::PLACEHOLDER,
                     );
-                    let width = (g.size().x + 20.).max(54.);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.), Sense::click());
+                    let width = (g.size().x + 18.).max(52.);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.), Sense::click());
                     resp.widget_info(|| {
                         WidgetInfo::selected(WidgetType::RadioButton, true, sel, *name)
                     });
@@ -879,7 +1197,14 @@ pub fn search_field(
     p.rect_stroke(
         rect,
         R_MD,
-        Stroke::new(1.0_f32, if has_focus { tint(ACCENT, 200) } else { BORDER }),
+        Stroke::new(
+            1.0_f32,
+            if has_focus {
+                tint(ACCENT, 200)
+            } else {
+                BORDER_STRONG
+            },
+        ),
         StrokeKind::Inside,
     );
     icon(
@@ -982,7 +1307,10 @@ fn editor(field: egui::TextEdit<'_>, private: bool) -> impl egui::Widget + '_ {
         } else {
             None
         };
+        let resting = ui.visuals().widgets.inactive.bg_stroke;
+        ui.visuals_mut().widgets.inactive.bg_stroke.color = BORDER_STRONG;
         let mut output = field.show(ui);
+        ui.visuals_mut().widgets.inactive.bg_stroke = resting;
         let response = output.response;
         if !response.enabled() {
             return response;
@@ -1050,6 +1378,7 @@ fn editor(field: egui::TextEdit<'_>, private: bool) -> impl egui::Widget + '_ {
 
 pub fn password(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, width: f32) -> bool {
     ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
         label(ui, text(caption, 12., Weight::Medium, TEXT_2));
         let field = ui.add_sized(
             vec2(width, 30.),

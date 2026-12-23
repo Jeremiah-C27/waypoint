@@ -332,13 +332,63 @@ pub fn inventory_protected() -> bool {
 }
 pub fn settings(ui: &mut eframe::egui::Ui) {
     let mut status = STATUS.lock().unwrap();
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Local inventory").on_hover_text(
-            "IPMI profiles, destinations, Tailscale profiles, monitoring history, Wi-Fi client assessments, UniFi bookmarks and inventory"
-        );
-        match &*status {
-            State::Off => {
-                if crate::widgets::Button::new("Encrypt with OS keyring").show(ui).clicked() {
+    ui.horizontal(|ui| {
+        ui.set_min_height(44.);
+        crate::widgets::row_text(ui, |ui| {
+            crate::widgets::label(
+                ui,
+                crate::widgets::text("Local inventory", 13., crate::theme::Weight::Medium, crate::theme::TEXT),
+            )
+            .on_hover_text(
+                "IPMI profiles, destinations, Tailscale profiles, monitoring history, Wi-Fi client assessments, UniFi bookmarks and inventory",
+            );
+            match &*status {
+                State::Off => {
+                    crate::widgets::label(
+                        ui,
+                        crate::widgets::text(
+                            "One-way migration. Losing your keyring means losing access.",
+                            12.,
+                            crate::theme::Weight::Regular,
+                            crate::theme::TEXT_3,
+                        ),
+                    )
+                    .on_hover_text(
+                        "Older builds cannot read these files. Losing your keyring means losing access to encrypted data.",
+                    );
+                }
+                State::Busy => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Preparing local inventory…");
+                    });
+                }
+                State::Enabled => {
+                    crate::widgets::label(
+                        ui,
+                        crate::widgets::text(
+                            "Encrypted with AES-256-GCM",
+                            12.,
+                            crate::theme::Weight::Regular,
+                            crate::theme::SUCCESS,
+                        ),
+                    );
+                }
+                State::Error(e) => {
+                    ui.colored_label(
+                        crate::theme::WARNING,
+                        format!("Protection incomplete. {e} Restart to retry."),
+                    );
+                }
+            }
+        });
+        if matches!(*status, State::Off) {
+            ui.with_layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center), |ui| {
+                if crate::widgets::Button::new("Encrypt with OS keyring")
+                    .size(crate::widgets::Size::Small)
+                    .show(ui)
+                    .clicked()
+                {
                     *status = State::Busy;
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
@@ -346,18 +396,9 @@ pub fn settings(ui: &mut eframe::egui::Ui) {
                         ctx.request_repaint();
                     });
                 }
-            }
-            State::Busy => { ui.spinner(); ui.label("Preparing local inventory…"); }
-            State::Enabled => { ui.label("Encrypted with AES-256-GCM"); }
-            State::Error(e) => {
-                ui.colored_label(crate::theme::WARNING, format!("Protection incomplete. Some files may remain unencrypted. {e} Restart to retry."));
-            }
+            });
         }
     });
-    if matches!(*status, State::Off) {
-        ui.colored_label(crate::theme::TEXT_2,
-            "One-way migration. Older builds cannot read these files. Losing your keyring means losing access to encrypted data.");
-    }
 }
 
 fn protection(dir: &Path) -> Result<Option<(&'static [u8], bool)>, String> {

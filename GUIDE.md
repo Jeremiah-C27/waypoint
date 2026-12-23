@@ -4,20 +4,20 @@ Network diagnostics, multi-account VPNs, switch/SNMP tools, and IPMI for **Windo
 
 [Quick start](#get-started) · [Tailscale](#tailscale-accounts) · [Teleport](#unifi-teleport) · [Switches](#switches) · [IPMI](#ipmi) · [Teaming](#teaming) · [Shortcuts](#keyboard) · [Build](#build-on-a-dedicated-machine)
 
-## 0.3.32
+## 0.3.33
 
 - **Single unified header bar** on Windows with integrated minimize, maximize, and close buttons.
 - **Improved dark-theme contrast** across text, placeholders, checkboxes, and borders.
 - **Cleaner Tailscale workspace** with compact flat rows, account filtering (4+ accounts), inline controls, and live simultaneous-account status on the Home VPN card.
 - **Privacy & stability fixes** across monitoring boot timing, keyring encryption startup, single-instance update handoff, SNMP walks, and bond member MAC restoration.
 
-See [release notes](distribution/notes/0.3.32.txt) and [troubleshooting](docs/troubleshooting.md).
+See [release notes](distribution/notes/0.3.33.txt) and [troubleshooting](docs/troubleshooting.md).
 
 ## Get started
 
 1. **Install or extract.**
-   - **Windows Setup:** Run `Waypoint-0.3.32-x64-setup.exe`, click **Install**, and approve closing any running copy. (Upgrading from `0.3.18` or earlier requires pressing **Ctrl+Q** once.)
-   - **Windows portable:** Extract the entire ZIP to a new folder and run `Waypoint-0.3.32.exe`. Keep all 5 helper executables and `wintun.dll` alongside it.
+   - **Windows Setup:** Run `Waypoint-0.3.33-x64-setup.exe`, click **Install**, and approve closing any running copy. (Upgrading from `0.3.18` or earlier requires pressing **Ctrl+Q** once.)
+   - **Windows portable:** Extract the entire ZIP to a new folder and run `Waypoint-0.3.33.exe`. Keep all 5 helper executables and `wintun.dll` alongside it.
    - **Linux:** Extract the tarball and run `./waypoint` (or install the DEB/RPM package).
 2. **Baseline your connection.** On **Home**, click **Run checks** to separate Internet, Gateway, and Resolver health.
 3. **Navigate fast.** Press **Ctrl+K** for the command palette, or **?** for shortcuts.
@@ -170,8 +170,8 @@ python3 scripts/build-desktop.py linux --out target/release-out
 python3 scripts/build-desktop.py windows --out target/release-out
 
 # Optional signed Windows installer (NSIS 3 + SignTool)
-python3 distribution/windows/build.py target/release-out/Waypoint-0.3.32-windows-x64.zip \
-  distribution/notes/0.3.32.txt target/windows-release \
+python3 distribution/windows/build.py target/release-out/Waypoint-0.3.33-windows-x64.zip \
+  distribution/notes/0.3.33.txt target/windows-release \
   --certificate "$WAYPOINT_CERT_THUMBPRINT" --base-url "$WAYPOINT_RELEASE_URL"
 ```
 

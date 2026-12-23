@@ -616,7 +616,13 @@ impl Panel {
                             format!("{pct:.2}% reachable"),
                             13.,
                             Weight::Medium,
-                            if offline > 0 { WARNING } else { SUCCESS },
+                            if offline == 0 {
+                                SUCCESS
+                            } else if offline == checks {
+                                DANGER
+                            } else {
+                                WARNING
+                            },
                         ),
                     )
                     .on_hover_text(AVAILABILITY_HINT);
@@ -662,11 +668,12 @@ impl Panel {
             if down.is_none() && up.is_none() && latency.is_none() && tcp.is_none() {
                 description(ui, "Waiting for traffic or latency samples.");
             } else {
-                description(ui, "Gaps indicate missing samples. Hover for UTC times.");
+                time_axis(ui, first, self.range);
+                description(ui, "Gaps indicate missing samples. Hover for values.");
             }
         });
         ui.add_space(12.);
-        label(ui, text("Events · UTC", 15., Weight::Semibold, TEXT));
+        label(ui, text("Events", 15., Weight::Semibold, TEXT));
         let mut rendered = 0;
         for &(at, event) in &self.log.events {
             if at > now || at / 60 < first {
@@ -680,21 +687,20 @@ impl Panel {
             }
             rendered += 1;
             ui.horizontal_wrapped(|ui| {
-                label(
-                    ui,
-                    mono_text(
-                        format!("{:02}:{:02}:{:02}", at / 3600 % 24, at / 60 % 60, at % 60),
-                        12.,
-                        TEXT_3,
-                    ),
-                );
+                label(ui, mono_text(clock(at, "%H:%M:%S"), 12., TEXT_3));
                 label(
                     ui,
                     text(
                         event.message(),
                         13.,
                         Weight::Medium,
-                        if event.warning() { WARNING } else { TEXT },
+                        if event == Event::Offline {
+                            DANGER
+                        } else if event.warning() {
+                            WARNING
+                        } else {
+                            TEXT
+                        },
                     ),
                 );
                 description(ui, &format_ago(Duration::from_secs(now.saturating_sub(at))));
@@ -719,19 +725,19 @@ impl Panel {
         let Some(max) = max else {
             return;
         };
-        label(
-            ui,
-            text(
-                format!("{name}   {}", format(max)),
-                13.,
-                Weight::Medium,
-                color,
-            ),
-        );
-        let (rect, response) =
+        label(ui, text(name, 13., Weight::Medium, color));
+        let (full, response) =
             ui.allocate_exact_size(vec2(ui.available_width().max(1.), 46.), Sense::hover());
-        if !ui.is_rect_visible(rect) {
+        if !ui.is_rect_visible(full) {
             return;
+        }
+        let rect = Rect::from_min_max(pos2(full.left() + AXIS_W, full.top()), full.max);
+        for (y, anchor, value) in [
+            (rect.top(), Align2::RIGHT_TOP, format(max)),
+            (rect.bottom(), Align2::RIGHT_BOTTOM, "0".into()),
+        ] {
+            ui.painter()
+                .text(pos2(rect.left() - 8., y), anchor, value, mono(11.), TEXT_3);
         }
         let paint = ui.painter_at(rect);
         paint.rect_filled(rect, 4., INPUT);
@@ -754,7 +760,9 @@ impl Panel {
             }
         }
         paint.add(bars);
-        if let Some(p) = response.hover_pos() {
+        if let Some(p) = response.hover_pos()
+            && p.x >= rect.left()
+        {
             let at = first + (((p.x - rect.left()) / width) as u64).min(self.range - 1);
             let value = self
                 .log
@@ -764,9 +772,45 @@ impl Panel {
                 .and_then(|i| get(&self.log.minutes[i]))
                 .map(format)
                 .unwrap_or_else(|| "No sample".into());
-            response.on_hover_text(format!("{:02}:{:02} UTC · {value}", at / 60 % 24, at % 60));
+            response.on_hover_text(format!("{} · {value}", clock(at * 60, "%H:%M")));
         }
     }
+}
+
+/// Room for the value labels beside each chart.
+const AXIS_W: f32 = 76.;
+
+/// Start, middle and end of the charted period, in local time.
+fn time_axis(ui: &mut Ui, first: u64, range: u64) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.), 14.), Sense::hover());
+    // A day starts and ends at the same clock time, so name the day too.
+    let pattern = if range >= DAY { "%a %H:%M" } else { "%H:%M" };
+    let left = rect.left() + AXIS_W;
+    for (x, anchor, minute) in [
+        (left, Align2::LEFT_CENTER, first),
+        (
+            (left + rect.right()) / 2.,
+            Align2::CENTER_CENTER,
+            first + range / 2,
+        ),
+        (rect.right(), Align2::RIGHT_CENTER, first + range),
+    ] {
+        ui.painter().text(
+            pos2(x, rect.center().y),
+            anchor,
+            clock(minute * 60, pattern),
+            mono(11.),
+            TEXT_3,
+        );
+    }
+}
+
+/// Unix seconds as this computer's wall-clock time.
+fn clock(seconds: u64, pattern: &str) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0).map_or_else(
+        || "—".into(),
+        |t| t.with_timezone(&chrono::Local).format(pattern).to_string(),
+    )
 }
 
 #[cfg(test)]

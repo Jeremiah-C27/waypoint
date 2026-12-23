@@ -106,6 +106,7 @@ impl Finder {
                                 .as_ref()
                                 .map_or_else(|| "Choose Ethernet adapter".into(), Cable::label);
                             egui::ComboBox::from_id_salt("switch-cable")
+                                .icon(crate::widgets::dropdown_icon)
                                 .width(260_f32.min(ui.available_width()))
                                 .selected_text(title)
                                 .show_ui(ui, |ui| {

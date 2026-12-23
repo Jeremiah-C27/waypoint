@@ -230,7 +230,50 @@ fn modal_frame(ctx: &Context) -> Frame {
 
 impl TeamingPage {
     pub fn overlay(&self) -> bool {
+        #[cfg(not(windows))]
+        if self.vlans.modal_open() {
+            return true;
+        }
         self.dialog.is_some() || self.confirm.is_some()
+    }
+
+    /// Leaves the VLAN view. False when the team list is already showing.
+    #[cfg(not(windows))]
+    pub fn close_vlans(&mut self) -> bool {
+        if !self.vlans.open || self.op.busy() {
+            return false;
+        }
+        self.vlans.clear_review();
+        self.vlans.open = false;
+        true
+    }
+
+    /// Page actions, shown in the top bar.
+    #[cfg(not(windows))]
+    pub fn actions(&mut self, ui: &mut Ui) {
+        if self.vlans.open {
+            self.vlans.actions(ui, self.op.busy());
+            return;
+        }
+        if Button::new("Refresh")
+            .icon(Icon::Refresh)
+            .size(Size::Small)
+            .busy(self.loading.busy())
+            .show(ui)
+            .clicked()
+        {
+            self.loaded_at = None;
+        }
+        if Button::primary("New team")
+            .icon(Icon::Plus)
+            .size(Size::Small)
+            .shortcut("Ctrl N")
+            .enabled(self.snap.is_some())
+            .show(ui)
+            .clicked()
+        {
+            self.open_new();
+        }
     }
 
     pub fn summary(&self) -> Option<(usize, Color32)> {
@@ -423,59 +466,39 @@ impl TeamingPage {
 
     pub fn show(&mut self, ui: &mut Ui, m: &Arc<Monitor>, cables: Option<&Map>) {
         #[cfg(not(windows))]
-        if self.vlans.open {
-            if let Some(change) = self.vlans.show(ui, self.op.busy())
-                && self.run(m, "VLAN".into(), move || change.apply())
-            {
-                self.vlans.clear_review();
+        {
+            let mut vlans = self.vlans.open;
+            ui.add_enabled_ui(!self.op.busy(), |ui| {
+                if widgets::segmented(ui, &mut vlans, &[(false, "Teams"), (true, "VLANs")]) {
+                    if vlans {
+                        self.open_vlans();
+                    } else {
+                        self.close_vlans();
+                    }
+                }
+            });
+            ui.add_space(6.);
+            if self.vlans.open {
+                if let Some(change) = self.vlans.show(ui, self.op.busy())
+                    && self.run(m, "VLAN".into(), move || change.apply())
+                {
+                    self.vlans.clear_review();
+                }
+                return;
             }
-            return;
         }
         self.keys(ui);
         let snap = self.snap.clone();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.;
-                ui.horizontal(|ui| {
-                    label(ui, text("Teaming", 20., Weight::Semibold, TEXT));
-                    #[cfg(not(windows))]
-                    if Button::new("VLANs").size(Size::Small)
-                        .enabled(!self.overlay() && !self.op.busy()).show(ui).clicked() {
-                        self.open_vlans();
-                    }
-                });
-                label(
-                    ui,
-                    text(
-                        "Combine Ethernet adapters into one link for more bandwidth or automatic failover.",
-                        13.,
-                        Weight::Regular,
-                        TEXT_2,
-                    ),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if Button::primary("New team")
-                    .icon(Icon::Plus)
-                    .shortcut("Ctrl N")
-                    .enabled(snap.is_some())
-                    .show(ui)
-                    .clicked()
-                {
-                    self.open_new();
-                }
-                if Button::ghost("")
-                    .icon(Icon::Refresh)
-                    .tooltip("Refresh")
-                    .busy(self.loading.busy())
-                    .show(ui)
-                    .clicked()
-                {
-                    self.loaded_at = None;
-                }
-            });
-        });
-        ui.add_space(16.);
+        ui.add(
+            egui::Label::new(text(
+                "Combine Ethernet adapters into one link for more bandwidth or automatic failover.",
+                13.,
+                Weight::Regular,
+                TEXT_2,
+            ))
+            .wrap(),
+        );
+        ui.add_space(12.);
         let Some(snap) = snap else {
             match &self.error {
                 Some(e) => self.unavailable(ui, e),
@@ -592,86 +615,44 @@ impl TeamingPage {
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let narrow = ui.available_width() < 620.;
                 ui.horizontal(|ui| {
                     dot(ui, color);
                     label(ui, text(&t.name, 15., Weight::Semibold, TEXT));
                     label(ui, mono_text(&t.interface, 12., TEXT_3));
                     pill(ui, t.mode().title(), ACCENT_TEXT, false);
-                    if !t.managed() {
-                        pill(ui, "Outside NetworkManager", TEXT_3, false);
+                    if !narrow {
+                        if !t.managed() {
+                            pill(ui, "Outside NetworkManager", TEXT_3, false);
+                        }
+                        self.team_actions(ui, m, t, snap, busy);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let Some(uuid) = t.uuid.clone() else { return };
-                        if Button::ghost("")
-                            .icon(Icon::Close)
-                            .size(Size::Small)
-                            .tooltip("Delete team")
-                            .enabled(!busy)
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.confirm = Some(Confirm::Delete {
-                                uuid: uuid.clone(),
-                                name: t.name.clone(),
-                            });
+                });
+                if narrow {
+                    ui.horizontal(|ui| {
+                        if !t.managed() {
+                            pill(ui, "Outside NetworkManager", TEXT_3, false);
                         }
-                        if Button::new("Edit")
-                            .size(Size::Small)
-                            .enabled(!busy)
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.open_edit(t);
-                        }
-                        let free: Vec<&Adapter> = snap.free().collect();
-                        ui.add_enabled_ui(!busy && !free.is_empty(), |ui| {
-                            ui.menu_button(
-                                RichText::new("Add adapter").font(font(12., Weight::Medium)),
-                                |ui| {
-                                    for a in &free {
-                                        let label = match a.sys.speed {
-                                            Some(s) => format!("{}  ·  {}", a.device, speed(s)),
-                                            None => a.device.clone(),
-                                        };
-                                        if ui.button(label).clicked() {
-                                            if a.default_route {
-                                                self.confirm = Some(Confirm::Add {
-                                                    uuid: uuid.clone(),
-                                                    team: t.name.clone(),
-                                                    device: a.device.clone(),
-                                                });
-                                            } else {
-                                                let (u, d) = (uuid.clone(), a.device.clone());
-                                                self.run(m, uuid.clone(), move || {
-                                                    teaming::add_member(&u, &d)
-                                                });
-                                            }
-                                            ui.close_menu();
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        if busy {
-                            let (r, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
-                            widgets::spinner(ui, r.center(), 6., TEXT_2);
+                        self.team_actions(ui, m, t, snap, busy);
+                    });
+                }
+                ui.add_space(12.);
+                let capacity = t.capacity().map_or_else(|| "—".into(), speed);
+                let address = ipv4_text(&t.ipv4);
+                let stats = [
+                    ("Status", status.as_str(), color),
+                    ("Capacity", capacity.as_str(), TEXT),
+                    ("Needs", switch_text(t.mode()), TEXT),
+                    ("Address", address.as_str(), TEXT),
+                ];
+                let columns = if narrow { 2 } else { 4 };
+                for row in stats.chunks(columns) {
+                    ui.columns(columns, |cols| {
+                        for (col, (caption, value, color)) in cols.iter_mut().zip(row) {
+                            widgets::stat(col, caption, value, false, *color);
                         }
                     });
-                });
-                ui.add_space(12.);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 32.;
-                    widgets::stat(ui, "Status", &status, false, color);
-                    widgets::stat(
-                        ui,
-                        "Capacity",
-                        &t.capacity().map_or_else(|| "—".into(), speed),
-                        false,
-                        TEXT,
-                    );
-                    widgets::stat(ui, "Needs", switch_text(t.mode()), false, TEXT);
-                    widgets::stat(ui, "Address", &ipv4_text(&t.ipv4), false, TEXT);
-                });
+                }
                 ui.add_space(12.);
                 if t.mode() == Mode::Lacp
                     && let Some(k) = &t.kernel
@@ -718,14 +699,86 @@ impl TeamingPage {
         }
     }
 
+    fn team_actions(
+        &mut self,
+        ui: &mut Ui,
+        m: &Arc<Monitor>,
+        t: &Team,
+        snap: &Snapshot,
+        busy: bool,
+    ) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let Some(uuid) = t.uuid.clone() else { return };
+            if Button::ghost("")
+                .icon(Icon::Close)
+                .size(Size::Small)
+                .tooltip("Delete team")
+                .enabled(!busy)
+                .show(ui)
+                .clicked()
+            {
+                self.confirm = Some(Confirm::Delete {
+                    uuid: uuid.clone(),
+                    name: t.name.clone(),
+                });
+            }
+            if Button::new("Edit")
+                .size(Size::Small)
+                .enabled(!busy)
+                .show(ui)
+                .clicked()
+            {
+                self.open_edit(t);
+            }
+            let free: Vec<&Adapter> = snap.free().collect();
+            ui.add_enabled_ui(!busy && !free.is_empty(), |ui| {
+                ui.menu_button(
+                    RichText::new("Add adapter").font(font(12., Weight::Medium)),
+                    |ui| {
+                        for a in &free {
+                            let label = match a.sys.speed {
+                                Some(s) => format!("{}  ·  {}", a.device, speed(s)),
+                                None => a.device.clone(),
+                            };
+                            if ui.button(label).clicked() {
+                                if a.default_route {
+                                    self.confirm = Some(Confirm::Add {
+                                        uuid: uuid.clone(),
+                                        team: t.name.clone(),
+                                        device: a.device.clone(),
+                                    });
+                                } else {
+                                    let (u, d) = (uuid.clone(), a.device.clone());
+                                    self.run(m, uuid.clone(), move || teaming::add_member(&u, &d));
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
+            });
+            if busy {
+                let (r, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+                widgets::spinner(ui, r.center(), 6., TEXT_2);
+            }
+        });
+    }
+
     fn members(&mut self, ui: &mut Ui, t: &Team, busy: bool, cables: Option<&Map>) {
-        let cols = [150., 110., 100., 150., 80.];
+        let narrow = ui.available_width() < 660.;
+        let cols = if narrow {
+            [96., 80., 66., 110., 0.]
+        } else {
+            [150., 110., 100., 150., 80.]
+        };
         ui.horizontal(|ui| {
             for (w, h) in cols
                 .iter()
                 .zip(["Adapter", "Link", "Speed", "Role", "Failures"])
             {
-                cell(ui, *w, |ui| label(ui, text(h, 12., Weight::Medium, TEXT_3)));
+                if *w > 0. {
+                    cell(ui, *w, |ui| label(ui, text(h, 12., Weight::Medium, TEXT_3)));
+                }
             }
         });
         widgets::divider(ui);
@@ -733,10 +786,16 @@ impl TeamingPage {
             ui.add_space(6.);
             label(ui, text("No adapters", 13., Weight::Regular, TEXT_3));
         }
-        for mem in &t.members {
+        for (i, mem) in t.members.iter().enumerate() {
+            if i > 0 {
+                widgets::divider(ui);
+            }
             ui.horizontal(|ui| {
                 cell(ui, cols[0], |ui| {
-                    label(ui, mono_text(&mem.device, 12.5, TEXT))
+                    let device = label(ui, mono_text(&mem.device, 12.5, TEXT));
+                    if let (true, Some(f)) = (narrow, mem.failures) {
+                        device.on_hover_text(format!("Link failures: {f}"));
+                    }
                 });
                 cell(ui, cols[1], |ui| {
                     let (c, s) = match mem.link {
@@ -777,16 +836,18 @@ impl TeamingPage {
                     };
                     label(ui, text(role, 13., Weight::Regular, TEXT_2))
                 });
-                cell(ui, cols[4], |ui| {
-                    label(
-                        ui,
-                        mono_text(
-                            mem.failures.map_or_else(|| "—".into(), |f| f.to_string()),
-                            12.5,
-                            TEXT_2,
-                        ),
-                    )
-                });
+                if !narrow {
+                    cell(ui, cols[4], |ui| {
+                        label(
+                            ui,
+                            mono_text(
+                                mem.failures.map_or_else(|| "—".into(), |f| f.to_string()),
+                                12.5,
+                                TEXT_2,
+                            ),
+                        )
+                    });
+                }
                 if let (Some(uuid), Some(_)) = (&t.uuid, &mem.port) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if Button::ghost("Remove")
@@ -867,11 +928,28 @@ impl TeamingPage {
                 );
                 return;
             }
-            let cols = [110., 100., 90., 150.];
+            let narrow = ui.available_width() < 620.;
+            let cols = if narrow {
+                [100., 90., 70., 0.]
+            } else {
+                [110., 100., 90., 150.]
+            };
+            ui.horizontal(|ui| {
+                for (w, h) in cols.iter().zip(["Adapter", "Link", "Speed", "MAC address"]) {
+                    if *w > 0. {
+                        cell(ui, *w, |ui| label(ui, text(h, 12., Weight::Medium, TEXT_3)));
+                    }
+                }
+                label(ui, text("Used by", 12., Weight::Medium, TEXT_3));
+            });
             for a in &snap.adapters {
+                widgets::divider(ui);
                 ui.horizontal(|ui| {
                     cell(ui, cols[0], |ui| {
-                        label(ui, mono_text(&a.device, 12.5, TEXT))
+                        let device = label(ui, mono_text(&a.device, 12.5, TEXT));
+                        if let (true, Some(mac)) = (narrow, &a.sys.mac) {
+                            device.on_hover_text(mac);
+                        }
                     });
                     cell(ui, cols[1], |ui| {
                         let (c, s) = match a.sys.carrier {
@@ -893,19 +971,23 @@ impl TeamingPage {
                             ),
                         )
                     });
-                    cell(ui, cols[3], |ui| {
-                        label(
-                            ui,
-                            mono_text(a.sys.mac.as_deref().unwrap_or("—"), 12., TEXT_3),
-                        )
-                    });
+                    if !narrow {
+                        cell(ui, cols[3], |ui| {
+                            label(
+                                ui,
+                                mono_text(a.sys.mac.as_deref().unwrap_or("—"), 12., TEXT_3),
+                            )
+                        });
+                    }
+                    if a.default_route {
+                        pill(ui, "Internet", WARNING, true);
+                    }
                     if let Some(team) = a.team.as_deref().or(a.sys.master.as_deref()) {
                         pill(ui, &format!("In {team}"), ACCENT_TEXT, false);
                     } else if let Some(c) = &a.connection {
                         label(ui, text(c, 12.5, Weight::Regular, TEXT_3));
-                    }
-                    if a.default_route {
-                        pill(ui, "Internet", WARNING, true);
+                    } else if !a.default_route {
+                        label(ui, text("—", 12.5, Weight::Regular, TEXT_3));
                     }
                 });
                 cable_hint(ui, cables, &a.device);
@@ -1004,9 +1086,10 @@ impl TeamingPage {
                 .frame(modal_frame(ctx))
                 .show(ctx, |ui| {
                     ui.set_width(560.);
+                    widgets::fill_height(ui);
                     keep = self.dialog_body(ui, m, &mut d, snap);
                 });
-            if r.should_close() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if escaped(ctx, &r) {
                 keep = false;
             }
             if keep {
@@ -1095,6 +1178,35 @@ impl TeamingPage {
                     });
                     ui.add_space(14.);
                 }
+                if creating {
+                    ui.horizontal(|ui| {
+                        label(ui, text("Adapters", 12., Weight::Medium, TEXT_2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            kbd(ui, "Alt 1–9");
+                        });
+                    });
+                    ui.add_space(4.);
+                    if free.is_empty() {
+                        label(
+                            ui,
+                            text("No free Ethernet adapters.", 13., Weight::Regular, TEXT_3),
+                        );
+                    }
+                    for (i, a) in free.iter().enumerate() {
+                        adapter_row(ui, i, a, &mut d.members);
+                    }
+                    for a in free.iter().filter(|a| a.default_route && d.members.contains(&a.device)) {
+                        warning_line(
+                            ui,
+                            &format!(
+                                "{} carries your internet connection. Expect a short drop while the team takes over.",
+                                a.device
+                            ),
+                            WARNING,
+                        );
+                    }
+                    ui.add_space(14.);
+                }
                 ui.horizontal(|ui| {
                     label(ui, text("Mode", 12., Weight::Medium, TEXT_2));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1137,6 +1249,7 @@ impl TeamingPage {
                             label(ui, text("Primary", 12., Weight::Medium, TEXT_2));
                             let current = d.options.primary.clone().unwrap_or_else(|| "Any".into());
                             egui::ComboBox::from_id_salt("team-primary")
+                    .icon(crate::widgets::dropdown_icon)
                                 .selected_text(current)
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut d.options.primary, None, "Any");
@@ -1152,35 +1265,6 @@ impl TeamingPage {
                     }
                     field(ui, "Link check (ms)", &mut d.miimon, "100", 110.);
                 });
-                if creating {
-                    ui.add_space(14.);
-                    ui.horizontal(|ui| {
-                        label(ui, text("Adapters", 12., Weight::Medium, TEXT_2));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            kbd(ui, "Alt 1–9");
-                        });
-                    });
-                    ui.add_space(4.);
-                    if free.is_empty() {
-                        label(
-                            ui,
-                            text("No free Ethernet adapters.", 13., Weight::Regular, TEXT_3),
-                        );
-                    }
-                    for (i, a) in free.iter().enumerate() {
-                        adapter_row(ui, i, a, &mut d.members);
-                    }
-                    for a in free.iter().filter(|a| a.default_route && d.members.contains(&a.device)) {
-                        warning_line(
-                            ui,
-                            &format!(
-                                "{} carries your internet connection. Expect a short drop while the team takes over.",
-                                a.device
-                            ),
-                            WARNING,
-                        );
-                    }
-                }
                 ui.add_space(14.);
                 label(ui, text("IPv4 addressing", 12., Weight::Medium, TEXT_2));
                 ui.add_space(4.);
@@ -1272,15 +1356,18 @@ fn cable_hint(ui: &mut Ui, map: Option<&Map>, device: &str) {
         } else {
             "LLDP"
         };
-        label(
-            ui,
-            text(
-                format!("{source} · {}", neighbor.label()),
-                12.,
-                Weight::Regular,
-                TEXT_2,
-            ),
-        );
+        ui.horizontal(|ui| {
+            ui.add_space(12.);
+            label(
+                ui,
+                text(
+                    format!("↳ {source} · {}", neighbor.label()),
+                    12.,
+                    Weight::Regular,
+                    TEXT_2,
+                ),
+            );
+        });
     }
 }
 
@@ -1292,10 +1379,25 @@ fn toggle_member(members: &mut Vec<String>, device: &str) {
     }
 }
 
+/// Escape closes a dialog; a stray click outside must not discard the form.
+/// `should_close` consumes the key, so read it first.
+fn escaped<T>(ctx: &Context, r: &egui::ModalResponse<T>) -> bool {
+    ctx.input(|i| i.key_pressed(Key::Escape)) && r.should_close()
+}
+
 fn mode_row(ui: &mut Ui, value: &mut Mode, mode: Mode) {
     let sel = *value == mode;
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 46.), Sense::click());
+    let mut job = egui::text::LayoutJob::simple(
+        mode.summary().to_owned(),
+        font(12., Weight::Regular),
+        TEXT_3,
+        w - 44.,
+    );
+    job.wrap.max_rows = 3;
+    let summary = ui.fonts(|f| f.layout_job(job));
+    let height = (summary.size().y + 30.).max(46.);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, sel, mode.title())
     });
@@ -1342,19 +1444,8 @@ fn mode_row(ui: &mut Ui, value: &mut Mode, mode: Mode) {
         font(11.5, Weight::Medium),
         tag_color,
     );
-    let job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 44.),
-        ..egui::text::LayoutJob::single_section(
-            mode.summary().to_owned(),
-            egui::TextFormat::simple(font(12., Weight::Regular), TEXT_3),
-        )
-    };
-    let g = ui.fonts(|f| f.layout_job(job));
-    ui.painter().galley(
-        pos2(rect.left() + 32., rect.top() + 32. - g.size().y / 2.),
-        g,
-        TEXT_3,
-    );
+    ui.painter()
+        .galley(pos2(rect.left() + 32., rect.top() + 24.), summary, TEXT_3);
     if resp.has_focus() {
         widgets::focus_ring(ui, rect, R_MD);
     }
@@ -1431,5 +1522,53 @@ fn adapter_row(ui: &mut Ui, i: usize, a: &Adapter, members: &mut Vec<String>) {
     }
     if resp.has_focus() {
         widgets::focus_ring(ui, rect, R_MD);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_closes_a_dialog_and_a_click_outside_does_not() {
+        let ctx = Context::default();
+        let draw = |events| {
+            let mut closed = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let r = egui::Modal::new(Id::new("dialog")).show(ctx, |ui| {
+                        ui.label("form");
+                    });
+                    closed = escaped(ctx, &r);
+                },
+            );
+            closed
+        };
+        draw(vec![]);
+        draw(vec![]);
+        let outside = pos2(5., 5.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(!draw(vec![
+            egui::Event::PointerMoved(outside),
+            button(true)
+        ]));
+        assert!(!draw(vec![button(false)]));
+        assert!(draw(vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]));
     }
 }

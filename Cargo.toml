@@ -1,6 +1,6 @@
 [package]
 name = "waypoint"
-version = "0.3.32"
+version = "0.3.33"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -26,6 +26,7 @@ socket2 = { version = "0.6", features = ["all"] }
 zeroize = "=1.8.2"
 keyring = { version = "3.6", features = ["apple-native","windows-native","sync-secret-service","crypto-rust"] }
 tempfile = "3"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
 [target.'cfg(not(windows))'.dependencies]
 ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }

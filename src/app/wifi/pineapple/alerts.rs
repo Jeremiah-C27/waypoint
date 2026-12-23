@@ -225,7 +225,7 @@ impl Alerts {
             description(ui, "Connect a verified device to customize alerts.");
             return;
         }
-        ui.collapsing("Device name and alerts", |ui| {
+        crate::widgets::collapsing(ui, "Device name and alerts", |ui| {
             let p = &mut self.draft;
             ui.add(widgets::edit(
                 egui::TextEdit::singleline(&mut p.name)
@@ -234,11 +234,12 @@ impl Alerts {
                     .char_limit(48),
             ));
             #[cfg(windows)]
-            ui.checkbox(
+            crate::widgets::checkbox(
+                ui,
                 &mut p.reconnect,
                 "Reconnect using saved password on USB return",
             );
-            ui.checkbox(&mut p.enabled, "Health alerts");
+            crate::widgets::checkbox(ui, &mut p.enabled, "Health alerts");
             ui.add_enabled_ui(p.enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (label, limit, range, unit) in [
@@ -251,9 +252,9 @@ impl Alerts {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut p.reboot, "Restart");
-                    ui.checkbox(&mut p.disconnect, "Disconnect");
-                    ui.checkbox(&mut p.interface, "Interface down");
+                    crate::widgets::checkbox(ui, &mut p.reboot, "Restart");
+                    crate::widgets::checkbox(ui, &mut p.disconnect, "Disconnect");
+                    crate::widgets::checkbox(ui, &mut p.interface, "Interface down");
                 });
             });
             if let Some(error) = &self.error {

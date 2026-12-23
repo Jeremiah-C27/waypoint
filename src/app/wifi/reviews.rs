@@ -229,6 +229,7 @@ impl Workspace {
         let old = b.active;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("client-site")
+                .icon(crate::widgets::dropdown_icon)
                 .width(185.)
                 .selected_text(site_name(&b.sites[old], old))
                 .show_ui(ui, |ui| {
@@ -286,13 +287,13 @@ impl Workspace {
                 ui.horizontal_wrapped(|ui| {
                     for (label, value) in [("Client", &mut s.client), ("Location", &mut s.location)]
                     {
-                        ui.add(
+                        ui.add(crate::widgets::edit(
                             egui::TextEdit::singleline(value)
                                 .hint_text(label)
                                 .margin(egui::Margin::symmetric(8, 6))
                                 .desired_width(172.)
                                 .char_limit(48),
-                        );
+                        ));
                     }
                 });
                 ui.add_space(8.);
@@ -301,26 +302,26 @@ impl Workspace {
                     Tab::Quality => s.map.show(ui, radio),
                     _ => {
                         label(ui, text("Client assessment", 15., Weight::Semibold, TEXT));
-                        ui.add(
+                        ui.add(crate::widgets::edit(
                             egui::TextEdit::singleline(&mut b.brand)
                                 .margin(egui::Margin::symmetric(8, 6))
                                 .hint_text("Company name on PDF")
                                 .char_limit(42),
-                        );
+                        ));
                         for (title, value) in [
                             ("Technician notes", &mut s.notes),
                             ("Evidence references · No secrets", &mut s.evidence),
                         ] {
-                            ui.add(
+                            ui.add(crate::widgets::edit(
                                 egui::TextEdit::multiline(value)
                                     .margin(egui::Margin::symmetric(8, 6))
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
                                     .hint_text(title)
                                     .char_limit(2048),
-                            );
+                            ));
                         }
-                        ui.collapsing("Attach text evidence", |ui| {
+                        crate::widgets::collapsing(ui, "Attach text evidence", |ui| {
                             description(
                                 ui,
                                 "Drop a redacted .txt here. Review before adding to the report.",
@@ -353,14 +354,16 @@ impl Workspace {
                                 }
                             }
                         });
-                        ui.checkbox(
+                        crate::widgets::checkbox(
+                            ui,
                             &mut self.include_host,
                             "Include current PC connection summary",
                         );
                         let sections = s.sections(self.include_host.then_some(quality));
                         let diff = s.difference(&sections, self.selected);
                         ui.add_enabled_ui(!s.history.is_empty(), |ui| {
-                            ui.checkbox(
+                            crate::widgets::checkbox(
+                                ui,
                                 &mut self.compare_pdf,
                                 "Include changed section names in PDF",
                             );
@@ -404,6 +407,7 @@ impl Workspace {
                         if !s.history.is_empty() {
                             widgets::divider(ui);
                             egui::ComboBox::from_id_salt("previous-visit")
+                                .icon(crate::widgets::dropdown_icon)
                                 .selected_text(format!(
                                     "Compare with {}",
                                     s.history[self.selected].when
@@ -420,7 +424,7 @@ impl Workspace {
                             for line in diff {
                                 description(ui, &line);
                             }
-                            ui.collapsing("Previous assessment", |ui| {
+                            crate::widgets::collapsing(ui, "Previous assessment", |ui| {
                                 let past = &s.history[self.selected];
                                 for (title, rows) in &past.sections {
                                     ui.strong(title);

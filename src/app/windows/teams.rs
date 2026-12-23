@@ -428,6 +428,7 @@ fn team_card(ui: &mut Ui, t: &Team, inv: &Inventory, allowed: bool) -> Option<Ed
                 .filter(|n| !n.claimed && !n.id.is_empty());
             ui.add_enabled_ui(allowed && available.clone().next().is_some(), |ui| {
                 egui::ComboBox::from_id_salt("add-member")
+                    .icon(crate::widgets::dropdown_icon)
                     .selected_text("Add adapter…")
                     .width(180.)
                     .show_ui(ui, |ui| {

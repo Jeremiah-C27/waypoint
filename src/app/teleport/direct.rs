@@ -986,7 +986,7 @@ impl Direct {
                         );
                     });
                     ui.add_space(8.);
-                    description(ui, "Direct uses an unofficial UniFi integration.");
+                    description(ui, "Sign-in uses an unofficial UniFi integration.");
                 }
             }
             Screen::Mfa(at) => {

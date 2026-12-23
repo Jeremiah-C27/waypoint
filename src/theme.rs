@@ -14,24 +14,27 @@ pub const fn white(alpha: u8) -> Color32 {
     Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
 }
 
-pub const APP: Color32 = rgb(11, 12, 14);
-pub const SURFACE: Color32 = rgb(17, 18, 20);
-pub const RAISED: Color32 = rgb(23, 24, 27);
-pub const ELEVATED: Color32 = rgb(27, 28, 32);
-pub const INPUT: Color32 = rgb(14, 15, 17);
+pub const APP: Color32 = rgb(9, 9, 11);
+pub const SURFACE: Color32 = rgb(13, 13, 16);
+pub const RAISED: Color32 = rgb(19, 19, 22);
+pub const ELEVATED: Color32 = rgb(26, 26, 31);
+pub const INPUT: Color32 = rgb(12, 12, 15);
 
-pub const HOVER: Color32 = white(10);
-pub const SELECTED: Color32 = white(18);
-pub const PRESSED: Color32 = white(24);
-pub const BORDER_SUBTLE: Color32 = white(24);
-pub const BORDER: Color32 = white(42);
-pub const BORDER_STRONG: Color32 = white(68);
-pub const GRID: Color32 = white(14);
+pub const HOVER: Color32 = white(12);
+pub const SELECTED: Color32 = white(20);
+pub const PRESSED: Color32 = white(28);
+pub const BORDER_SUBTLE: Color32 = white(20);
+pub const BORDER: Color32 = white(34);
+pub const BORDER_HOVER: Color32 = white(56);
+/// Outlines that identify a control (text fields, checkboxes). At least 3:1
+/// against every surface.
+pub const BORDER_STRONG: Color32 = white(90);
+pub const GRID: Color32 = white(12);
 
-pub const TEXT: Color32 = rgb(242, 243, 246);
-pub const TEXT_2: Color32 = rgb(188, 192, 202);
-pub const TEXT_3: Color32 = rgb(142, 147, 160);
-pub const TEXT_DISABLED: Color32 = rgb(112, 116, 128);
+pub const TEXT: Color32 = rgb(244, 244, 245);
+pub const TEXT_2: Color32 = rgb(174, 174, 182);
+pub const TEXT_3: Color32 = rgb(138, 138, 148);
+pub const TEXT_DISABLED: Color32 = rgb(88, 88, 98);
 
 pub const ACCENT: Color32 = from_rgb(crate::icon::ACCENT);
 pub const ACCENT_HOVER: Color32 = rgb(124, 120, 234);
@@ -48,16 +51,59 @@ pub const DANGER_HOVER: Color32 = rgb(238, 94, 99);
 pub const SERIES_DOWN: Color32 = rgb(142, 138, 247);
 pub const SERIES_UP: Color32 = rgb(78, 195, 207);
 
-pub const SIDEBAR_W: f32 = 240.;
+pub const SIDEBAR_W: f32 = 228.;
 pub const ROW_H: f32 = 28.;
-pub const TOPBAR_H: f32 = 48.;
-pub const STATUSBAR_H: f32 = 30.;
-pub const CONTENT_MAX_W: f32 = 1440.;
+pub const TOPBAR_H: f32 = 44.;
+pub const STATUSBAR_H: f32 = 28.;
+/// Keeps a row's name and its action within one glance on wide windows.
+pub const CONTENT_MAX_W: f32 = 980.;
+/// For pages built around wide tables and port diagrams.
+pub const CONTENT_WIDE_W: f32 = 1440.;
 
 pub const R_SM: u8 = 4;
 pub const R_MD: u8 = 6;
 pub const R_LG: u8 = 8;
 pub const R_XL: u8 = 12;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: [f32; 3]) -> f32 {
+        let [r, g, b] = c.map(|v| {
+            let v = v / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(foreground: Color32, background: Color32) -> f32 {
+        let over = |f: u8, b: u8| f as f32 + b as f32 * (1. - foreground.a() as f32 / 255.);
+        let f = luminance([
+            over(foreground.r(), background.r()),
+            over(foreground.g(), background.g()),
+            over(foreground.b(), background.b()),
+        ]);
+        let b = luminance([
+            background.r() as f32,
+            background.g() as f32,
+            background.b() as f32,
+        ]);
+        (f.max(b) + 0.05) / (f.min(b) + 0.05)
+    }
+
+    #[test]
+    fn quiet_text_and_control_outlines_stay_readable() {
+        for surface in [APP, SURFACE, RAISED, ELEVATED, INPUT] {
+            assert!(contrast(TEXT_3, surface) >= 4.5);
+            assert!(contrast(BORDER_STRONG, surface) >= 3.);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Weight {
@@ -188,10 +234,10 @@ pub fn install(ctx: &egui::Context) {
     v.selection.stroke = Stroke::new(1.0_f32, TEXT);
     v.text_cursor.stroke = Stroke::new(1.5_f32, ACCENT_TEXT);
     v.widgets.noninteractive = widget(SURFACE, BORDER_SUBTLE, TEXT_2);
-    v.widgets.inactive = widget(RAISED, BORDER_STRONG, TEXT);
-    v.widgets.hovered = widget(ELEVATED, white(95), TEXT);
+    v.widgets.inactive = widget(RAISED, BORDER, TEXT);
+    v.widgets.hovered = widget(ELEVATED, BORDER_HOVER, TEXT);
     v.widgets.active = widget(ELEVATED, ACCENT, TEXT);
-    v.widgets.open = widget(ELEVATED, white(95), TEXT);
+    v.widgets.open = widget(ELEVATED, BORDER_HOVER, TEXT);
     v.striped = false;
     v.indent_has_left_vline = false;
     ctx.set_visuals(v);
@@ -211,6 +257,11 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.window_margin = Margin::same(16);
         s.spacing.menu_margin = Margin::same(6);
         s.spacing.scroll = egui::style::ScrollStyle::floating();
+        // Show a thin handle at rest, so content below the fold isn't hidden.
+        s.spacing.scroll.floating_width = 4.;
+        // Keep that handle off the content beside it.
+        s.spacing.scroll.floating_allocated_width = 8.;
+        s.spacing.scroll.dormant_handle_opacity = 0.35;
         s.interaction.tooltip_delay = 0.35;
         s.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     });

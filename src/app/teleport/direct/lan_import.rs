@@ -147,7 +147,7 @@ impl Import {
                     .max_height(204.)
                     .show(ui, |ui| {
                         for (route, selected) in rows.iter_mut() {
-                            ui.checkbox(selected, route.as_str());
+                            crate::widgets::checkbox(ui, selected, route.as_str());
                         }
                     });
                 let selection = rows

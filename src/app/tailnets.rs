@@ -736,7 +736,7 @@ impl Panel {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled_ui(!pending, |ui| {
-                        ui.checkbox(&mut auto, "Connect on startup");
+                        widgets::checkbox(ui, &mut auto, "Connect on startup");
                     });
                     if running {
                         let info = if !user.is_empty() && !user.eq_ignore_ascii_case(&profile_name)
@@ -875,12 +875,16 @@ impl Panel {
         if self.add_form_open() {
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let input = ui.add(crate::widgets::edit(
-                        egui::TextEdit::singleline(&mut self.name)
-                            .hint_text("Account label")
-                            .char_limit(48)
-                            .desired_width(200.),
-                    ));
+                    let input = ui.add_sized(
+                        // The same height as the button beside it.
+                        egui::vec2(200., 28.),
+                        crate::widgets::edit(
+                            egui::TextEdit::singleline(&mut self.name)
+                                .hint_text("Account label")
+                                .char_limit(48)
+                                .margin(egui::Margin::symmetric(8, 6)),
+                        ),
+                    );
                     if Button::primary("Add account")
                         .enabled(!self.invalid && !self.name.trim().is_empty())
                         .show(ui)
@@ -1080,6 +1084,7 @@ impl Panel {
                     ui.add(crate::widgets::edit(input.desired_width(200.).char_limit(254)));
                     let before = edit.service;
                     egui::ComboBox::from_id_salt("tailnet-service")
+                    .icon(crate::widgets::dropdown_icon)
                         .width(96.)
                         .selected_text(SERVICES[before].0)
                         .show_ui(ui, |ui| {

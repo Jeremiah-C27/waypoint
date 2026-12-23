@@ -21,7 +21,7 @@ pub fn listen(ctx: eframe::egui::Context, monitor: &Arc<Monitor>) {
     let _ = std::thread::Builder::new()
         .name("waypoint-handoff".into())
         .spawn(move || {
-            while signal.WaitForSingleObject(None) == Ok(co::WAIT::OBJECT_0)
+            if signal.WaitForSingleObject(None) == Ok(co::WAIT::OBJECT_0)
                 && let Some(monitor) = weak.upgrade()
             {
                 loop {

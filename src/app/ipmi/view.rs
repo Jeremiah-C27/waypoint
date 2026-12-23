@@ -58,6 +58,7 @@ impl Panel {
         if !self.servers.is_empty() {
             let mut selected = None;
             egui::ComboBox::from_id_salt("ipmi-profiles")
+                .icon(crate::widgets::dropdown_icon)
                 .width(ui.available_width().min(640.))
                 .selected_text(
                     self.saved()

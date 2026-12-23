@@ -70,6 +70,8 @@ pub struct State {
     pub tunnels: HashMap<String, Tunnel>,
     pub since: HashMap<String, Instant>,
     pub busy: HashSet<String>,
+    /// Why the last connection attempt failed, by profile. Outlives the toast.
+    pub failures: HashMap<String, String>,
     pub toasts: VecDeque<Toast>,
     pub last_undo: Option<Undo>,
     pub speed: SpeedState,
@@ -265,6 +267,7 @@ impl Monitor {
                 tunnels: HashMap::new(),
                 since: HashMap::new(),
                 busy: HashSet::new(),
+                failures: HashMap::new(),
                 toasts: VecDeque::new(),
                 last_undo: None,
                 speed: SpeedState::Idle,
@@ -712,6 +715,9 @@ impl Monitor {
             if routes {
                 s.clear_undo();
             }
+            if let Op::Connect(u) | Op::Disconnect(u) | Op::Switch(u) = &op {
+                s.failures.remove(u);
+            }
             s.busy = match &op {
                 Op::Connect(u) | Op::Disconnect(u) | Op::Autoconnect(u, _) => {
                     HashSet::from([u.clone()])
@@ -722,6 +728,10 @@ impl Monitor {
         }
         self.changed();
         let me = self.clone();
+        let attempted = match &op {
+            Op::Connect(u) | Op::Switch(u) => Some(u.clone()),
+            _ => None,
+        };
         std::thread::spawn(move || {
             let (text, tone, undo) = me.execute(op);
             let _serial = me.refreshing.lock().unwrap_or_else(|e| e.into_inner());
@@ -732,6 +742,9 @@ impl Monitor {
                     undo.filter(|u| s.inventory == Inventory::Ready && u.still_applies(&s.sites));
                 if routes {
                     s.last_undo = undo.clone();
+                }
+                if let (Some(u), Tone::Error) = (attempted, tone) {
+                    s.failures.insert(u, text.clone());
                 }
                 s.toast(text, tone, undo);
             }

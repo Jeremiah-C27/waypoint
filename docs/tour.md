@@ -2,7 +2,7 @@
 
 [Quick start](../README.md) · [Operator guide](../GUIDE.md) · [Troubleshooting](troubleshooting.md)
 
-These screenshots show an earlier Waypoint Windows build running under Wine in an isolated lab (current version: **0.3.32**). The switch uses synthetic data. Offline indicators, missing adapters and empty account lists reflect the lab environment. Select any image for a larger view.
+These screenshots show an earlier Waypoint Windows build running under Wine in an isolated lab (current version: **0.3.33**). The switch uses synthetic data. Offline indicators, missing adapters and empty account lists reflect the lab environment. Select any image for a larger view.
 
 [Home](#home-and-search) · [VPNs](#vpn-access) · [Ethernet](#ethernet) · [Switches](#switches) · [IPMI](#ipmi) · [Wi-Fi](#wi-fi-and-monitoring) · [Diagnostics](#diagnostics-and-settings)
 
@@ -74,9 +74,9 @@ Use the server's management controller address. Connect to read sensors, events 
 
 ![Wi-Fi tabs and the waiting state for a USB Ethernet connection](images/wifi.png)
 
-Use **Monitoring** to compare an outage with recent traffic and health checks. Choose a time range and review the UTC event times. A gap means there was no completed measurement. Enable **Save locally** if you need history after quitting.
+Use **Monitoring** to compare an outage with recent traffic and health checks. Choose a time range and review the event times, shown in local time. A gap means there was no completed measurement. Enable **Save locally** if you need history after quitting.
 
-![Monitoring with one, six and twenty-four hour ranges and a UTC outage event](images/monitoring.png)
+![Monitoring with one, six and twenty-four hour ranges and an outage event](images/monitoring.png)
 
 ## Diagnostics and Settings
 

@@ -138,7 +138,7 @@ impl Editor {
                             if ui
                                 .add_enabled(
                                     !nic.claimed && !nic.id.is_empty(),
-                                    egui::Checkbox::new(&mut checked, &nic.name),
+                                    crate::widgets::check(&mut checked, &nic.name),
                                 )
                                 .changed()
                             {
@@ -193,7 +193,8 @@ impl Editor {
                         "This may interrupt the Internet route or an active remote session. Make the change from a local console.",
                     );
                 }
-                ui.checkbox(
+                crate::widgets::checkbox(
+                    ui,
                     &mut self.acknowledged,
                     "I have reviewed the affected adapters and can recover locally.",
                 );
@@ -252,6 +253,7 @@ impl Editor {
                 ui.add_space(6.);
                 label(ui, text("Load balancing", 12., Weight::Medium, TEXT_2));
                 egui::ComboBox::from_id_salt("lbfo-algorithm")
+                    .icon(crate::widgets::dropdown_icon)
                     .width(205.)
                     .selected_text(selected(ch.balance, ALGORITHMS))
                     .show_ui(ui, |ui| {
