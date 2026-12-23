@@ -621,7 +621,7 @@ impl Direct {
                     );
                 }
             });
-            egui::CollapsingHeader::new("Sync details and preferences").show(ui, |ui| {
+            crate::widgets::collapsing(ui, "Sync details and preferences", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     description(ui, &self.inventory.summary());
                     let copied = self.copied_at.is_some_and(|t| t.elapsed().as_secs() < 2);
@@ -644,14 +644,14 @@ impl Direct {
                 description(ui, &self.inventory.directory_status());
                 let cache = &mut self.inventory.cache;
                 let mut disk = cache.enabled();
-                if ui.checkbox(&mut disk, "Keep inventory on this PC")
+                if crate::widgets::checkbox(ui, &mut disk, "Keep inventory on this PC")
                     .on_hover_text("Refresh every 5 minutes. Reuse saved inventory for up to 24 hours after sign-in. Turning this off removes the local file for this account.")
                     .changed()
                 {
                     cache.persist(disk);
                 }
                 #[cfg(windows)]
-                ui.checkbox(&mut self.auto_network_page, "Open and read Networks on Review when subnets are missing")
+                crate::widgets::checkbox(ui, &mut self.auto_network_page, "Open and read Networks on Review when subnets are missing")
                     .on_hover_text("For this sign-in, open the selected site’s Networks tab and read visible private subnets in Chrome, Edge or Brave. You still choose the routes.");
                 if let Some(detail) = self.inventory.account_detail() {
                     description(ui, &detail);
@@ -1214,7 +1214,7 @@ impl Direct {
                                             && editable
                                             && !overlaps
                                             && (checked || current.len() < 128),
-                                        egui::Checkbox::new(&mut checked, &route),
+                                        crate::widgets::check(&mut checked, &route),
                                     )
                                     .changed()
                                 {
@@ -1309,8 +1309,7 @@ impl Direct {
                 }
                 if applied || remembered || self.lan_import.open() {
                     let mut disk = self.inventory.cache.enabled();
-                    if ui
-                        .checkbox(&mut disk, "Keep inventory on this PC")
+                    if crate::widgets::checkbox(ui, &mut disk, "Keep inventory on this PC")
                         .changed()
                     {
                         self.inventory.cache.persist(disk);
@@ -1387,7 +1386,7 @@ impl Direct {
                     if ui
                         .add_enabled(
                             !conflict && (checked || self.routes.len() < 128),
-                            egui::Checkbox::new(&mut checked, route),
+                            crate::widgets::check(&mut checked, route),
                         )
                         .changed()
                     {
@@ -1526,10 +1525,7 @@ pub(in crate::app) fn site_inventory(
     if row.devices.is_empty() && row.networks.is_empty() {
         description(ui, &title);
     } else {
-        egui::CollapsingHeader::new(title)
-            .id_salt(("inventory", id, expanded))
-            .default_open(expanded)
-            .show(ui, show);
+        crate::widgets::collapsing_with(ui, ("inventory", id, expanded), &title, expanded, show);
     }
 }
 

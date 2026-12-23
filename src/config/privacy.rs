@@ -334,8 +334,7 @@ pub fn settings(ui: &mut eframe::egui::Ui) {
     let mut status = STATUS.lock().unwrap();
     ui.horizontal(|ui| {
         ui.set_min_height(44.);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.;
+        crate::widgets::row_text(ui, |ui| {
             crate::widgets::label(
                 ui,
                 crate::widgets::text("Local inventory", 13., crate::theme::Weight::Medium, crate::theme::TEXT),

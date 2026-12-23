@@ -229,7 +229,7 @@ impl Picker {
                 action = Some(Action::Sync);
             }
         });
-        egui::CollapsingHeader::new("Inventory sources").show(ui, |ui| {
+        crate::widgets::collapsing(ui, "Inventory sources", |ui| {
             description(ui, &dir.data.summary());
             if let Some(detail) = dir.data.account_detail() {
                 description(ui, &detail);
@@ -254,7 +254,7 @@ impl Picker {
             banner(ui, WARNING, msg);
         }
         if dir.data.cache.checked.is_some() {
-            egui::CollapsingHeader::new("Networks, VLANs and sync status by site").show(ui, |ui| {
+            crate::widgets::collapsing(ui, "Networks, VLANs and sync status by site", |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("inventory details")
                     .max_height(290.)

@@ -444,7 +444,7 @@ impl<'a> Button<'a> {
                     } else {
                         white(7)
                     },
-                    if hot { BORDER_STRONG } else { BORDER },
+                    if hot { BORDER_HOVER } else { BORDER },
                     TEXT,
                 ),
                 Kind::Ghost => (
@@ -782,14 +782,15 @@ pub fn sidebar_heading(ui: &mut Ui, title: &str, trailing: Option<&str>) {
 }
 
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, label_text: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(
+    let box_size = 14.;
+    let gap = 7.;
+    let galley = ui.painter().layout(
         label_text.to_owned(),
         font(12.5, Weight::Regular),
         Color32::PLACEHOLDER,
+        (ui.max_rect().width() - box_size - gap).max(120.),
     );
-    let box_size = 14.;
-    let gap = 7.;
-    let total = vec2(box_size + gap + galley.size().x, 22.);
+    let total = vec2(box_size + gap + galley.size().x, galley.size().y.max(22.));
     let (rect, mut resp) = ui.allocate_exact_size(total, Sense::click());
     if resp.clicked() && ui.is_enabled() {
         *checked = !*checked;
@@ -826,7 +827,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label_text: &str) -> Response {
                 R_SM,
                 Stroke::new(
                     1.0_f32,
-                    if hot { white(95) } else { white(62) }.gamma_multiply(dim),
+                    if hot { white(130) } else { BORDER_STRONG }.gamma_multiply(dim),
                 ),
                 StrokeKind::Inside,
             );
@@ -845,6 +846,12 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label_text: &str) -> Response {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// `checkbox` as a widget, for `ui.add_enabled`.
+pub fn check<'a>(checked: &'a mut bool, label_text: impl Into<String>) -> impl egui::Widget + 'a {
+    let label_text = label_text.into();
+    move |ui: &mut Ui| checkbox(ui, checked, &label_text)
 }
 
 pub fn dropdown_icon(
@@ -905,12 +912,7 @@ pub fn select<T: PartialEq + Copy>(
     let dim = if ui.is_enabled() { 1. } else { 0.45 };
     let p = ui.painter();
     let bg = if is_open || hot { ELEVATED } else { RAISED }.gamma_multiply(dim);
-    let border = if is_open || hot {
-        BORDER_STRONG
-    } else {
-        BORDER
-    }
-    .gamma_multiply(dim);
+    let border = if is_open || hot { BORDER_HOVER } else { BORDER }.gamma_multiply(dim);
     p.rect_filled(rect, R_MD, bg);
     p.rect_stroke(rect, R_MD, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     p.galley(
@@ -992,15 +994,52 @@ pub fn select<T: PartialEq + Copy>(
     changed
 }
 
+/// Title-and-hint block of a settings row. A horizontal row top-aligns a block
+/// it can't measure in advance, so pad it away from the dividers.
+pub fn row_text(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.add_space(8.);
+        add(ui);
+        ui.add_space(8.);
+    });
+}
+
+/// egui starts a new modal 400px tall and then keeps the size it had. Call this
+/// first so a tall dialog can use the window.
+pub fn fill_height(ui: &mut Ui) {
+    let height = ui.ctx().screen_rect().height() - 80.;
+    ui.set_max_height(height);
+}
+
 pub fn collapsing<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    let id = ui.make_persistent_id(("wp-collapse", title));
-    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, false));
-    let g = ui.painter().layout_no_wrap(
+    collapsing_with(ui, title, title, false, add)
+}
+
+/// For titles that change, such as ones carrying a count or a reading, and for
+/// sections that start open.
+pub fn collapsing_with<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    default_open: bool,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let id = ui.make_persistent_id(("wp-collapse", id_salt));
+    let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default_open));
+    let mut job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
         font(13., Weight::Medium),
         Color32::PLACEHOLDER,
     );
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.available_width() - 26.).max(40.));
+    let g = ui.fonts(|f| f.layout_job(job));
+    let elided = g.elided;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, ui.is_enabled(), title));
+    if elided {
+        resp = resp.on_hover_text(title);
+    }
     if resp.clicked() {
         open = !open;
         ui.data_mut(|d| d.insert_persisted(id, open));
@@ -1020,6 +1059,9 @@ pub fn collapsing<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -
         g,
         if open || resp.hovered() { TEXT } else { TEXT_2 },
     );
+    if resp.has_focus() {
+        focus_ring(ui, rect, R_SM);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if open {
         Some(
@@ -1065,14 +1107,33 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
 
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
+    // Wrap only when the control can't fit on a row of its own.
+    let natural: f32 = options
+        .iter()
+        .map(|(_, name)| {
+            let g = ui.painter().layout_no_wrap(
+                (*name).to_owned(),
+                font(12., Weight::Medium),
+                Color32::PLACEHOLDER,
+            );
+            (g.size().x + 18.).max(52.) + 3.
+        })
+        .sum();
+    let wrap = natural + 6. > ui.max_rect().width();
     Frame::new()
         .fill(INPUT)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(R_MD)
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(3., 3.);
+            let layout = Layout::left_to_right(Align::Center).with_main_wrap(wrap);
+            let layout = if ui.layout().prefer_right_to_left() {
+                Layout::right_to_left(Align::Center).with_main_wrap(wrap)
+            } else {
+                layout
+            };
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.), layout, |ui| {
                 let rtl = ui.layout().prefer_right_to_left();
                 for index in 0..options.len() {
                     let (v, name) = &options[if rtl {
@@ -1136,7 +1197,14 @@ pub fn search_field(
     p.rect_stroke(
         rect,
         R_MD,
-        Stroke::new(1.0_f32, if has_focus { tint(ACCENT, 200) } else { BORDER }),
+        Stroke::new(
+            1.0_f32,
+            if has_focus {
+                tint(ACCENT, 200)
+            } else {
+                BORDER_STRONG
+            },
+        ),
         StrokeKind::Inside,
     );
     icon(
@@ -1239,7 +1307,10 @@ fn editor(field: egui::TextEdit<'_>, private: bool) -> impl egui::Widget + '_ {
         } else {
             None
         };
+        let resting = ui.visuals().widgets.inactive.bg_stroke;
+        ui.visuals_mut().widgets.inactive.bg_stroke.color = BORDER_STRONG;
         let mut output = field.show(ui);
+        ui.visuals_mut().widgets.inactive.bg_stroke = resting;
         let response = output.response;
         if !response.enabled() {
             return response;
@@ -1307,6 +1378,7 @@ fn editor(field: egui::TextEdit<'_>, private: bool) -> impl egui::Widget + '_ {
 
 pub fn password(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, width: f32) -> bool {
     ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
         label(ui, text(caption, 12., Weight::Medium, TEXT_2));
         let field = ui.add_sized(
             vec2(width, 30.),

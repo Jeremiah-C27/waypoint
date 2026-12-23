@@ -228,40 +228,17 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, link: &Link, checks: Option<&Checks>) {
-        let compact = ui.available_width() < 450.;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = if compact { 10. } else { 22. };
-            for (tab, title) in [
+        widgets::segmented(
+            ui,
+            &mut self.tab,
+            &[
                 (Tab::Overview, "Overview"),
                 (Tab::Interfaces, "Radios"),
                 (Tab::Quality, "Performance"),
                 (Tab::Security, "Security"),
                 (Tab::Reports, "Reports"),
-            ] {
-                let selected = self.tab == tab;
-                let color = if selected { TEXT } else { TEXT_2 };
-                let response = ui.add(
-                    egui::Button::new(text(
-                        title,
-                        if compact { 12. } else { 13. },
-                        Weight::Medium,
-                        color,
-                    ))
-                    .frame(false)
-                    .min_size(vec2(0., 30.)),
-                );
-                if response.clicked() {
-                    self.tab = tab;
-                }
-                if selected || response.hovered() {
-                    ui.painter().hline(
-                        response.rect.x_range(),
-                        response.rect.bottom(),
-                        Stroke::new(2_f32, if selected { ACCENT_TEXT } else { BORDER }),
-                    );
-                }
-            }
-        });
+            ],
+        );
         ui.add_space(6.);
         let fresh = self.error.is_none()
             && !self.paused
@@ -279,10 +256,11 @@ impl Panel {
                 return;
             }
             Tab::Quality => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.map, false, "Connection");
-                    ui.selectable_value(&mut self.map, true, "Floor plan");
-                });
+                widgets::segmented(
+                    ui,
+                    &mut self.map,
+                    &[(false, "Connection"), (true, "Floor plan")],
+                );
                 ui.add_space(8.);
                 if self.map {
                     self.reviews.show(
@@ -299,10 +277,11 @@ impl Panel {
                 return;
             }
             Tab::Interfaces => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.diagnostics, false, "Interfaces");
-                    ui.selectable_value(&mut self.diagnostics, true, "Diagnostics & alerts");
-                });
+                widgets::segmented(
+                    ui,
+                    &mut self.diagnostics,
+                    &[(false, "Interfaces"), (true, "Diagnostics & alerts")],
+                );
                 ui.add_space(8.);
                 self.sensor.show(
                     ui,
@@ -314,8 +293,15 @@ impl Panel {
                 );
                 return;
             }
-            _ => self.sensor.show(ui, self.tab),
+            _ => {}
         }
+        self.host(ui, link, checks);
+        ui.add_space(10.);
+        self.sensor.show(ui, self.tab);
+    }
+
+    /// This computer's own wireless connection.
+    fn host(&mut self, ui: &mut Ui, link: &Link, checks: Option<&Checks>) {
         if let Some(msg) = self.error {
             banner(ui, WARNING, msg);
             if Button::new("Retry").size(Size::Small).show(ui).clicked() {

@@ -491,16 +491,21 @@ impl Sensor {
                             for link in &reading.links {
                                 let (band, ch) = frequency(link.mhz);
                                 let channel = ch.map(|v| format!(" · Ch {v}")).unwrap_or_default();
-                                egui::CollapsingHeader::new(format!(
+                                let title = format!(
                                     "{}    {} dBm   ·   {band}{channel}",
                                     link.adapter, link.dbm
-                                ))
-                                .id_salt(("overview-signal", &link.adapter))
-                                .show(ui, |ui| {
-                                    if let Some(trace) = self.traces.get(&link.adapter) {
-                                        history(ui, trace, true, 300.);
-                                    }
-                                });
+                                );
+                                crate::widgets::collapsing_with(
+                                    ui,
+                                    ("overview-signal", &link.adapter),
+                                    &title,
+                                    false,
+                                    |ui| {
+                                        if let Some(trace) = self.traces.get(&link.adapter) {
+                                            history(ui, trace, true, 300.);
+                                        }
+                                    },
+                                );
                             }
                             description(ui, "Device health · Last 5 minutes");
                             self.analytics.overview(ui);

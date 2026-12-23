@@ -181,7 +181,8 @@ impl Setup {
                 WARNING,
                 "Setup may interrupt network access or require a restart. Work from the local console and save your work first. Windows may reject this Server driver.",
             );
-            ui.checkbox(
+            crate::widgets::checkbox(
+                ui,
                 &mut self.confirmed,
                 "I understand the risk of losing network access.",
             );
@@ -206,7 +207,8 @@ impl Setup {
                 "Microsoft does not support this driver on Windows client editions. Waypoint reads just the required files and verifies them before you choose whether to install.",
             );
             ui.add_space(4.);
-            ui.checkbox(
+            crate::widgets::checkbox(
+                ui,
                 &mut self.authorized,
                 "I have permission to use this Windows Server media on this PC.",
             );

@@ -875,12 +875,16 @@ impl Panel {
         if self.add_form_open() {
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let input = ui.add(crate::widgets::edit(
-                        egui::TextEdit::singleline(&mut self.name)
-                            .hint_text("Account label")
-                            .char_limit(48)
-                            .desired_width(200.),
-                    ));
+                    let input = ui.add_sized(
+                        // The same height as the button beside it.
+                        egui::vec2(200., 28.),
+                        crate::widgets::edit(
+                            egui::TextEdit::singleline(&mut self.name)
+                                .hint_text("Account label")
+                                .char_limit(48)
+                                .margin(egui::Margin::symmetric(8, 6)),
+                        ),
+                    );
                     if Button::primary("Add account")
                         .enabled(!self.invalid && !self.name.trim().is_empty())
                         .show(ui)

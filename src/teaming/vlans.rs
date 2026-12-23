@@ -118,10 +118,9 @@ impl Draft {
         }
         ui.add_space(6.);
         let active = self.parent.as_ref().is_some_and(|p| p.active);
-        ui.add_enabled(
-            active,
-            egui::Checkbox::new(&mut self.activate, "Activate after saving"),
-        );
+        ui.add_enabled_ui(active, |ui| {
+            widgets::checkbox(ui, &mut self.activate, "Activate after saving");
+        });
         if !active {
             note(ui, "Connect the parent before activating this VLAN.");
         }
@@ -140,6 +139,43 @@ impl Draft {
 }
 
 impl Panel {
+    pub(super) fn modal_open(&self) -> bool {
+        self.open && (self.draft.is_some() || self.review.is_some())
+    }
+
+    /// Page actions, shown in the top bar.
+    pub(super) fn actions(&mut self, ui: &mut Ui, busy: bool) {
+        if Button::new("Refresh")
+            .icon(Icon::Refresh)
+            .size(Size::Small)
+            .busy(self.job.busy())
+            .enabled(!busy)
+            .show(ui)
+            .clicked()
+        {
+            self.refresh();
+        }
+        let inv = match &self.state {
+            Some(Ok(inv)) if !inv.parents.is_empty() && !busy => Some(inv),
+            _ => None,
+        };
+        let shortcut = !ui.ctx().wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N));
+        let clicked = Button::primary("Add VLAN")
+            .icon(Icon::Plus)
+            .size(Size::Small)
+            .shortcut("Ctrl N")
+            .enabled(inv.is_some())
+            .show(ui)
+            .clicked();
+        if (clicked || shortcut)
+            && !self.modal_open()
+            && let Some(inv) = inv
+        {
+            self.draft = Some(Draft::new(inv));
+        }
+    }
+
     pub(super) fn clear_review(&mut self) {
         self.draft = None;
         self.review = None;
@@ -162,28 +198,6 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, busy: bool) -> Option<Change> {
-        ui.horizontal_wrapped(|ui| {
-            label(ui, text("VLAN interfaces", 20., Weight::Semibold, TEXT));
-            if Button::new("Back to teaming")
-                .size(Size::Small)
-                .enabled(!busy)
-                .show(ui)
-                .clicked()
-            {
-                self.clear_review();
-                self.open = false;
-            }
-            if Button::ghost("Refresh")
-                .icon(Icon::Refresh)
-                .size(Size::Small)
-                .busy(self.job.busy())
-                .enabled(!busy && self.draft.is_none() && self.review.is_none())
-                .show(ui)
-                .clicked()
-            {
-                self.refresh();
-            }
-        });
         note(
             ui,
             "Create 802.1Q interfaces on Ethernet or a bond. Allow each tag on the corresponding switch trunk.",
@@ -193,109 +207,120 @@ impl Panel {
             note(ui, "Waiting for NetworkManager to confirm the change…");
             return None;
         }
-        let inv = match &self.state {
-            Some(Ok(state)) => state,
+        // Moved out while drawing so the dialog can borrow the rest of the panel.
+        let state = self.state.take();
+        let submit = match &state {
+            Some(Ok(inv)) => {
+                self.list(ui, inv);
+                self.dialog(ui.ctx(), inv)
+            }
             Some(Err(reason)) => {
                 warning_line(ui, reason, WARNING);
-                return None;
+                None
             }
             None => {
                 note(ui, "Reading VLAN profiles…");
-                return None;
+                None
             }
         };
+        self.state = state;
+        submit
+    }
+
+    fn list(&mut self, ui: &mut Ui, inv: &Inventory) {
+        if inv.parents.is_empty() {
+            note(
+                ui,
+                "Connect an Ethernet adapter or activate a bond to add a VLAN.",
+            );
+        } else {
+            let count = inv.profiles.len();
+            note(
+                ui,
+                if count == 1 {
+                    "1 saved profile".into()
+                } else {
+                    format!("{count} saved profiles")
+                },
+            );
+        }
+        for row in &inv.profiles {
+            ui.add_space(10.);
+            ui.push_id(&row.uuid, |ui| {
+                widgets::card(ui, |ui| {
+                    if let Some(action) = profile(ui, inv, row) {
+                        self.review = Some(action);
+                    }
+                });
+            });
+        }
+    }
+
+    fn dialog(&mut self, ctx: &Context, inv: &Inventory) -> Option<Change> {
+        if self.draft.is_none() && self.review.is_none() {
+            return None;
+        }
         let mut submit = None;
-        if let Some(change) = self.review.as_ref() {
-            let mut back = false;
-            let mut cancel = false;
-            widgets::card(ui, |ui| {
-                let (title, detail, warning) = review(change, inv);
-                label(ui, text(title, 16., Weight::Semibold, TEXT));
-                ui.add_space(5.);
-                note(ui, detail);
-                ui.add_space(6.);
-                warning_line(ui, warning, WARNING);
-                ui.checkbox(
-                    &mut self.confirmed,
-                    "I reviewed the interface and can recover locally.",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    let button = if matches!(change, Change::Remove(_)) {
-                        Button::danger("Remove VLAN")
-                    } else {
-                        Button::primary("Apply changes")
-                    };
-                    if button.enabled(self.confirmed).show(ui).clicked() {
-                        submit = Some(change.clone());
-                    }
-                    if self.draft.is_some() {
-                        back = Button::new("Back").show(ui).clicked();
-                    }
-                    cancel = Button::ghost("Cancel").show(ui).clicked();
-                });
-            });
-            if back || cancel {
-                self.confirmed = false;
-                self.review = None;
-                if cancel {
-                    self.draft = None;
+        let mut back = false;
+        let mut cancel = false;
+        let r = egui::Modal::new(Id::new("vlan-dialog"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(modal_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_width(460.);
+                widgets::fill_height(ui);
+                if let Some(change) = self.review.as_ref() {
+                    let (title, detail, warning) = review(change, inv);
+                    label(ui, text(title, 16., Weight::Semibold, TEXT));
+                    ui.add_space(5.);
+                    note(ui, detail);
+                    ui.add_space(6.);
+                    warning_line(ui, warning, WARNING);
+                    widgets::checkbox(
+                        ui,
+                        &mut self.confirmed,
+                        "I reviewed the interface and can recover locally.",
+                    );
+                    ui.add_space(12.);
+                    ui.horizontal_wrapped(|ui| {
+                        let button = if matches!(change, Change::Remove(_)) {
+                            Button::danger("Remove VLAN")
+                        } else {
+                            Button::primary("Apply changes")
+                        };
+                        if button.enabled(self.confirmed).show(ui).clicked() {
+                            submit = Some(change.clone());
+                        }
+                        if self.draft.is_some() {
+                            back = Button::new("Back").show(ui).clicked();
+                        }
+                        cancel = Button::ghost("Cancel").show(ui).clicked();
+                    });
+                } else if let Some(draft) = &mut self.draft {
+                    let spec = draft.show(ui, inv);
+                    ui.add_space(12.);
+                    ui.horizontal_wrapped(|ui| {
+                        if Button::primary("Review changes")
+                            .enabled(spec.is_ok())
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.review = spec.ok().map(Change::Add);
+                        }
+                        cancel = Button::ghost("Cancel").show(ui).clicked();
+                    });
                 }
-            }
-        } else if let Some(draft) = &mut self.draft {
-            let mut cancel = false;
-            widgets::card(ui, |ui| {
-                let spec = draft.show(ui, inv);
-                ui.add_space(8.);
-                ui.horizontal_wrapped(|ui| {
-                    if Button::primary("Review changes")
-                        .enabled(spec.is_ok())
-                        .show(ui)
-                        .clicked()
-                    {
-                        self.review = spec.ok().map(Change::Add);
-                    }
-                    cancel = Button::ghost("Cancel").show(ui).clicked();
-                });
             });
+        // From a review of a new VLAN, Escape returns to the form.
+        if escaped(ctx, &r) {
+            back = self.draft.is_some() && self.review.is_some();
+            cancel = !back;
+        }
+        if back || cancel {
+            self.confirmed = false;
+            self.review = None;
             if cancel {
                 self.draft = None;
-            }
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                if Button::primary("Add VLAN")
-                    .icon(Icon::Plus)
-                    .enabled(!inv.parents.is_empty())
-                    .show(ui)
-                    .clicked()
-                {
-                    self.draft = Some(Draft::new(inv));
-                }
-                if inv.parents.is_empty() {
-                    note(
-                        ui,
-                        "Connect an Ethernet adapter or activate a bond to add a VLAN.",
-                    );
-                } else {
-                    let count = inv.profiles.len();
-                    note(
-                        ui,
-                        if count == 1 {
-                            "1 saved profile".into()
-                        } else {
-                            format!("{count} saved profiles")
-                        },
-                    );
-                }
-            });
-            for row in &inv.profiles {
-                ui.add_space(10.);
-                ui.push_id(&row.uuid, |ui| {
-                    widgets::card(ui, |ui| {
-                        if let Some(action) = profile(ui, inv, row) {
-                            self.review = Some(action);
-                        }
-                    });
-                });
             }
         }
         submit

@@ -112,23 +112,21 @@ pub(super) fn overview(ui: &mut Ui, r: &Reading) {
     if let Some((first, rest)) = h.storage.split_first() {
         volume(ui, first);
         if !rest.is_empty() {
-            egui::CollapsingHeader::new(format!("Other volumes · {}", rest.len()))
-                .id_salt("waypoint-device-volumes")
-                .show(ui, |ui| {
-                    for storage in rest {
-                        volume(ui, storage);
-                    }
-                });
+            let title = format!("Other volumes · {}", rest.len());
+            widgets::collapsing_with(ui, "waypoint-device-volumes", &title, false, |ui| {
+                for storage in rest {
+                    volume(ui, storage);
+                }
+            });
         }
     }
     if !h.usb.is_empty() {
-        egui::CollapsingHeader::new(format!("USB devices · {}", h.usb.len()))
-            .id_salt("waypoint-device-usb")
-            .show(ui, |ui| {
-                for name in &h.usb {
-                    label(ui, text(name, 13., Weight::Regular, TEXT)).on_hover_text(name);
-                }
-            });
+        let title = format!("USB devices · {}", h.usb.len());
+        widgets::collapsing_with(ui, "waypoint-device-usb", &title, false, |ui| {
+            for name in &h.usb {
+                label(ui, text(name, 13., Weight::Regular, TEXT)).on_hover_text(name);
+            }
+        });
     }
 }
 
@@ -152,14 +150,12 @@ pub(super) fn diagnostics(ui: &mut Ui, r: &Reading) {
     if h.routes.is_empty() {
         widgets::kv_row(ui, "Routes", "Not reported", false);
     } else {
-        egui::CollapsingHeader::new(format!("Device routes · {}", h.routes.len()))
-            .id_salt("waypoint-device-routes")
-            .default_open(true)
-            .show(ui, |ui| {
-                for route in &h.routes {
-                    label(ui, mono_text(route, 12., TEXT)).on_hover_text(route);
-                }
-            });
+        let title = format!("Device routes · {}", h.routes.len());
+        widgets::collapsing_with(ui, "waypoint-device-routes", &title, true, |ui| {
+            for route in &h.routes {
+                label(ui, mono_text(route, 12., TEXT)).on_hover_text(route);
+            }
+        });
     }
 }
 
