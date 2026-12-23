@@ -91,11 +91,16 @@ impl eframe::App for Window {
             ui.label("Synthetic data only. No network access.");
             ui.separator();
             if let Some(scope) = p.session.scope {
-                ui.label(format!(
-                    "Conversation {} · {:?}",
-                    scope.conversation, scope.site
-                ));
-                ui.label(format!("Read {:?} for this fixture only", scope.check));
+                let site = match scope.site {
+                    session::Site::FixtureNorth => "North test site",
+                    session::Site::FixtureSouth => "South test site",
+                };
+                let action = match scope.check {
+                    session::Check::SiteHealth => "Read site health",
+                    session::Check::ServiceHealth => "Read test service health",
+                };
+                ui.label(format!("Conversation {} · {site}", scope.conversation));
+                ui.label(action);
             }
             match p.session.state {
                 State::Pending => {
