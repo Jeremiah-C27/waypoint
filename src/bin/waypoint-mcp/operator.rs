@@ -45,7 +45,12 @@ impl eframe::App for Notice {
             ui.heading("Waypoint pairing");
             ui.label("Synthetic data only. Match the conversation and scope in Waypoint.");
             ui.separator();
-            ui.monospace(self.0.as_str());
+            if let Some((scope, code)) = self.0.split_once("\n\n") {
+                ui.monospace(scope);
+                ui.collapsing("Show pairing code", |ui| {
+                    ui.monospace(code);
+                });
+            }
             ui.separator();
             ui.label("Enter this code only in the Waypoint preview. Never send it to an agent.");
         });

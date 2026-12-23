@@ -71,7 +71,17 @@ impl Broker {
         Ok((
             broker,
             Zeroizing::new(format!(
-                "Conversation {conversation}\n{site} · {check}\n\n{}",
+                "Conversation {conversation}\n{} · {}\n\n{}",
+                if site == "fixture_north" {
+                    "North test site"
+                } else {
+                    "South test site"
+                },
+                if check == "site_health" {
+                    "Site health"
+                } else {
+                    "Test service health"
+                },
                 code.as_str()
             )),
         ))
