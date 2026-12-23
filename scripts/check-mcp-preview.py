@@ -2,11 +2,12 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 from pathlib import Path
 
 
-def check(adapter, mode):
+def check(adapter, mode, shutdown=None):
     with subprocess.Popen(
         [adapter], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as child:
@@ -49,10 +50,21 @@ def check(adapter, mode):
                     assert tool("session_status")["state"] == "active"
                     child.stdin.write(json.dumps(dict(jsonrpc="2.0",id=100,method="tools/call",params=dict(name="waypoint_service_health")))+"\n")
                     child.stdin.flush()
-                    import time
                     time.sleep(.02)
                     request("notifications/cancelled", {"requestId": 100}, True)
                     assert tool("session_status")["state"] == "active"
+                    if shutdown:
+                        child.stdin.write(json.dumps(dict(jsonrpc="2.0",id=101,method="tools/call",params=dict(name="waypoint_service_health")))+"\n")
+                        child.stdin.flush()
+                        time.sleep(.02)
+                        for i in range(17 if shutdown=="overflow" else 1):
+                            child.stdin.write(json.dumps(dict(jsonrpc="2.0",id=102+i,method="ping"))+"\n")
+                        child.stdin.flush()
+                        if shutdown=="eof":
+                            child.stdin.close()
+                        assert child.wait(timeout=5)==0
+                        assert child.stdout.read()==""
+                        return
                     tool("release_access")
                 elif mode == "denied":
                     assert tool("service_health")["error"] == "denied"
@@ -89,4 +101,6 @@ for line in sys.stdin:
 """)
         broker.chmod(0o700)
         check(adapter, mode)
-    print("Six synthetic MCP scenarios passed")
+    check(adapter,"active","eof")
+    check(adapter,"active","overflow")
+    print("Eight synthetic MCP scenarios passed")

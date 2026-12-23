@@ -170,6 +170,9 @@ fn main() -> io::Result<()> {
         bool,
     >::new()));
     let reader = pending.clone();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let disconnected = std::sync::Arc::new(AtomicBool::new(false));
+    let stopped = disconnected.clone();
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         while let Ok(Some(data)) = line(&mut input, 65536) {
@@ -191,10 +194,11 @@ fn main() -> io::Result<()> {
                     break;
                 }
             }
-            if incoming.send(msg).is_err() {
+            if incoming.try_send(msg).is_err() {
                 break;
             }
         }
+        stopped.store(true, Ordering::Release);
     });
     let (send, recv) = std::sync::mpsc::sync_channel::<Value>(1);
     let (ack, done) = std::sync::mpsc::sync_channel(1);
@@ -211,6 +215,9 @@ fn main() -> io::Result<()> {
         }
     });
     for message in requests {
+        if disconnected.load(Ordering::Acquire) {
+            break;
+        }
         let ticket = message
             .as_ref()
             .filter(|m| m["method"] == "tools/call")
@@ -233,6 +240,9 @@ fn main() -> io::Result<()> {
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
         };
+        if disconnected.load(Ordering::Acquire) {
+            break;
+        }
         if let Some(id) = ticket
             && pending.lock().unwrap().remove(&id) == Some(true)
         {
