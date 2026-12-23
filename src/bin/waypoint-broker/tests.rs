@@ -11,6 +11,7 @@ fn disconnect_revokes_and_only_allowlisted_results_leave_the_broker() {
         code: "00000000".into(),
         entered: String::new(),
         closed: false,
+        writing_since: None,
     });
     let mut output = Vec::new();
     let input=b"{\"op\":\"read\",\"scope\":{\"site\":\"fixture_north\",\"check\":\"service_health\",\"conversation\":1}}\n";
@@ -32,6 +33,45 @@ const NORTH: Scope = Scope {
     check: Check::ServiceHealth,
     conversation: 1,
 };
+
+#[test]
+fn late_health_replies_are_discarded_and_stalled_writes_have_a_deadline() {
+    for expire in [false, true] {
+        let now = Instant::now();
+        let mut session = pending(now);
+        session.decide(true, now);
+        let reply = session.handle(Request::Read { scope: NORTH }, now);
+        assert!(reply.health.is_some());
+        let mut preview = super::Preview {
+            session,
+            code: String::new(),
+            entered: String::new(),
+            closed: false,
+            writing_since: Some(now),
+        };
+        assert!(!preview.must_stop(now));
+        assert!(preview.must_stop(now + Duration::from_secs(2)));
+        if expire {
+            preview.writing_since = Some(now + Duration::from_secs(899));
+            assert!(preview.must_stop(now + Duration::from_secs(900)));
+        } else {
+            preview.session.revoke();
+        }
+        preview.writing_since = None;
+        let shared = std::sync::Mutex::new(preview);
+        let mut output = Vec::new();
+        assert!(
+            super::deliver(
+                &shared,
+                &mut output,
+                &serde_json::to_vec(&reply).unwrap(),
+                true
+            )
+            .is_err()
+        );
+        assert!(output.is_empty());
+    }
+}
 
 fn pending(now: Instant) -> Session {
     let mut session = Session::new(now);

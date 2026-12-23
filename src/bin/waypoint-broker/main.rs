@@ -31,6 +31,40 @@ struct Preview {
     code: String,
     entered: String,
     closed: bool,
+    writing_since: Option<Instant>,
+}
+
+impl Preview {
+    fn must_stop(&mut self, now: Instant) -> bool {
+        self.session.tick(now);
+        self.writing_since.is_some_and(|start| {
+            now.saturating_duration_since(start) >= Duration::from_secs(2)
+                || self.session.state == State::Expired
+        })
+    }
+}
+
+fn deliver(
+    shared: &Mutex<Preview>,
+    output: &mut impl Write,
+    bytes: &[u8],
+    health: bool,
+) -> io::Result<()> {
+    {
+        let mut p = shared.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let now = Instant::now();
+        p.session.tick(now);
+        if p.closed || (health && p.session.state != State::Active) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        p.writing_since = Some(now);
+    }
+    let result = output.write_all(bytes).and_then(|()| output.flush());
+    shared
+        .lock()
+        .map_err(|_| io::ErrorKind::BrokenPipe)?
+        .writing_since = None;
+    result
 }
 
 fn serve(
@@ -62,8 +96,7 @@ fn exchange(
         let mut bytes = serde_json::to_vec(&response)?;
         bytes.push(b'\n');
         drop(preview);
-        output.write_all(&bytes)?;
-        output.flush()?;
+        deliver(shared, output, &bytes, reply.health.is_some())?;
         if reply.state == State::Released {
             break;
         }
@@ -84,7 +117,9 @@ impl eframe::App for Window {
             return;
         }
         let now = Instant::now();
-        p.session.tick(now);
+        if p.must_stop(now) {
+            std::process::exit(1);
+        }
         ctx.request_repaint_after(Duration::from_millis(250));
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Waypoint diagnostic preview");
@@ -127,6 +162,9 @@ impl eframe::App for Window {
                 }
                 State::Active if ui.button("Revoke now").clicked() => {
                     p.session.revoke();
+                    if p.writing_since.is_some() {
+                        std::process::exit(1);
+                    }
                 }
                 _ => {}
             }
@@ -164,6 +202,7 @@ fn main() -> eframe::Result<()> {
         code: format!("{random:08X}"),
         entered: String::new(),
         closed: false,
+        writing_since: None,
     }));
     let worker = Arc::clone(&shared);
     std::thread::spawn(move || {
