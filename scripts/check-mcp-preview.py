@@ -66,6 +66,16 @@ def check(adapter, mode, shutdown=None):
                         assert child.stdout.read()==""
                         return
                     tool("release_access")
+                    for action in ("site_health", "device_health", "gateway_health",
+                                   "connection_health", "route_status"):
+                        assert tool("request_access", site="fixture_north", check=action)["state"] == "pending"
+                        assert tool("service_health")["error"] == "denied"
+                        expected = dict(site="fixture_north", check=action,
+                                        synthetic=True, health="unavailable")
+                        if action in ("site_health", "device_health", "gateway_health"):
+                            expected["observed_at"] = 1700000000
+                        assert tool(action) == expected
+                        assert tool("release_access")["state"] == "released"
                 elif mode == "denied":
                     assert tool("service_health")["error"] == "denied"
                     assert tool("request_access",site="fixture_north",check="site_health")["state"]=="pending"
@@ -96,7 +106,7 @@ for line in sys.stdin:
         reply.update(state="pending", pairing="ABCDEF12")
     if op == "read":
         time.sleep(.1)
-        reply.update(health="unavailable", pairing="private-field")
+        reply.update(health="unavailable", pairing="private-field", observed_at=1700000000)
     print(json.dumps(reply), flush=True)
 """)
         broker.chmod(0o700)
