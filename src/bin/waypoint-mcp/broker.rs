@@ -20,6 +20,7 @@ struct Reply {
     state: String,
     seconds_left: u64,
     health: Option<String>,
+    observed_at: Option<u64>,
     pairing: Option<String>,
 }
 
@@ -78,7 +79,9 @@ impl Broker {
                     "South test site"
                 },
                 match check {
-                    "site_health" => "Site health",
+                    "site_health" => "UniFi site health",
+                    "gateway_health" => "UniFi gateway health",
+                    "device_health" => "UniFi device health",
                     "service_health" => "Test service health",
                     "connection_health" => "Tailscale connection",
                     "route_status" => "Tailscale route",
@@ -119,12 +122,25 @@ impl Broker {
             if r.state != "active" {
                 return Err("denied");
             }
-            if !matches!(r.health.as_deref(), Some("healthy" | "unavailable")) {
+            if !matches!(
+                r.health.as_deref(),
+                Some(
+                    "healthy"
+                        | "unavailable"
+                        | "stale"
+                        | "unauthorized"
+                        | "offline"
+                        | "rate_limited"
+                )
+            ) {
                 return Err(INVALID);
             }
-            return Ok(
-                json!({"synthetic":true,"health":r.health,"check":check,"site":self.scope["site"]}),
-            );
+            let mut output =
+                json!({"synthetic":true,"health":r.health,"check":check,"site":self.scope["site"]});
+            if matches!(check, "site_health" | "device_health" | "gateway_health") {
+                output["observed_at"] = json!(r.observed_at.ok_or(INVALID)?);
+            }
+            return Ok(output);
         }
         Ok(json!({"synthetic":true,"state":status.state,"seconds_left":status.seconds_left}))
     }

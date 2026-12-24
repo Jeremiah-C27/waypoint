@@ -5,6 +5,7 @@ mod session;
 mod tailscale;
 #[cfg(test)]
 mod tests;
+mod unifi;
 
 use eframe::egui;
 use session::{Request, Session, State};
@@ -149,7 +150,9 @@ impl eframe::App for Window {
                     session::Site::FixtureSouth => "South test site",
                 };
                 let action = match scope.check {
-                    session::Check::SiteHealth => "Site health",
+                    session::Check::SiteHealth => "UniFi site health",
+                    session::Check::GatewayHealth => "UniFi gateway health",
+                    session::Check::DeviceHealth => "UniFi device health",
                     session::Check::ServiceHealth => "Test service health",
                     session::Check::ConnectionHealth => "Tailscale connection",
                     session::Check::RouteStatus => "Tailscale route",

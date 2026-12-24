@@ -19,7 +19,9 @@ fn line(reader: &mut impl BufRead, max: u64) -> io::Result<Option<Vec<u8>>> {
 }
 
 const SITES: [&str; 2] = ["fixture_north", "fixture_south"];
-const CHECKS: [&str; 4] = [
+const CHECKS: [&str; 6] = [
+    "device_health",
+    "gateway_health",
     "site_health",
     "service_health",
     "connection_health",
@@ -29,6 +31,8 @@ fn catalog() -> Value {
     let mut tools = Vec::new();
     for (name, description) in [
         ("list_sites", "List synthetic sites only."),
+        ("device_health", "Read simulated UniFi device status."),
+        ("gateway_health", "Read simulated UniFi gateway status."),
         (
             "connection_health",
             "Read the selected simulated Tailscale connection.",
@@ -111,6 +115,8 @@ impl Server {
             }
             "waypoint_session_status" => None,
             "waypoint_site_health" => Some("site_health"),
+            "waypoint_device_health" => Some("device_health"),
+            "waypoint_gateway_health" => Some("gateway_health"),
             "waypoint_service_health" => Some("service_health"),
             "waypoint_connection_health" => Some("connection_health"),
             "waypoint_route_status" => Some("route_status"),

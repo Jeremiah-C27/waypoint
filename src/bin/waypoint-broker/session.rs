@@ -18,6 +18,8 @@ pub enum Site {
 #[serde(rename_all = "snake_case")]
 pub enum Check {
     SiteHealth,
+    GatewayHealth,
+    DeviceHealth,
     ServiceHealth,
     ConnectionHealth,
     RouteStatus,
@@ -57,6 +59,10 @@ pub enum State {
 pub enum Health {
     Healthy,
     Unavailable,
+    Offline,
+    Stale,
+    RateLimited,
+    Unauthorized,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +73,8 @@ pub struct Reply {
     pub seconds_left: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +157,7 @@ impl Session {
     pub fn handle(&mut self, request: Request, now: Instant) -> Reply {
         self.tick(now);
         let mut health = None;
+        let mut observed_at = None;
         let mut state = self.state;
         match request {
             Request::Pair { version: 1, scope }
@@ -169,7 +178,10 @@ impl Session {
             Request::Status {} => {}
             Request::Read { scope } if self.state == State::Active && Some(scope) == self.scope => {
                 health = Some(match scope.check {
-                    Check::SiteHealth => Health::Healthy,
+                    check @ (Check::SiteHealth | Check::GatewayHealth | Check::DeviceHealth) => {
+                        observed_at = super::unifi::observation_time(scope.site);
+                        super::unifi::preview(scope.site, check)
+                    }
                     check => super::tailscale::preview(scope.site, check),
                 });
                 self.reads = self.reads.saturating_add(1);
@@ -187,6 +199,7 @@ impl Session {
             state,
             seconds_left: self.remaining(now),
             health,
+            observed_at,
         }
     }
 }
