@@ -78,7 +78,9 @@ impl Broker {
                     "South test site"
                 },
                 match check {
-                    "site_health" => "Site health",
+                    "site_health" => "UniFi site health",
+                    "gateway_health" => "UniFi gateway health",
+                    "device_health" => "UniFi device health",
                     "service_health" => "Test service health",
                     "connection_health" => "Tailscale connection",
                     "route_status" => "Tailscale route",
@@ -119,7 +121,17 @@ impl Broker {
             if r.state != "active" {
                 return Err("denied");
             }
-            if !matches!(r.health.as_deref(), Some("healthy" | "unavailable")) {
+            if !matches!(
+                r.health.as_deref(),
+                Some(
+                    "healthy"
+                        | "unavailable"
+                        | "stale"
+                        | "unauthorized"
+                        | "offline"
+                        | "rate_limited"
+                )
+            ) {
                 return Err(INVALID);
             }
             return Ok(
