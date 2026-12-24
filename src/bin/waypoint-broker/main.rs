@@ -2,6 +2,7 @@
 #[path = "../consent/mod.rs"]
 mod consent;
 mod session;
+mod tailscale;
 #[cfg(test)]
 mod tests;
 
@@ -150,6 +151,8 @@ impl eframe::App for Window {
                 let action = match scope.check {
                     session::Check::SiteHealth => "Site health",
                     session::Check::ServiceHealth => "Test service health",
+                    session::Check::ConnectionHealth => "Tailscale connection",
+                    session::Check::RouteStatus => "Tailscale route",
                 };
                 details(
                     ui,

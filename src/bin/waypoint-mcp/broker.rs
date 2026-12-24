@@ -77,10 +77,12 @@ impl Broker {
                 } else {
                     "South test site"
                 },
-                if check == "site_health" {
-                    "Site health"
-                } else {
-                    "Test service health"
+                match check {
+                    "site_health" => "Site health",
+                    "service_health" => "Test service health",
+                    "connection_health" => "Tailscale connection",
+                    "route_status" => "Tailscale route",
+                    _ => return Err(INVALID),
                 },
                 code.as_str()
             )),

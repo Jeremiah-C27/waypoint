@@ -19,11 +19,24 @@ fn line(reader: &mut impl BufRead, max: u64) -> io::Result<Option<Vec<u8>>> {
 }
 
 const SITES: [&str; 2] = ["fixture_north", "fixture_south"];
-const CHECKS: [&str; 2] = ["site_health", "service_health"];
+const CHECKS: [&str; 4] = [
+    "site_health",
+    "service_health",
+    "connection_health",
+    "route_status",
+];
 fn catalog() -> Value {
     let mut tools = Vec::new();
     for (name, description) in [
         ("list_sites", "List synthetic sites only."),
+        (
+            "connection_health",
+            "Read the selected simulated Tailscale connection.",
+        ),
+        (
+            "route_status",
+            "Verify the simulated route for the approved service.",
+        ),
         (
             "request_access",
             "Ask the local operator to approve one synthetic check. Never ask for the pairing code.",
@@ -99,6 +112,8 @@ impl Server {
             "waypoint_session_status" => None,
             "waypoint_site_health" => Some("site_health"),
             "waypoint_service_health" => Some("service_health"),
+            "waypoint_connection_health" => Some("connection_health"),
+            "waypoint_route_status" => Some("route_status"),
             _ => return Err("unknown_tool"),
         };
         let result = self.broker.as_mut().ok_or("no_session")?.call(check);

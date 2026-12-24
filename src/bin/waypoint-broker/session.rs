@@ -19,6 +19,8 @@ pub enum Site {
 pub enum Check {
     SiteHealth,
     ServiceHealth,
+    ConnectionHealth,
+    RouteStatus,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -50,7 +52,7 @@ pub enum State {
     Released,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Health {
     Healthy,
@@ -166,9 +168,9 @@ impl Session {
             }
             Request::Status {} => {}
             Request::Read { scope } if self.state == State::Active && Some(scope) == self.scope => {
-                health = Some(match (scope.site, scope.check) {
-                    (Site::FixtureSouth, Check::ServiceHealth) => Health::Unavailable,
-                    _ => Health::Healthy,
+                health = Some(match scope.check {
+                    Check::SiteHealth => Health::Healthy,
+                    check => super::tailscale::preview(scope.site, check),
                 });
                 self.reads = self.reads.saturating_add(1);
                 self.record(now, Event::Read);

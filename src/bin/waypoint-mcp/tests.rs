@@ -10,8 +10,16 @@ fn initialize_then_only_offer_supported_tools() {
             .is_none()
     );
     let tools = s.rpc(list).unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
-    assert!(!tools.to_string().contains("route_status"));
+    let entries = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(entries.len(), 4 + CHECKS.len());
+    for check in CHECKS {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["name"] == format!("waypoint_{check}"))
+        );
+    }
+    assert!(!tools.to_string().contains("route_change"));
 }
 #[test]
 fn reject_destination_and_approval_overrides_before_launch() {
