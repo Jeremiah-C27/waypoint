@@ -100,6 +100,14 @@ const SOUTH: Snap = Snap {
     nodes: SOUTH_NODES,
 };
 
+pub(super) fn observation_time(site: Site) -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .checked_sub(fixture(site).age)
+}
+
 fn fixture(site: Site) -> Snap {
     match site {
         Site::FixtureNorth => NORTH,

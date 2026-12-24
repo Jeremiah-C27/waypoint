@@ -20,6 +20,7 @@ struct Reply {
     state: String,
     seconds_left: u64,
     health: Option<String>,
+    observed_at: Option<u64>,
     pairing: Option<String>,
 }
 
@@ -134,9 +135,12 @@ impl Broker {
             ) {
                 return Err(INVALID);
             }
-            return Ok(
-                json!({"synthetic":true,"health":r.health,"check":check,"site":self.scope["site"]}),
-            );
+            let mut output =
+                json!({"synthetic":true,"health":r.health,"check":check,"site":self.scope["site"]});
+            if matches!(check, "site_health" | "device_health" | "gateway_health") {
+                output["observed_at"] = json!(r.observed_at.ok_or(INVALID)?);
+            }
+            return Ok(output);
         }
         Ok(json!({"synthetic":true,"state":status.state,"seconds_left":status.seconds_left}))
     }

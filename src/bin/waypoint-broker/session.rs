@@ -61,9 +61,7 @@ pub enum Health {
     Unavailable,
     Offline,
     Stale,
-    #[cfg(test)]
     RateLimited,
-    #[cfg(test)]
     Unauthorized,
 }
 
@@ -75,6 +73,8 @@ pub struct Reply {
     pub seconds_left: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +157,7 @@ impl Session {
     pub fn handle(&mut self, request: Request, now: Instant) -> Reply {
         self.tick(now);
         let mut health = None;
+        let mut observed_at = None;
         let mut state = self.state;
         match request {
             Request::Pair { version: 1, scope }
@@ -178,6 +179,7 @@ impl Session {
             Request::Read { scope } if self.state == State::Active && Some(scope) == self.scope => {
                 health = Some(match scope.check {
                     check @ (Check::SiteHealth | Check::GatewayHealth | Check::DeviceHealth) => {
+                        observed_at = super::unifi::observation_time(scope.site);
                         super::unifi::preview(scope.site, check)
                     }
                     check => super::tailscale::preview(scope.site, check),
@@ -197,6 +199,7 @@ impl Session {
             state,
             seconds_left: self.remaining(now),
             health,
+            observed_at,
         }
     }
 }
