@@ -38,6 +38,21 @@ class WindowsPackaging(unittest.TestCase):
             self.assertIn(f'CheckClosed "{helper}"', script)
             self.assertIn(f'Delete "$INSTDIR\\{helper}"', script)
 
+    def test_default_windows_setup_never_bundles_or_auto_installs_mcp_preview(self):
+        self.fixture()
+        with zipfile.ZipFile(self.archive, "a") as bundle:
+            bundle.writestr("Waypoint-1.2.3/waypoint-mcp.exe", b"MZmcp")
+            bundle.writestr("Waypoint-1.2.3/waypoint-broker.exe", b"MZbroker")
+        payload = self.root / "payload-default"
+        build.extract(self.archive, payload, "1.2.3")
+        self.assertFalse((payload / "waypoint-mcp.exe").exists())
+        self.assertFalse((payload / "waypoint-broker.exe").exists())
+        script = Path(build.__file__).with_name("waypoint.nsi").read_text(encoding="utf-8")
+        self.assertNotIn("waypoint-mcp", script)
+        self.assertNotIn("waypoint-broker", script)
+        self.assertNotIn("waypoint-mcp.exe", build.HELPERS)
+        self.assertNotIn("waypoint-broker.exe", build.HELPERS)
+
     def test_duplicate_payload_rejected(self):
         self.fixture()
         with zipfile.ZipFile(self.archive, "a") as bundle:
