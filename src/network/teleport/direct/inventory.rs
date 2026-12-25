@@ -241,6 +241,7 @@ impl Inventory {
             self.switches = old;
             return false;
         }
+        self.cache.clear_managed(id);
         true
     }
 

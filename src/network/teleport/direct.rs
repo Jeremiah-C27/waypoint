@@ -3,6 +3,11 @@
 pub mod background;
 pub mod inventory;
 pub mod page;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Site Manager health has no approved live caller")
+)]
+pub mod provider;
 use inventory::Inventory;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

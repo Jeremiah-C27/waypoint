@@ -613,6 +613,7 @@ impl Direct {
                     op,
                     Action::Networks | Action::Disconnect | Action::Status | Action::Connect
                 ) {
+                    next.cache.invalidate_managed();
                     if next.cache.checked.is_some() {
                         std::mem::swap(&mut next.switches, &mut self.inventory.switches);
                         if !next.valid(&sites) {
