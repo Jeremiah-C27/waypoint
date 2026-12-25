@@ -63,8 +63,9 @@ impl Read {
     }
 }
 
-/// The helper may send this only when one Site Manager key supplied every
-/// device in the row. `read_at` is when that device read finished.
+/// The helper may send this only when one Site Manager key was the sole
+/// source of the row's device read, whether that read succeeded or failed.
+/// `read_at` is when that device read finished.
 #[derive(Deserialize)]
 pub struct Managed {
     pub org: String,
@@ -117,10 +118,11 @@ fn now() -> u64 {
 }
 
 impl Entry {
+    pub fn matches_site(&self, s: &Console) -> bool {
+        self.host == s.host && self.reference == s.reference && !self.reference.is_empty()
+    }
     fn valid(&self, s: &Console, at: u64) -> bool {
-        self.host == s.host
-            && self.reference == s.reference
-            && !self.reference.is_empty()
+        self.matches_site(s)
             && self.networks.len() <= 512
             && self.networks.iter().all(Network::valid)
             && self.devices.len() <= 4096

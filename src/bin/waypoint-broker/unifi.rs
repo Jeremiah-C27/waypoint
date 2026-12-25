@@ -145,16 +145,45 @@ mod tests {
             *value.pointer_mut(path).unwrap() = json!("other");
             assert_eq!(read(&value), Err(Fault::Mismatch), "{path}");
         }
-        let mut value = north();
-        value["record"]["org"] = json!("");
-        assert_eq!(
-            decode(
-                value.to_string().as_bytes(),
-                Binding { org: "", ..NORTH },
-                NOW
+    }
+
+    #[test]
+    fn empty_approved_identifiers_reject_records_and_faults() {
+        for (path, binding) in [
+            ("/record/org", Binding { org: "", ..NORTH }),
+            (
+                "/record/console",
+                Binding {
+                    console: "",
+                    ..NORTH
+                },
             ),
-            Err(Fault::Mismatch)
-        );
+            ("/record/site", Binding { site: "", ..NORTH }),
+            (
+                "/record/gateway/id",
+                Binding {
+                    gateway: "",
+                    ..NORTH
+                },
+            ),
+            (
+                "/record/device/id",
+                Binding {
+                    device: "",
+                    ..NORTH
+                },
+            ),
+        ] {
+            let mut value = north();
+            *value.pointer_mut(path).unwrap() = json!("");
+            for value in [value, json!({"fault":"denied"})] {
+                assert_eq!(
+                    decode(value.to_string().as_bytes(), binding, NOW),
+                    Err(Fault::Mismatch),
+                    "{path}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -209,25 +238,67 @@ mod tests {
     }
 
     #[test]
-    fn links_are_reported_per_node() {
-        for (link, expected) in [
-            ("offline", Health::Offline),
-            ("unknown", Health::Unavailable),
+    fn each_signal_affects_only_its_own_check() {
+        for (path, value, affected, expected) in [
+            (
+                "/record/site_link",
+                json!("offline"),
+                Check::SiteHealth,
+                Health::Offline,
+            ),
+            (
+                "/record/site_link",
+                json!("unknown"),
+                Check::SiteHealth,
+                Health::Unavailable,
+            ),
+            (
+                "/record/gateway/link",
+                json!("offline"),
+                Check::GatewayHealth,
+                Health::Offline,
+            ),
+            (
+                "/record/gateway/link",
+                json!("unknown"),
+                Check::GatewayHealth,
+                Health::Unavailable,
+            ),
+            (
+                "/record/gateway",
+                Value::Null,
+                Check::GatewayHealth,
+                Health::Unavailable,
+            ),
+            (
+                "/record/device/link",
+                json!("offline"),
+                Check::DeviceHealth,
+                Health::Offline,
+            ),
+            (
+                "/record/device/link",
+                json!("unknown"),
+                Check::DeviceHealth,
+                Health::Unavailable,
+            ),
+            (
+                "/record/device",
+                Value::Null,
+                Check::DeviceHealth,
+                Health::Unavailable,
+            ),
         ] {
-            let mut value = north();
-            value["record"]["gateway"]["link"] = json!(link);
-            assert_eq!(health(read(&value), Check::SiteHealth), Health::Healthy);
-            value["record"]["site_link"] = json!(link);
-            assert_eq!(health(read(&value), Check::SiteHealth), expected);
-            assert_eq!(health(read(&value), Check::GatewayHealth), expected);
-            assert_eq!(health(read(&value), Check::DeviceHealth), Health::Healthy);
+            let mut record = north();
+            *record.pointer_mut(path).unwrap() = value;
+            for check in CHECKS {
+                let expected = if check == affected {
+                    expected
+                } else {
+                    Health::Healthy
+                };
+                assert_eq!(health(read(&record), check), expected, "{path} {check:?}");
+            }
         }
-        let mut value = north();
-        value["record"]["device"] = Value::Null;
-        assert_eq!(
-            health(read(&value), Check::DeviceHealth),
-            Health::Unavailable
-        );
-        assert_eq!(health(read(&value), Check::GatewayHealth), Health::Healthy);
     }
 }

@@ -24,7 +24,7 @@ fn collect(
     account: &str,
     binding: Binding<'_>,
 ) -> Result<Record, Fault> {
-    if account.is_empty() || inventory.subject != account {
+    if account.is_empty() || inventory.subject != account || !binding.complete() {
         return Err(Fault::Mismatch);
     }
     let site = sites
@@ -38,6 +38,13 @@ fn collect(
         return Err(Fault::Unavailable);
     }
     let entry = inventory.cache.get(&site.id).ok_or(Fault::Missing)?;
+    if !entry.matches_site(site) {
+        return Err(Fault::Mismatch);
+    }
+    let managed = entry.managed.as_ref().ok_or(Fault::Unverified)?;
+    if managed.org != binding.org {
+        return Err(Fault::Mismatch);
+    }
     match entry.state.map(|(_, devices)| devices) {
         Some(Read::Complete) => {}
         Some(Read::Denied | Read::NoGrant) => return Err(Fault::Denied),
@@ -45,10 +52,6 @@ fn collect(
         Some(Read::Limited) => return Err(Fault::Limited),
         Some(Read::Absent | Read::Missing | Read::Unresolved) => return Err(Fault::Missing),
         Some(Read::Unavailable | Read::Queued) | None => return Err(Fault::Unavailable),
-    }
-    let managed = entry.managed.as_ref().ok_or(Fault::Unverified)?;
-    if managed.org != binding.org {
-        return Err(Fault::Mismatch);
     }
     let node = |id: &str, gateway: bool| {
         inventory
@@ -140,13 +143,17 @@ mod tests {
         inventory.update_snapshot(serde_json::from_value::<Snapshot>(reply).unwrap(), &sites())
     }
 
-    fn loaded(reply: Value) -> Inventory {
+    fn loaded_for(reply: Value, sites: &[Console]) -> Inventory {
         let mut inventory = Inventory {
             subject: account(),
             ..Default::default()
         };
-        assert!(update(&mut inventory, reply));
+        assert!(inventory.update_snapshot(serde_json::from_value(reply).unwrap(), sites));
         inventory
+    }
+
+    fn loaded(reply: Value) -> Inventory {
+        loaded_for(reply, &sites())
     }
 
     fn fault(inventory: &Inventory, binding: Binding<'_>) -> Fault {
@@ -252,6 +259,162 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(fault(&empty, NORTH), Fault::Missing);
+    }
+
+    #[test]
+    fn provenance_is_settled_before_any_read_result() {
+        let clears: [fn(&mut Inventory); 3] = [
+            |i| i.cache.invalidate_managed(),
+            |i| i.cache.retain(&sites()),
+            |i| {
+                let row = serde_json::from_value(device("con-n", "gw-n", "gateway", "online"));
+                assert!(i.use_console_devices(&sites(), "con-n", vec![row.unwrap()]));
+            },
+        ];
+        for state in [
+            "read",
+            "denied",
+            "no_grant",
+            "expired",
+            "limited",
+            "unavailable",
+            "queued",
+            "absent",
+            "missing",
+            "unresolved",
+        ] {
+            let mut data = reply(clock());
+            data["rows"][0]["device_state"] = state.into();
+
+            let mut other = data.clone();
+            other["rows"][0]["managed"]["org"] = "org-s".into();
+            assert_eq!(fault(&loaded(other), NORTH), Fault::Mismatch, "{state}");
+
+            let mut unproven = data.clone();
+            unproven["rows"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("managed");
+            assert_eq!(
+                fault(&loaded(unproven), NORTH),
+                Fault::Unverified,
+                "{state}"
+            );
+
+            for clear in clears {
+                let mut inventory = loaded(data.clone());
+                clear(&mut inventory);
+                assert_eq!(fault(&inventory, NORTH), Fault::Unverified, "{state}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_approved_identifier_is_required() {
+        let inventory = loaded(reply(clock()));
+        for binding in [
+            Binding { org: "", ..NORTH },
+            Binding {
+                console: "",
+                ..NORTH
+            },
+            Binding { site: "", ..NORTH },
+            Binding {
+                gateway: "",
+                ..NORTH
+            },
+            Binding {
+                device: "",
+                ..NORTH
+            },
+        ] {
+            assert_eq!(fault(&inventory, binding), Fault::Mismatch);
+        }
+    }
+
+    #[test]
+    fn cached_rows_must_match_the_current_site_link() {
+        let inventory = loaded(reply(clock()));
+        for (host, reference) in [("con-n", "west"), ("con-x", "default"), ("con-n", "")] {
+            let mut current = sites();
+            current[0].host = host.into();
+            current[0].reference = reference.into();
+            let binding = Binding {
+                console: host,
+                ..NORTH
+            };
+            assert_eq!(
+                export(&inventory, &current, &account(), binding),
+                Outcome::Fault(Fault::Mismatch),
+                "{host}/{reference}"
+            );
+        }
+
+        let mut current = sites();
+        current[0].reference.clear();
+        let mut data = reply(clock());
+        data["rows"][0]["reference"] = "".into();
+        data["rows"][0]["networks"] = json!([]);
+        let inventory = loaded_for(data, &current);
+        assert_eq!(
+            export(&inventory, &current, &account(), NORTH),
+            Outcome::Fault(Fault::Mismatch)
+        );
+    }
+
+    #[test]
+    fn sites_sharing_a_console_stay_separate() {
+        const WEST: Binding<'static> = Binding {
+            site: "site-w",
+            gateway: "gw-w",
+            device: "dev-w",
+            ..NORTH
+        };
+        let mut current = sites();
+        let mut west = current[0].clone();
+        west.id = "site-w".into();
+        west.reference = "west".into();
+        current.push(west);
+        for site in &mut current {
+            site.online = true;
+        }
+
+        let mut data = reply(clock());
+        let mut row = data["rows"][0].clone();
+        row["id"] = "site-w".into();
+        row["reference"] = "west".into();
+        data["rows"].as_array_mut().unwrap().push(row);
+        for (id, kind, status, site) in [
+            ("gw-w", "gateway", "offline", Some("site-w")),
+            ("dev-w", "switch", "unknown", Some("site-w")),
+            ("dev-u", "switch", "online", None),
+        ] {
+            let mut row = device("con-n", id, kind, status);
+            row["site"] = site.into();
+            data["switches"].as_array_mut().unwrap().push(row);
+        }
+        let inventory = loaded_for(data, &current);
+        let record = |binding| match export(&inventory, &current, &account(), binding) {
+            Outcome::Record(record) => record,
+            Outcome::Fault(fault) => panic!("unexpected fault: {fault:?}"),
+        };
+
+        for (binding, gateway, device) in [
+            (NORTH, Link::Online, Link::Online),
+            (WEST, Link::Offline, Link::Unknown),
+        ] {
+            let record = record(binding);
+            assert_eq!(record.console, "con-n");
+            assert_eq!(record.site, binding.site);
+            assert_eq!(record.site_link, Link::Unknown);
+            assert_eq!(record.gateway.unwrap().link, gateway);
+            assert_eq!(record.device.unwrap().link, device);
+        }
+        for device in ["dev-n", "dev-u"] {
+            assert!(record(Binding { device, ..WEST }).device.is_none());
+        }
+        let gateway = "gw-n";
+        assert!(record(Binding { gateway, ..WEST }).gateway.is_none());
     }
 
     #[test]

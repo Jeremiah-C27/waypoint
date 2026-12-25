@@ -15,6 +15,12 @@ pub struct Binding<'a> {
     pub device: &'a str,
 }
 
+impl Binding<'_> {
+    pub fn complete(&self) -> bool {
+        ![self.org, self.console, self.site, self.gateway, self.device].contains(&"")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Fault {
@@ -65,6 +71,9 @@ pub enum Outcome {
 }
 
 pub fn decode(bytes: &[u8], binding: Binding<'_>, now: u64) -> Result<Record, Fault> {
+    if !binding.complete() {
+        return Err(Fault::Mismatch);
+    }
     if bytes.len() > LIMIT {
         return Err(Fault::Malformed);
     }
@@ -74,15 +83,7 @@ pub fn decode(bytes: &[u8], binding: Binding<'_>, now: u64) -> Result<Record, Fa
         Err(_) => return Err(Fault::Malformed),
     };
     let approved = |node: &Option<Node>, id: &str| node.as_ref().is_none_or(|n| n.id == id);
-    if [
-        binding.org,
-        binding.console,
-        binding.site,
-        binding.gateway,
-        binding.device,
-    ]
-    .contains(&"")
-        || record.org != binding.org
+    if record.org != binding.org
         || record.console != binding.console
         || record.site != binding.site
         || !approved(&record.gateway, binding.gateway)
