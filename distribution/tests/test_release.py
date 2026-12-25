@@ -213,9 +213,19 @@ class McpPreviewPackagingChecks(unittest.TestCase):
         self.root = Path(folder.name)
 
     def _valid_files(self, system, version="1.2.3"):
-        result = package_synthetic_preview(self.root, system, self.root / f"seed-{system}")
-        verified = mcp_preview.verify_archive(result["archive"])
-        return dict(verified["files"])
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            result = package_synthetic_preview(self.root, system, Path(folder), version)
+            return mcp_preview.verify_archive(result["archive"])["files"]
+
+    def test_preview_archive_names_require_a_complete_release_version(self):
+        for system in ("linux", "windows"):
+            for version in ("0.3.33", "1.2.3", "20.10.0"):
+                name = mcp_preview.archive_name(version, system)
+                self.assertEqual(mcp_preview.parse_archive_name(name), (version, system))
+            for invalid in ("1.22", "1.2", "1.02.3", "1.2.3.4", "1.2.3-beta"):
+                name = mcp_preview.archive_name("1.2.3", system).replace("1.2.3", invalid)
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    mcp_preview.parse_archive_name(name)
 
     def _repack(self, system, files, archive_path, version="1.2.3", *, recompute_sums=True, extra_entries=()):
         prefix = mcp_preview.bundle_dir_name(version)

@@ -21,7 +21,7 @@ BUNDLE_ID = "waypoint-mcp-preview"
 PREFIX = "Waypoint-MCP-Preview"
 SEMVER_RE = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}")
 ARCHIVE_RE = re.compile(
-    rf"{PREFIX}-((?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2})-(linux-x64\.tar\.gz|windows-x64\.zip)"
+    rf"{re.escape(PREFIX)}-({SEMVER_RE.pattern})-(linux-x64\.tar\.gz|windows-x64\.zip)"
 )
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 THUMBPRINT_RE = re.compile(r"[0-9A-Fa-f]{40}")
