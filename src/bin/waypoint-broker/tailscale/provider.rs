@@ -7,6 +7,7 @@ use super::{
 };
 use crate::session::{Check, Health, Site};
 use std::{
+    cell::Cell,
     net::Ipv4Addr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +16,7 @@ const NORTH_ACCOUNT_ID: &str = "11111111111111111111111111111111";
 const SOUTH_ACCOUNT_ID: &str = "22222222222222222222222222222222";
 const SHARED_SUBNET: &str = "10.20.0.0/16";
 const SHARED_TARGET: Ipv4Addr = Ipv4Addr::new(10, 20, 0, 8);
+const PREVIEW_STEP_SECS: u64 = 2;
 
 const NORTH_STATUS_JSON: &str = r#"{"State":"Running","Login":"","Network":"north.example.test","IP":"100.64.0.10","User":"fixture-north@example.test","Peers":[{"Addresses":["100.64.0.11","fd7a:115c:a1e0::11"],"RouterID":"north","Name":"edge.example.test","IP":"100.64.0.11","Online":true,"Path":"Direct","Routes":["10.20.0.0/16"]}],"Rates":[12.5,8.0]}"#;
 const SOUTH_STATUS_JSON: &str = r#"{"State":"Running","Login":"","Network":"south.example.test","IP":"100.64.0.20","User":"fixture-south@example.test","Peers":[{"Addresses":["100.64.0.21","fd7a:115c:a1e0::21"],"RouterID":"south","Name":"edge.example.test","IP":"100.64.0.21","Online":true,"Path":"DERP · nyc","Routes":["10.20.0.0/16"]}],"Rates":[4.0,3.5]}"#;
@@ -165,10 +167,18 @@ pub(super) fn site_binding(site: Site) -> SiteBinding {
     }
 }
 
-pub(super) struct TailscaleProvider<S, P> {
+struct ObservedRoute {
+    observed_at: u64,
+    route: AttributedRoute,
+}
+
+type WallClock = fn() -> Result<u64, ObservationError>;
+
+pub(super) struct TailscaleProvider<S, P, C = WallClock> {
     mode: ProviderMode,
     source: S,
     probe: P,
+    clock: C,
 }
 
 impl<S: ObservationSource, P: ServiceProbe> TailscaleProvider<S, P> {
@@ -177,9 +187,29 @@ impl<S: ObservationSource, P: ServiceProbe> TailscaleProvider<S, P> {
             mode,
             source,
             probe,
+            clock: current_epoch_secs,
         }
     }
 
+    pub(super) fn with_clock<C: Fn() -> Result<u64, ObservationError>>(
+        self,
+        clock: C,
+    ) -> TailscaleProvider<S, P, C> {
+        TailscaleProvider {
+            mode: self.mode,
+            source: self.source,
+            probe: self.probe,
+            clock,
+        }
+    }
+}
+
+impl<S, P, C> TailscaleProvider<S, P, C>
+where
+    S: ObservationSource,
+    P: ServiceProbe,
+    C: Fn() -> Result<u64, ObservationError>,
+{
     pub(super) fn evaluate(
         &self,
         binding: &SiteBinding,
@@ -215,16 +245,19 @@ impl<S: ObservationSource, P: ServiceProbe> TailscaleProvider<S, P> {
                 return Err(Health::Unavailable);
             }
         };
+        let Ok(now) = (self.clock)() else {
+            return Err(Health::Unavailable);
+        };
         let Some(observation) = select_account(&snapshot.accounts, &binding.account) else {
             return Err(Health::Unavailable);
         };
         if !observation.status.is_valid() {
             return Err(Health::Unavailable);
         }
-        let Some(age) = snapshot.captured_at.checked_sub(observation.observed_at) else {
+        if observation.observed_at > snapshot.captured_at || snapshot.captured_at > now {
             return Err(Health::Unavailable);
-        };
-        if age > MAX_OBSERVATION_AGE_SECS {
+        }
+        if now - observation.observed_at > MAX_OBSERVATION_AGE_SECS {
             return Err(Health::Stale);
         }
         if observation.crashed {
@@ -249,9 +282,14 @@ impl<S: ObservationSource, P: ServiceProbe> TailscaleProvider<S, P> {
         }
     }
 
-    fn attributed_route(&self, binding: &SiteBinding) -> Result<AttributedRoute, Health> {
+    fn attributed_route(&self, binding: &SiteBinding) -> Result<ObservedRoute, Health> {
         let observation = self.connection_observation(binding)?;
-        attribute_route(&observation.status, &binding.route).map_err(RouteError::into_health)
+        let route = attribute_route(&observation.status, &binding.route)
+            .map_err(RouteError::into_health)?;
+        Ok(ObservedRoute {
+            observed_at: observation.observed_at,
+            route,
+        })
     }
 
     fn service_health(&self, binding: &SiteBinding, cancelled: &impl Fn() -> bool) -> Health {
@@ -265,9 +303,9 @@ impl<S: ObservationSource, P: ServiceProbe> TailscaleProvider<S, P> {
         let request = ProbeRequest {
             account_id: binding.account.account_id.clone(),
             tailnet_id: binding.account.tailnet_id.clone(),
-            router_id: pre.router_id.clone(),
-            subnet: pre.subnet,
-            target: pre.target,
+            router_id: pre.route.router_id.clone(),
+            subnet: pre.route.subnet,
+            target: pre.route.target,
             service,
             port: service.port(),
             isolation: ProbeIsolation::AccountNetstackOnly,
@@ -276,6 +314,9 @@ impl<S: ObservationSource, P: ServiceProbe> TailscaleProvider<S, P> {
             return Health::Unavailable;
         }
         let outcome = self.probe.probe(&request);
+        let Ok(probe_completed_at) = (self.clock)() else {
+            return Health::Unavailable;
+        };
         if cancelled() {
             return Health::Unavailable;
         }
@@ -283,7 +324,8 @@ impl<S: ObservationSource, P: ServiceProbe> TailscaleProvider<S, P> {
             Ok(route) => route,
             Err(health) => return health,
         };
-        if pre != post {
+        // Whole-second timestamps cannot order events within a second, so a tie is not proof.
+        if post.observed_at <= probe_completed_at.max(pre.observed_at) || pre.route != post.route {
             return Health::Unavailable;
         }
         match outcome {
@@ -322,11 +364,15 @@ pub(super) fn preview_snapshot(captured_at: u64) -> Result<ParallelSnapshot, Obs
     })
 }
 
-struct PreviewSource;
+struct PreviewSource<'a> {
+    clock: &'a Cell<u64>,
+}
 
-impl ObservationSource for PreviewSource {
+impl ObservationSource for PreviewSource<'_> {
     fn snapshot(&self) -> Result<ParallelSnapshot, ObservationError> {
-        preview_snapshot(current_epoch_secs()?)
+        let captured_at = self.clock.get() + PREVIEW_STEP_SECS;
+        self.clock.set(captured_at);
+        preview_snapshot(captured_at)
     }
 }
 
@@ -353,11 +399,16 @@ impl ServiceProbe for PreviewProbe {
 }
 
 pub(super) fn preview(site: Site, check: Check) -> Health {
+    let Ok(started_at) = current_epoch_secs() else {
+        return Health::Unavailable;
+    };
+    let clock = Cell::new(started_at);
     let provider = TailscaleProvider::new(
         ProviderMode::from_live_flag(false),
-        PreviewSource,
+        PreviewSource { clock: &clock },
         PreviewProbe,
-    );
+    )
+    .with_clock(|| Ok(clock.get()));
     let binding = site_binding(site);
     provider.evaluate(&binding, check, &|| false)
 }

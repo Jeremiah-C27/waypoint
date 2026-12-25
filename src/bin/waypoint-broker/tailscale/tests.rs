@@ -47,25 +47,66 @@ impl ObservationSource for FixedSource {
     }
 }
 
-struct SequenceSource {
-    snapshots: RefCell<VecDeque<Result<ParallelSnapshot, ObservationError>>>,
+struct RefreshingSource {
+    latest: RefCell<ParallelSnapshot>,
 }
 
-impl SequenceSource {
-    fn new(items: Vec<Result<ParallelSnapshot, ObservationError>>) -> Self {
+impl RefreshingSource {
+    fn new(snapshot: ParallelSnapshot) -> Self {
         Self {
-            snapshots: RefCell::new(items.into()),
+            latest: RefCell::new(snapshot),
+        }
+    }
+
+    fn now(&self) -> Result<u64, ObservationError> {
+        Ok(self.latest.borrow().captured_at)
+    }
+}
+
+impl ObservationSource for RefreshingSource {
+    fn snapshot(&self) -> Result<ParallelSnapshot, ObservationError> {
+        let mut latest = self.latest.borrow_mut();
+        latest.captured_at += 2;
+        for account in &mut latest.accounts {
+            account.observed_at += 2;
+        }
+        Ok(latest.clone())
+    }
+}
+
+struct SequenceSource<'a> {
+    clock: &'a Cell<u64>,
+    snapshots: RefCell<VecDeque<ParallelSnapshot>>,
+}
+
+impl<'a> SequenceSource<'a> {
+    fn new(clock: &'a Cell<u64>, snapshots: Vec<ParallelSnapshot>) -> Self {
+        Self {
+            clock,
+            snapshots: RefCell::new(snapshots.into()),
         }
     }
 }
 
-impl ObservationSource for SequenceSource {
+impl ObservationSource for SequenceSource<'_> {
     fn snapshot(&self) -> Result<ParallelSnapshot, ObservationError> {
-        self.snapshots
+        let snapshot = self
+            .snapshots
             .borrow_mut()
             .pop_front()
-            .unwrap_or(Err(ObservationError::Unavailable))
+            .ok_or(ObservationError::Unavailable)?;
+        self.clock.set(self.clock.get().max(snapshot.captured_at));
+        Ok(snapshot)
     }
+}
+
+fn provider_at<S: ObservationSource, P: ServiceProbe>(
+    now: u64,
+    source: S,
+    probe: P,
+) -> TailscaleProvider<S, P, impl Fn() -> Result<u64, ObservationError>> {
+    TailscaleProvider::new(ProviderMode::SyntheticPreview, source, probe)
+        .with_clock(move || Ok(now))
 }
 
 struct RecordingProbe<F> {
@@ -168,11 +209,12 @@ fn helper_json_ingest_parses_waypoint_tailnets_payloads_and_rejects_malformed_da
     let parsed = parsed.unwrap();
     assert_eq!(parsed.status.state, "Running");
     assert_eq!(parsed.status.peers.len(), 1);
-    let source = FixedSource::ok(ParallelSnapshot {
+    let source = RefreshingSource::new(ParallelSnapshot {
         captured_at: NOW,
         accounts: vec![parsed],
     });
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe)
+        .with_clock(|| source.now());
     assert_eq!(
         provider.evaluate(&north, Check::RouteStatus, &|| false),
         Health::Healthy
@@ -220,8 +262,7 @@ fn helper_json_ingest_parses_waypoint_tailnets_payloads_and_rejects_malformed_da
             captured_at: NOW,
             accounts: vec![obs],
         });
-        let provider =
-            TailscaleProvider::new(ProviderMode::SyntheticPreview, &bad_source, PreviewProbe);
+        let provider = provider_at(NOW, &bad_source, PreviewProbe);
         assert_eq!(
             provider.evaluate(&north, Check::ConnectionHealth, &|| false),
             Health::Unavailable
@@ -238,7 +279,7 @@ fn overlapping_parallel_accounts_never_fall_back_across_accounts() {
 
     let mut snapshot = preview_snapshot(NOW).unwrap();
     snapshot.accounts[1].status.peers[0].routes.clear();
-    let source = FixedSource::ok(snapshot);
+    let source = RefreshingSource::new(snapshot);
     let probe = RecordingProbe::new(|req| {
         if req.account_id == north.account.account_id {
             ProbeOutcome::Reachable
@@ -246,7 +287,8 @@ fn overlapping_parallel_accounts_never_fall_back_across_accounts() {
             ProbeOutcome::Unavailable
         }
     });
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe)
+        .with_clock(|| source.now());
 
     assert_eq!(
         provider.evaluate(&south, Check::ConnectionHealth, &|| false),
@@ -279,7 +321,7 @@ fn overlapping_parallel_accounts_never_fall_back_across_accounts() {
     let mut disconnected_north = preview_snapshot(NOW).unwrap();
     disconnected_north.accounts[0].status.state = "Stopped".into();
     let source = FixedSource::ok(disconnected_north);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    let provider = provider_at(NOW, &source, PreviewProbe);
     assert_eq!(
         provider.evaluate(&north, Check::ConnectionHealth, &|| false),
         Health::Offline
@@ -305,9 +347,10 @@ fn scoped_route_attribution_blocks_contested_broader_narrower_and_failover_route
     let check_peers = |peers: Vec<PeerObservation>, expected_route: Health| {
         let mut snapshot = preview_snapshot(NOW).unwrap();
         snapshot.accounts[0].status.peers = peers;
-        let source = FixedSource::ok(snapshot);
+        let source = RefreshingSource::new(snapshot);
         let probe = RecordingProbe::new(|_| ProbeOutcome::Reachable);
-        let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+        let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe)
+            .with_clock(|| source.now());
         assert_eq!(
             provider.evaluate(&north, Check::ConnectionHealth, &|| false),
             Health::Healthy
@@ -501,7 +544,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
         snapshot.accounts[0].status.state = state.into();
         let source = FixedSource::ok(snapshot);
         let probe = RecordingProbe::new(|_| ProbeOutcome::Reachable);
-        let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+        let provider = provider_at(NOW, &source, &probe);
         for check in [
             Check::ConnectionHealth,
             Check::RouteStatus,
@@ -519,7 +562,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
     let mut inactive = preview_snapshot(NOW).unwrap();
     inactive.accounts[0].session_active = false;
     let source = FixedSource::ok(inactive);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    let provider = provider_at(NOW, &source, PreviewProbe);
     assert_eq!(
         provider.evaluate(&north, Check::ConnectionHealth, &|| false),
         Health::Offline
@@ -528,7 +571,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
     let mut crashed = preview_snapshot(NOW).unwrap();
     crashed.accounts[0].crashed = true;
     let source = FixedSource::ok(crashed);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    let provider = provider_at(NOW, &source, PreviewProbe);
     assert_eq!(
         provider.evaluate(&north, Check::ConnectionHealth, &|| false),
         Health::Unavailable
@@ -537,7 +580,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
     let mut boundary_fresh = preview_snapshot(NOW).unwrap();
     boundary_fresh.accounts[0].observed_at = NOW - MAX_OBSERVATION_AGE_SECS;
     let source = FixedSource::ok(boundary_fresh);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    let provider = provider_at(NOW, &source, PreviewProbe);
     assert_eq!(
         provider.evaluate(&north, Check::ConnectionHealth, &|| false),
         Health::Healthy
@@ -547,7 +590,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
     stale.accounts[0].observed_at = NOW - MAX_OBSERVATION_AGE_SECS - 1;
     let source = FixedSource::ok(stale);
     let probe = RecordingProbe::new(|_| ProbeOutcome::Reachable);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+    let provider = provider_at(NOW, &source, &probe);
     for check in [
         Check::ConnectionHealth,
         Check::RouteStatus,
@@ -560,7 +603,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
     let mut future = preview_snapshot(NOW).unwrap();
     future.accounts[0].observed_at = NOW + 1;
     let source = FixedSource::ok(future);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    let provider = provider_at(NOW, &source, PreviewProbe);
     assert_eq!(
         provider.evaluate(&north, Check::ConnectionHealth, &|| false),
         Health::Unavailable
@@ -587,8 +630,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
         let mut snapshot = preview_snapshot(NOW).unwrap();
         snapshot.accounts[0].identity = drifted;
         let source = FixedSource::ok(snapshot);
-        let provider =
-            TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+        let provider = provider_at(NOW, &source, PreviewProbe);
         assert_eq!(
             provider.evaluate(&north, Check::ConnectionHealth, &|| false),
             Health::Unavailable
@@ -599,7 +641,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
     let cloned = duplicate.accounts[0].clone();
     duplicate.accounts.push(cloned);
     let source = FixedSource::ok(duplicate);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    let provider = provider_at(NOW, &source, PreviewProbe);
     assert_eq!(
         provider.evaluate(&north, Check::ConnectionHealth, &|| false),
         Health::Unavailable
@@ -607,8 +649,7 @@ fn connection_states_identity_pinning_and_freshness_fail_closed() {
 
     for error in [ObservationError::Unavailable, ObservationError::Malformed] {
         let source = FixedSource::err(error);
-        let provider =
-            TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+        let provider = provider_at(NOW, &source, PreviewProbe);
         assert_eq!(
             provider.evaluate(&north, Check::ConnectionHealth, &|| false),
             Health::Unavailable
@@ -644,7 +685,7 @@ fn predefined_services_forbid_route_changes_credentials_and_arbitrary_targets() 
 
     let source = FixedSource::ok(preview_snapshot(NOW).unwrap());
     let probe = RecordingProbe::new(|_| ProbeOutcome::Reachable);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+    let provider = provider_at(NOW, &source, &probe);
 
     let mut windows_route = site_binding(Site::FixtureNorth);
     windows_route.service_name = "Windows";
@@ -681,7 +722,7 @@ fn mid_probe_cancellation_or_route_drift_discards_probe_result() {
 
     let source = FixedSource::ok(preview_snapshot(NOW).unwrap());
     let probe = RecordingProbe::new(|_| ProbeOutcome::Reachable);
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+    let provider = provider_at(NOW, &source, &probe);
     assert_eq!(
         provider.evaluate(&north, Check::ServiceHealth, &|| true),
         Health::Unavailable
@@ -701,7 +742,7 @@ fn mid_probe_cancellation_or_route_drift_discards_probe_result() {
         cancelled.set(true);
         ProbeOutcome::Reachable
     });
-    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+    let provider = provider_at(NOW, &source, &probe);
     assert_eq!(
         provider.evaluate(&north, Check::ServiceHealth, &|| cancelled.get()),
         Health::Unavailable
@@ -709,33 +750,135 @@ fn mid_probe_cancellation_or_route_drift_discards_probe_result() {
     assert_eq!(probe.calls.get(), 1);
 
     let pre = preview_snapshot(NOW).unwrap();
-    let mut withdrawn = pre.clone();
+    let unchanged = preview_snapshot(NOW + 2).unwrap();
+    let mut withdrawn = unchanged.clone();
     withdrawn.accounts[0].status.peers[0].routes.clear();
-    let mut router_failover = pre.clone();
+    let mut router_failover = unchanged.clone();
     router_failover.accounts[0].status.peers[0].router_id = "north-backup".into();
-    let mut router_ip_changed = pre.clone();
+    let mut router_ip_changed = unchanged.clone();
     router_ip_changed.accounts[0].status.peers[0].ip = "100.64.0.99".into();
     router_ip_changed.accounts[0].status.peers[0].addresses =
         vec!["100.64.0.99".parse::<IpAddr>().unwrap()];
-    let mut account_ip_changed = pre.clone();
+    let mut account_ip_changed = unchanged.clone();
     account_ip_changed.accounts[0].status.ip = "100.64.0.19".into();
-    let mut stale_post = pre.clone();
-    stale_post.accounts[0].observed_at = NOW - MAX_OBSERVATION_AGE_SECS - 1;
+    let mut stale_post = unchanged.clone();
+    stale_post.accounts[0].observed_at = stale_post.captured_at - MAX_OBSERVATION_AGE_SECS - 1;
 
     for (post, expected) in [
+        (unchanged, Health::Healthy),
         (withdrawn, Health::Unavailable),
         (router_failover, Health::Unavailable),
         (router_ip_changed, Health::Unavailable),
         (account_ip_changed, Health::Unavailable),
         (stale_post, Health::Stale),
     ] {
-        let source = SequenceSource::new(vec![Ok(pre.clone()), Ok(post)]);
+        let clock = Cell::new(NOW);
+        let source = SequenceSource::new(&clock, vec![pre.clone(), post]);
         let probe = RecordingProbe::new(|_| ProbeOutcome::Reachable);
-        let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe);
+        let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe)
+            .with_clock(|| Ok(clock.get()));
         assert_eq!(
             provider.evaluate(&north, Check::ServiceHealth, &|| false),
             expected
         );
         assert_eq!(probe.calls.get(), 1);
+    }
+}
+
+#[test]
+fn cached_snapshot_ages_out_against_the_provider_clock() {
+    let north = site_binding(Site::FixtureNorth);
+    let cached = preview_snapshot(NOW).unwrap();
+    let observed_at = cached.accounts[0].observed_at;
+    assert!(cached.captured_at - observed_at <= MAX_OBSERVATION_AGE_SECS);
+    let source = FixedSource::ok(cached);
+
+    for (now, expected) in [
+        (observed_at - 1, Health::Unavailable),
+        (NOW - 1, Health::Unavailable),
+        (NOW, Health::Healthy),
+        (observed_at + MAX_OBSERVATION_AGE_SECS, Health::Healthy),
+        (observed_at + MAX_OBSERVATION_AGE_SECS + 1, Health::Stale),
+        (NOW + 86_400, Health::Stale),
+    ] {
+        let provider = provider_at(now, &source, PreviewProbe);
+        for check in [Check::ConnectionHealth, Check::RouteStatus] {
+            assert_eq!(
+                provider.evaluate(&north, check, &|| false),
+                expected,
+                "{now}"
+            );
+        }
+    }
+
+    let wall_clock = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe);
+    assert_eq!(
+        wall_clock.evaluate(&north, Check::ConnectionHealth, &|| false),
+        Health::Stale
+    );
+
+    let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, PreviewProbe)
+        .with_clock(|| Err(ObservationError::Unavailable));
+    assert_eq!(
+        provider.evaluate(&north, Check::ConnectionHealth, &|| false),
+        Health::Unavailable
+    );
+}
+
+#[test]
+fn service_health_requires_an_observation_taken_after_the_probe() {
+    let north = site_binding(Site::FixtureNorth);
+    let pre = preview_snapshot(NOW).unwrap();
+    let completed_at = NOW + 3;
+    let snapshot_observed_at = |observed_at: u64| {
+        let snapshot = preview_snapshot(observed_at + 1).unwrap();
+        assert_eq!(snapshot.accounts[0].observed_at, observed_at);
+        snapshot
+    };
+    let mut recaptured = pre.clone();
+    recaptured.captured_at = completed_at + 1;
+
+    for (case, completed_at, post, expected) in [
+        ("replayed", completed_at, pre.clone(), Health::Unavailable),
+        ("recaptured", completed_at, recaptured, Health::Unavailable),
+        (
+            "mid-probe",
+            completed_at,
+            snapshot_observed_at(completed_at - 1),
+            Health::Unavailable,
+        ),
+        (
+            "same second",
+            completed_at,
+            snapshot_observed_at(completed_at),
+            Health::Unavailable,
+        ),
+        (
+            "replayed across a clock step back",
+            NOW - 5,
+            pre.clone(),
+            Health::Unavailable,
+        ),
+        (
+            "fresh",
+            completed_at,
+            snapshot_observed_at(completed_at + 1),
+            Health::Healthy,
+        ),
+    ] {
+        let clock = Cell::new(NOW);
+        let source = SequenceSource::new(&clock, vec![pre.clone(), post]);
+        let probe = RecordingProbe::new(|_| {
+            clock.set(completed_at);
+            ProbeOutcome::Reachable
+        });
+        let provider = TailscaleProvider::new(ProviderMode::SyntheticPreview, &source, &probe)
+            .with_clock(|| Ok(clock.get()));
+        assert_eq!(
+            provider.evaluate(&north, Check::ServiceHealth, &|| false),
+            expected,
+            "{case}"
+        );
+        assert_eq!(probe.calls.get(), 1, "{case}");
     }
 }
