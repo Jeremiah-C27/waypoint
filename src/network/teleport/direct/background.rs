@@ -63,6 +63,15 @@ impl Read {
     }
 }
 
+/// The helper may send this only when one Site Manager key was the sole
+/// source of the row's device read, whether that read succeeded or failed.
+/// `read_at` is when that device read finished.
+#[derive(Deserialize)]
+pub struct Managed {
+    pub org: String,
+    pub read_at: u64,
+}
+
 #[derive(Deserialize)]
 struct Row {
     id: String,
@@ -72,6 +81,7 @@ struct Row {
     device_state: Read,
     #[serde(default)]
     networks: Vec<Network>,
+    managed: Option<Managed>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +106,8 @@ pub struct Entry {
     pub devices_at: u64,
     #[serde(skip)]
     pub state: Option<(Read, Read)>,
+    #[serde(skip)]
+    pub managed: Option<Managed>,
 }
 
 fn now() -> u64 {
@@ -106,10 +118,11 @@ fn now() -> u64 {
 }
 
 impl Entry {
+    pub fn matches_site(&self, s: &Console) -> bool {
+        self.host == s.host && self.reference == s.reference && !self.reference.is_empty()
+    }
     fn valid(&self, s: &Console, at: u64) -> bool {
-        self.host == s.host
-            && self.reference == s.reference
-            && !self.reference.is_empty()
+        self.matches_site(s)
             && self.networks.len() <= 512
             && self.networks.iter().all(Network::valid)
             && self.devices.len() <= 4096
@@ -152,6 +165,11 @@ impl Cache {
     }
     pub fn get(&self, id: &str) -> Option<&Entry> {
         self.data.entries.get(id)
+    }
+    pub fn clear_managed(&mut self, id: &str) {
+        if let Some(entry) = self.data.entries.get_mut(id) {
+            entry.managed = None;
+        }
     }
     pub fn suggestions(&self, site: &Console) -> (Vec<String>, bool) {
         if !site.manual() {
@@ -222,11 +240,17 @@ impl Cache {
         self.data.subject = subject.to_owned();
         self.retain(sites);
     }
+    pub fn invalidate_managed(&mut self) {
+        for entry in self.data.entries.values_mut() {
+            entry.managed = None;
+        }
+    }
     pub fn retain(&mut self, sites: &[Console]) {
         let before = self.data.entries.len();
         if before == 0 {
             return;
         }
+        self.invalidate_managed();
         let current: HashMap<_, _> = sites.iter().map(|s| (&s.id, s)).collect();
         let at = now();
         self.data
@@ -271,6 +295,7 @@ impl Inventory {
                 || r.networks.len() > 512
                 || !r.networks.iter().all(Network::valid)
                 || (r.reference.is_empty() && !r.networks.is_empty())
+                || r.managed.as_ref().is_some_and(|m| !super::identity(&m.org))
             {
                 return false;
             }
@@ -307,6 +332,7 @@ impl Inventory {
                 recent.entry(id.clone()).or_default().push(d);
             }
         }
+        let mixed: HashSet<String> = recent.keys().cloned().collect();
         for (id, rows) in recent {
             self.use_console_devices(sites, &id, rows);
         }
@@ -338,6 +364,7 @@ impl Inventory {
             entry.host = r.host;
             entry.reference = r.reference;
             entry.state = Some((r.network_state, r.device_state));
+            entry.managed = r.managed.filter(|_| !mixed.contains(&r.id));
             if !keep || !r.network_state.transient() || !r.networks.is_empty() {
                 entry.networks = r.networks;
                 entry.networks_at = at;
