@@ -8,12 +8,13 @@ mod tests;
 mod unifi;
 
 use eframe::egui;
-use session::{Request, Session, State};
+use session::{Event, Refusal, Request, Session, State};
 use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 const LIMIT: u64 = 4096;
 const WRITE_LIMIT: Duration = Duration::from_secs(2);
@@ -39,14 +40,56 @@ struct Preview {
     writing_since: Option<Instant>,
 }
 
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.clear_pairing();
+    }
+}
+
 impl Preview {
-    fn begin_delivery(&mut self, now: Instant, health: bool) -> io::Result<()> {
+    fn clear_pairing(&mut self) {
+        self.code.zeroize();
+        self.entered.zeroize();
+    }
+
+    fn finish(&mut self, now: Instant, malformed: bool) {
         self.session.tick(now);
+        if malformed {
+            self.session.refuse(now, Refusal::Malformed);
+        }
+        self.session.disconnect(now);
+        self.closed = true;
+        self.clear_pairing();
+    }
+
+    fn settle(&mut self, now: Instant) {
+        self.session.tick(now);
+        if !matches!(self.session.state, State::New | State::Pending) {
+            self.clear_pairing();
+        }
+    }
+
+    fn paired(&self) -> bool {
+        !self.code.is_empty() && self.entered.eq_ignore_ascii_case(&self.code)
+    }
+
+    fn decide(&mut self, allow: bool, now: Instant) {
+        if !allow || self.paired() {
+            self.session.decide(allow, now);
+        }
+        self.settle(now);
+    }
+
+    fn begin_delivery(&mut self, now: Instant, health: bool) -> io::Result<()> {
+        self.settle(now);
         if self.closed
             || (health
                 && (self.session.state != State::Active
                     || self.session.remaining(now) <= WRITE_LIMIT.as_secs()))
         {
+            if health {
+                self.session.undelivered(now);
+            }
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.writing_since = Some(now);
@@ -54,11 +97,16 @@ impl Preview {
     }
 
     fn must_stop(&mut self, now: Instant) -> bool {
-        self.session.tick(now);
-        self.writing_since.is_some_and(|start| {
+        let active = self.session.state == State::Active;
+        self.settle(now);
+        let stop = self.writing_since.is_some_and(|start| {
             now.saturating_duration_since(start) >= WRITE_LIMIT
-                || self.session.state == State::Expired
-        })
+                || (active && self.session.state == State::Expired)
+        });
+        if stop {
+            self.clear_pairing();
+        }
+        stop
     }
 }
 
@@ -73,10 +121,11 @@ fn deliver(
         p.begin_delivery(Instant::now(), health)?;
     }
     let result = output.write_all(bytes).and_then(|()| output.flush());
-    shared
-        .lock()
-        .map_err(|_| io::ErrorKind::BrokenPipe)?
-        .writing_since = None;
+    let mut p = shared.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+    p.writing_since = None;
+    if health && result.is_err() {
+        p.session.undelivered(Instant::now());
+    }
     result
 }
 
@@ -87,10 +136,19 @@ fn serve(
 ) -> io::Result<()> {
     let result = exchange(shared, &mut input, &mut output);
     if let Ok(mut p) = shared.lock() {
-        p.session.revoke();
-        p.closed = true;
+        let malformed = result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData);
+        p.finish(Instant::now(), malformed);
     }
     result
+}
+
+#[derive(serde::Serialize)]
+struct PairingReply<'a> {
+    #[serde(flatten)]
+    reply: &'a session::Reply,
+    pairing: &'a str,
 }
 
 fn exchange(
@@ -101,23 +159,60 @@ fn exchange(
     while let Some(request) = frame(input)? {
         let mut preview = shared.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
         let pairing = matches!(request, Request::Pair { .. });
+        let releasing = matches!(request, Request::Release {});
         let reply = preview.session.handle(request, Instant::now());
-        let mut response = serde_json::to_value(&reply)?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(256));
         if pairing && reply.state == State::Pending {
-            response["pairing"] = serde_json::Value::String(preview.code.clone());
+            serde_json::to_writer(
+                &mut *bytes,
+                &PairingReply {
+                    reply: &reply,
+                    pairing: &preview.code,
+                },
+            )?;
+        } else {
+            serde_json::to_writer(&mut *bytes, &reply)?;
         }
-        let mut bytes = serde_json::to_vec(&response)?;
         bytes.push(b'\n');
         drop(preview);
         deliver(shared, output, &bytes, reply.health.is_some())?;
-        if reply.state == State::Released {
+        if releasing {
             break;
         }
     }
     Ok(())
 }
 
+fn describe(event: Event) -> &'static str {
+    match event {
+        Event::Requested => "Access requested",
+        Event::Allowed => "Access granted",
+        Event::Read => "Health checked",
+        Event::Undelivered => "Result not delivered",
+        Event::Denied => "Request denied",
+        Event::Expired => "Time expired",
+        Event::Revoked => "Access revoked",
+        Event::Disconnected => "Caller disconnected",
+        Event::Released => "Session closed",
+        Event::Refused(Refusal::Caller) => "Check denied: other conversation",
+        Event::Refused(Refusal::Tenant) => "Check denied: other site",
+        Event::Refused(Refusal::Check) => "Check denied: other check",
+        Event::Refused(Refusal::Inactive) => "Check denied: no active access",
+        Event::Refused(Refusal::Pairing) => "Pairing request denied",
+        Event::Refused(Refusal::Malformed) => "Invalid message denied",
+    }
+}
+
 struct Window(Arc<Mutex<Preview>>);
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .finish(Instant::now(), false);
+    }
+}
 
 impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -183,7 +278,7 @@ impl eframe::App for Window {
                 input.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Pairing code")
                 });
-                let valid = p.entered.eq_ignore_ascii_case(&p.code);
+                let valid = p.paired();
                 if p.entered.len() == 8 && !valid {
                     ui.label(
                         muted("Code doesn’t match. Check the other window.")
@@ -195,7 +290,7 @@ impl eframe::App for Window {
                 ui.add_space(13.);
                 ui.horizontal(|ui| {
                     if button(ui, "Deny", 106., false).clicked() {
-                        p.session.decide(false, Instant::now());
+                        p.decide(false, Instant::now());
                     }
                     if ui
                         .add_enabled_ui(valid, |ui| {
@@ -204,9 +299,7 @@ impl eframe::App for Window {
                         .inner
                         .clicked()
                     {
-                        p.session.decide(true, Instant::now());
-                        p.entered.clear();
-                        p.code.clear();
+                        p.decide(true, Instant::now());
                     }
                 });
             } else {
@@ -231,17 +324,7 @@ impl eframe::App for Window {
                     .show(ui, |ui| {
                         for (at, event) in p.session.events.iter().rev() {
                             ui.horizontal(|ui| {
-                                use session::Event;
-                                ui.label(muted(match event {
-                                    Event::Requested => "Access requested",
-                                    Event::Allowed => "Access granted",
-                                    Event::Read => "Health checked",
-                                    Event::Denied => "Request denied",
-                                    Event::Expired => "Time expired",
-                                    Event::Revoked => "Access revoked",
-                                    Event::Released => "Session closed",
-                                    Event::Rejected => "Check denied",
-                                }));
+                                ui.label(muted(describe(*event)));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -252,6 +335,12 @@ impl eframe::App for Window {
                                     },
                                 );
                             });
+                        }
+                        if p.session.dropped > 0 {
+                            ui.label(muted(format!(
+                                "Older checks not shown: {}",
+                                p.session.dropped
+                            )));
                         }
                     });
                 ui.add_space(8.);
@@ -274,7 +363,7 @@ fn main() -> eframe::Result<()> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Ok(());
     }
-    let Ok(random) = getrandom::u32() else {
+    let Ok(mut random) = getrandom::u32() else {
         return Ok(());
     };
     let shared = Arc::new(Mutex::new(Preview {
@@ -284,13 +373,18 @@ fn main() -> eframe::Result<()> {
         closed: false,
         writing_since: None,
     }));
+    random.zeroize();
     let worker = Arc::clone(&shared);
     let watchdog = Arc::clone(&shared);
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(100));
-            let Ok(mut p) = watchdog.lock() else {
-                std::process::exit(1)
+            let mut p = match watchdog.lock() {
+                Ok(p) => p,
+                Err(err) => {
+                    err.into_inner().clear_pairing();
+                    std::process::exit(1)
+                }
             };
             if p.closed {
                 break;

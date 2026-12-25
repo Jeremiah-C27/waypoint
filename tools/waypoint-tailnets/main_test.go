@@ -113,8 +113,16 @@ func TestConcurrentTailnets(t *testing.T) {
 			}
 			defer conn.Close()
 			b := make([]byte, 128)
-			if n, e := conn.Read(b); e == nil && string(b[:n]) == "request" {
-				conn.Write([]byte(label))
+			deadline, _ := ctx.Deadline()
+			conn.SetDeadline(deadline)
+			for {
+				n, err := conn.Read(b)
+				if err != nil || string(b[:n]) != "request" {
+					return
+				}
+				if _, err := conn.Write([]byte(label)); err != nil {
+					return
+				}
 			}
 		}()
 		udp, e := open(client, target, "SNMP", 161, func(context.Context) bool { return true })

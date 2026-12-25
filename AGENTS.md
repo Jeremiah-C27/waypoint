@@ -17,7 +17,7 @@ Run the checks relevant to what you changed (all of them for releases):
 # Rust
 cargo fmt --check -p waypoint
 cargo clippy --locked --no-default-features --all-targets -- -D warnings
-cargo test --locked --no-default-features --bin waypoint
+cargo test --locked --no-default-features --bin waypoint --bin waypoint-broker --bin waypoint-mcp
 
 # Go helpers (run each module)
 (cd tools/waypoint-ipmi && go test -mod=readonly ./... && go vet -mod=readonly ./...)

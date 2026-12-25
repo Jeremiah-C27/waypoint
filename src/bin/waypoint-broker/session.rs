@@ -6,6 +6,7 @@ use std::{
 
 const TTL: Duration = Duration::from_secs(900);
 const PAIRING: Duration = Duration::from_secs(60);
+const AUDIT_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -78,15 +79,33 @@ pub struct Reply {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Caller,
+    Tenant,
+    Check,
+    Inactive,
+    Pairing,
+    Malformed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Requested,
     Allowed,
     Denied,
     Read,
-    Rejected,
+    Undelivered,
+    Refused(Refusal),
     Expired,
     Revoked,
+    Disconnected,
     Released,
+}
+
+impl Event {
+    fn is_traffic(self) -> bool {
+        matches!(self, Self::Read | Self::Undelivered | Self::Refused(_))
+    }
 }
 
 pub struct Session {
@@ -96,6 +115,7 @@ pub struct Session {
     pub reads: u32,
     pub rejected: u32,
     pub events: VecDeque<(Instant, Event)>,
+    pub dropped: u32,
 }
 
 impl Session {
@@ -107,14 +127,27 @@ impl Session {
             reads: 0,
             rejected: 0,
             events: VecDeque::new(),
+            dropped: 0,
         }
     }
 
     fn record(&mut self, now: Instant, event: Event) {
-        if self.events.len() == 64 {
-            self.events.pop_front();
+        if self.events.len() >= AUDIT_LIMIT
+            && let Some(oldest) = self.events.iter().position(|(_, event)| event.is_traffic())
+        {
+            self.events.remove(oldest);
+            self.dropped = self.dropped.saturating_add(1);
         }
         self.events.push_back((now, event));
+    }
+
+    pub fn refuse(&mut self, now: Instant, reason: Refusal) {
+        self.rejected = self.rejected.saturating_add(1);
+        self.record(now, Event::Refused(reason));
+    }
+
+    pub fn undelivered(&mut self, now: Instant) {
+        self.record(now, Event::Undelivered);
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -140,9 +173,18 @@ impl Session {
     }
 
     pub fn revoke(&mut self) {
+        self.end(Event::Revoked, Instant::now());
+    }
+
+    pub fn disconnect(&mut self, now: Instant) {
+        self.end(Event::Disconnected, now);
+    }
+
+    fn end(&mut self, event: Event, now: Instant) {
+        self.tick(now);
         if matches!(self.state, State::Active | State::Pending | State::New) {
             self.state = State::Revoked;
-            self.record(Instant::now(), Event::Revoked);
+            self.record(now, event);
         }
     }
 
@@ -154,11 +196,32 @@ impl Session {
         }
     }
 
+    fn authorize(&self, requested: Scope) -> Result<Scope, Refusal> {
+        let granted = self
+            .scope
+            .filter(|_| self.state == State::Active)
+            .ok_or(Refusal::Inactive)?;
+        let Scope {
+            site,
+            check,
+            conversation,
+        } = requested;
+        if conversation != granted.conversation {
+            Err(Refusal::Caller)
+        } else if site != granted.site {
+            Err(Refusal::Tenant)
+        } else if check != granted.check {
+            Err(Refusal::Check)
+        } else {
+            Ok(granted)
+        }
+    }
+
     pub fn handle(&mut self, request: Request, now: Instant) -> Reply {
         self.tick(now);
         let mut health = None;
         let mut observed_at = None;
-        let mut state = self.state;
+        let mut refusal = None;
         match request {
             Request::Pair { version: 1, scope }
                 if self.state == State::New && scope.conversation != 0 =>
@@ -166,33 +229,37 @@ impl Session {
                 self.scope = Some(scope);
                 self.state = State::Pending;
                 self.record(now, Event::Requested);
-                state = self.state;
             }
+            Request::Pair { .. } => refusal = Some(Refusal::Pairing),
             Request::Release {} => {
-                if self.state != State::Released {
+                if matches!(self.state, State::New | State::Pending | State::Active) {
                     self.record(now, Event::Released);
+                    self.state = State::Released;
                 }
-                self.state = State::Released;
-                state = self.state;
             }
             Request::Status {} => {}
-            Request::Read { scope } if self.state == State::Active && Some(scope) == self.scope => {
-                health = Some(match scope.check {
-                    check @ (Check::SiteHealth | Check::GatewayHealth | Check::DeviceHealth) => {
-                        observed_at = super::unifi::observation_time(scope.site);
-                        super::unifi::preview(scope.site, check)
-                    }
-                    check => super::tailscale::preview(scope.site, check),
-                });
-                self.reads = self.reads.saturating_add(1);
-                self.record(now, Event::Read);
-            }
-            _ => {
-                self.rejected = self.rejected.saturating_add(1);
-                self.record(now, Event::Rejected);
-                state = State::Denied;
-            }
+            Request::Read { scope } => match self.authorize(scope) {
+                Ok(granted) => {
+                    health = Some(match granted.check {
+                        check
+                        @ (Check::SiteHealth | Check::GatewayHealth | Check::DeviceHealth) => {
+                            observed_at = super::unifi::observation_time(granted.site);
+                            super::unifi::preview(granted.site, check)
+                        }
+                        check => super::tailscale::preview(granted.site, check),
+                    });
+                    self.reads = self.reads.saturating_add(1);
+                    self.record(now, Event::Read);
+                }
+                Err(reason) => refusal = Some(reason),
+            },
         }
+        let state = if let Some(reason) = refusal {
+            self.refuse(now, reason);
+            State::Denied
+        } else {
+            self.state
+        };
         Reply {
             version: 1,
             synthetic: true,
