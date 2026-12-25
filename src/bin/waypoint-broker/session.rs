@@ -233,10 +233,10 @@ impl Session {
             }
             Request::Pair { .. } => refusal = Some(Refusal::Pairing),
             Request::Release {} => {
-                if self.state != State::Released {
+                if matches!(self.state, State::New | State::Pending | State::Active) {
                     self.record(now, Event::Released);
+                    self.state = State::Released;
                 }
-                self.state = State::Released;
             }
             Request::Status {} => {}
             Request::Read { scope } => match self.authorize(scope) {

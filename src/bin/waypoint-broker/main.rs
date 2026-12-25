@@ -134,6 +134,7 @@ fn exchange(
     while let Some(request) = frame(input)? {
         let mut preview = shared.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
         let pairing = matches!(request, Request::Pair { .. });
+        let releasing = matches!(request, Request::Release {});
         let reply = preview.session.handle(request, Instant::now());
         let mut response = serde_json::to_value(&reply)?;
         if pairing && reply.state == State::Pending {
@@ -143,7 +144,7 @@ fn exchange(
         bytes.push(b'\n');
         drop(preview);
         deliver(shared, output, &bytes, reply.health.is_some())?;
-        if reply.state == State::Released {
+        if releasing {
             break;
         }
     }

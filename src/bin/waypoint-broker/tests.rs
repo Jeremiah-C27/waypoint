@@ -464,6 +464,30 @@ fn an_expired_status_can_be_delivered_within_the_write_budget() {
 }
 
 #[test]
+fn release_closes_the_pipe_without_replacing_a_terminal_reason() {
+    let now = Instant::now();
+    let mut denied = pending(now);
+    denied.decide(false, now);
+    let mut revoked = active(now);
+    revoked.revoke();
+    let mut expired = active(now);
+    expired.tick(now + Duration::from_secs(900));
+    for session in [denied, revoked, expired] {
+        let state = session.state;
+        let events = audit(&session);
+        let shared = Mutex::new(preview(session));
+        let mut output = Vec::new();
+        let input = b"{\"op\":\"release\"}\n{\"op\":\"status\"}\n";
+        super::serve(&shared, &input[..], &mut output).unwrap();
+        assert_eq!(replies(&output).len(), 1);
+        let p = shared.into_inner().unwrap();
+        assert!(p.closed);
+        assert_eq!(p.session.state, state);
+        assert_eq!(audit(&p.session), events);
+    }
+}
+
+#[test]
 fn a_cancelled_request_cannot_be_approved_later() {
     for (input, state, last) in [
         ("{\"op\":\"release\"}\n", State::Released, Event::Released),
