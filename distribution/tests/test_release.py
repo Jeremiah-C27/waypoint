@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -531,6 +532,35 @@ class McpPreviewPackagingChecks(unittest.TestCase):
             mcp_preview.verify_archive(linux_built["archive"], certificate=cert)
         with self.assertRaisesRegex(ValueError, "only valid for windows"):
             mcp_preview.verify_archive(linux_built["archive"], require_signature=True)
+
+    def test_authenticode_tool_failures_are_reported_as_validation_errors(self):
+        built = package_synthetic_preview(self.root, "windows", self.root / "ossl-win")
+        dest = self.root / "ossl-staged"
+        for failure, pattern in [
+            (FileNotFoundError("osslsigncode"), "Install osslsigncode"),
+            (subprocess.CalledProcessError(1, "osslsigncode"), "failed for waypoint-mcp.exe"),
+        ]:
+            with patch("subprocess.run", side_effect=failure):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    mcp_preview.stage_archive(built["archive"], dest, require_signature=True)
+            self.assertFalse(dest.exists())
+
+    def test_staging_uses_a_direct_sibling_and_removes_it_on_failure(self):
+        built = package_synthetic_preview(self.root, "windows", self.root / "sibling-win")
+        parent = self.root / "operator"
+        dest = parent / "preview"
+
+        def reject_staged_copy(path):
+            if path.parent.parent == parent:
+                raise ValueError("rejected staged copy")
+
+        with self.assertRaisesRegex(ValueError, "rejected staged copy"):
+            mcp_preview.stage_archive(
+                built["archive"], dest, require_signature=True, signature_verifier=reject_staged_copy
+            )
+        self.assertEqual(list(parent.iterdir()), [])
+        mcp_preview.stage_archive(built["archive"], dest)
+        self.assertEqual(list(parent.iterdir()), [dest])
 
     def test_cli_verify_and_stage_never_launch_subprocesses(self):
         for system in ("linux", "windows"):

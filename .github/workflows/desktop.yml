@@ -89,3 +89,18 @@ jobs:
           python distribution/windows/build.py "target/ci-build/Waypoint-$version-windows-x64.zip" "distribution/notes/$version.txt" target/windows
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./distribution/tests/windows.ps1 -Version $version
+      - name: Opt-in MCP preview package
+        shell: bash
+        env:
+          PREVIEW_SYSTEM: ${{ runner.os == 'Windows' && 'windows' || 'linux' }}
+        run: |
+          python distribution/mcp_preview.py build "$PREVIEW_SYSTEM" --out target/ci-mcp-preview
+          shopt -s nullglob
+          archives=(target/ci-mcp-preview/Waypoint-MCP-Preview-*-"$PREVIEW_SYSTEM"-x64.{tar.gz,zip})
+          if [[ ${#archives[@]} -ne 1 ]]; then
+            echo "Expected one preview archive, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          python distribution/mcp_preview.py verify "${archives[0]}" --system "$PREVIEW_SYSTEM"
+          python distribution/mcp_preview.py stage "${archives[0]}" target/ci-mcp-stage --system "$PREVIEW_SYSTEM"
+          python distribution/tests/mcp_preview_smoke.py target/ci-mcp-stage

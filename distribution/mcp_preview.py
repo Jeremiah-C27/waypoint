@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import stat
 import struct
 import subprocess
@@ -401,7 +403,12 @@ def verify_windows_certificate(path, certificate):
 
 
 def verify_authenticode_ossl(path):
-    subprocess.run(["osslsigncode", "verify", "-in", str(path)], check=True)
+    try:
+        subprocess.run(["osslsigncode", "verify", "-in", str(path)], check=True)
+    except FileNotFoundError as exc:
+        raise ValueError("Install osslsigncode to verify Authenticode signatures") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Authenticode signature verification failed for {Path(path).name}") from exc
 
 
 def verify_windows_binary_paths(paths, *, certificate=None, require_signature=False, signature_verifier=None):
@@ -539,9 +546,10 @@ def stage_archive(
     version = verified["version"]
     executables = set(binary_names(system))
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        staged = Path(tmp) / "stage"
-        staged.mkdir()
+    # A directory renamed out of TemporaryDirectory keeps its owner-only ACL on Windows.
+    staged = dest.parent / f".{BUNDLE_ID}-{secrets.token_hex(8)}"
+    staged.mkdir(mode=0o755)
+    try:
         for name in sorted(verified["files"]):
             target_path = staged / name
             target_path.write_bytes(verified["files"][name])
@@ -556,6 +564,9 @@ def stage_archive(
             signature_verifier=signature_verifier,
         )
         staged.rename(dest)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
     mcp_name, broker_name = binary_names(system)
     return {
         "version": version,

@@ -5,6 +5,7 @@ mod operator;
 mod tests;
 use broker::{Broker, Result};
 use serde_json::{Value, json};
+use std::hint::black_box;
 use std::io::{self, BufRead, Read, Write};
 
 fn line(reader: &mut impl BufRead, max: u64) -> io::Result<Option<Vec<u8>>> {
@@ -159,7 +160,10 @@ impl Server {
                     _ => "2025-06-18",
                 };
                 self.initialized = true;
-                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"waypoint-preview","version":env!("CARGO_PKG_VERSION")}})
+                // mcp_preview.py scans the binary for both strings. Inlined copies can split them.
+                let name = black_box("waypoint-preview");
+                let version = black_box(env!("CARGO_PKG_VERSION"));
+                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":name,"version":version}})
             }
             "ping" => json!({}),
             _ if !self.ready => return Some(error(-32002, "Initialize first")),
