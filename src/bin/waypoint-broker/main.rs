@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const LIMIT: u64 = 4096;
 const WRITE_LIMIT: Duration = Duration::from_secs(2);
@@ -40,12 +40,32 @@ struct Preview {
     writing_since: Option<Instant>,
 }
 
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.clear_pairing();
+    }
+}
+
 impl Preview {
+    fn clear_pairing(&mut self) {
+        self.code.zeroize();
+        self.entered.zeroize();
+    }
+
+    fn finish(&mut self, now: Instant, malformed: bool) {
+        self.session.tick(now);
+        if malformed {
+            self.session.refuse(now, Refusal::Malformed);
+        }
+        self.session.disconnect(now);
+        self.closed = true;
+        self.clear_pairing();
+    }
+
     fn settle(&mut self, now: Instant) {
         self.session.tick(now);
         if !matches!(self.session.state, State::New | State::Pending) {
-            self.code.zeroize();
-            self.entered.zeroize();
+            self.clear_pairing();
         }
     }
 
@@ -79,10 +99,14 @@ impl Preview {
     fn must_stop(&mut self, now: Instant) -> bool {
         let active = self.session.state == State::Active;
         self.settle(now);
-        self.writing_since.is_some_and(|start| {
+        let stop = self.writing_since.is_some_and(|start| {
             now.saturating_duration_since(start) >= WRITE_LIMIT
                 || (active && self.session.state == State::Expired)
-        })
+        });
+        if stop {
+            self.clear_pairing();
+        }
+        stop
     }
 }
 
@@ -112,18 +136,19 @@ fn serve(
 ) -> io::Result<()> {
     let result = exchange(shared, &mut input, &mut output);
     if let Ok(mut p) = shared.lock() {
-        let now = Instant::now();
-        if result
+        let malformed = result
             .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
-        {
-            p.session.refuse(now, Refusal::Malformed);
-        }
-        p.session.disconnect();
-        p.closed = true;
-        p.settle(now);
+            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData);
+        p.finish(Instant::now(), malformed);
     }
     result
+}
+
+#[derive(serde::Serialize)]
+struct PairingReply<'a> {
+    #[serde(flatten)]
+    reply: &'a session::Reply,
+    pairing: &'a str,
 }
 
 fn exchange(
@@ -136,11 +161,18 @@ fn exchange(
         let pairing = matches!(request, Request::Pair { .. });
         let releasing = matches!(request, Request::Release {});
         let reply = preview.session.handle(request, Instant::now());
-        let mut response = serde_json::to_value(&reply)?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(256));
         if pairing && reply.state == State::Pending {
-            response["pairing"] = serde_json::Value::String(preview.code.clone());
+            serde_json::to_writer(
+                &mut *bytes,
+                &PairingReply {
+                    reply: &reply,
+                    pairing: &preview.code,
+                },
+            )?;
+        } else {
+            serde_json::to_writer(&mut *bytes, &reply)?;
         }
-        let mut bytes = serde_json::to_vec(&response)?;
         bytes.push(b'\n');
         drop(preview);
         deliver(shared, output, &bytes, reply.health.is_some())?;
@@ -172,6 +204,15 @@ fn describe(event: Event) -> &'static str {
 }
 
 struct Window(Arc<Mutex<Preview>>);
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .finish(Instant::now(), false);
+    }
+}
 
 impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -322,7 +363,7 @@ fn main() -> eframe::Result<()> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Ok(());
     }
-    let Ok(random) = getrandom::u32() else {
+    let Ok(mut random) = getrandom::u32() else {
         return Ok(());
     };
     let shared = Arc::new(Mutex::new(Preview {
@@ -332,13 +373,18 @@ fn main() -> eframe::Result<()> {
         closed: false,
         writing_since: None,
     }));
+    random.zeroize();
     let worker = Arc::clone(&shared);
     let watchdog = Arc::clone(&shared);
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(100));
-            let Ok(mut p) = watchdog.lock() else {
-                std::process::exit(1)
+            let mut p = match watchdog.lock() {
+                Ok(p) => p,
+                Err(err) => {
+                    err.into_inner().clear_pairing();
+                    std::process::exit(1)
+                }
             };
             if p.closed {
                 break;

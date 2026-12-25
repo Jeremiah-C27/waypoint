@@ -173,15 +173,14 @@ impl Session {
     }
 
     pub fn revoke(&mut self) {
-        self.end(Event::Revoked);
+        self.end(Event::Revoked, Instant::now());
     }
 
-    pub fn disconnect(&mut self) {
-        self.end(Event::Disconnected);
+    pub fn disconnect(&mut self, now: Instant) {
+        self.end(Event::Disconnected, now);
     }
 
-    fn end(&mut self, event: Event) {
-        let now = Instant::now();
+    fn end(&mut self, event: Event, now: Instant) {
         self.tick(now);
         if matches!(self.state, State::Active | State::Pending | State::New) {
             self.state = State::Revoked;

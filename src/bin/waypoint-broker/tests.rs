@@ -464,6 +464,37 @@ fn an_expired_status_can_be_delivered_within_the_write_budget() {
 }
 
 #[test]
+fn closing_the_window_scrubs_pending_input_even_if_the_reader_is_blocked() {
+    let mut p = preview(pending(Instant::now()));
+    p.entered = CODE.into();
+    let shared = std::sync::Arc::new(Mutex::new(p));
+    drop(super::Window(shared.clone()));
+    let p = shared.lock().unwrap();
+    assert!(p.closed && p.code.is_empty() && p.entered.is_empty());
+    assert_eq!(p.session.state, State::Revoked);
+}
+
+#[test]
+fn expiry_precedes_malformed_input_at_the_deadline() {
+    let start = Instant::now();
+    let mut p = preview(active(start));
+    let deadline = start + Duration::from_secs(900);
+    p.finish(deadline, true);
+    assert_eq!(p.session.state, State::Expired);
+    assert_eq!(
+        &audit(&p.session)[2..],
+        &[Event::Expired, Event::Refused(Refusal::Malformed)]
+    );
+    assert!(
+        p.session
+            .events
+            .iter()
+            .skip(2)
+            .all(|(at, _)| *at == deadline)
+    );
+}
+
+#[test]
 fn release_closes_the_pipe_without_replacing_a_terminal_reason() {
     let now = Instant::now();
     let mut denied = pending(now);
