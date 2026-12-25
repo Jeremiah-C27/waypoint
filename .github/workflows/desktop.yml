@@ -67,7 +67,7 @@ jobs:
         run: |
           cargo fmt --check -p waypoint
           cargo clippy --locked --no-default-features --all-targets -- -D warnings
-          cargo test --locked --no-default-features --bin waypoint
+          cargo test --locked --no-default-features --bin waypoint --bin waypoint-broker --bin waypoint-mcp
           git diff --exit-code -- Cargo.lock 'tools/*/go.*'
       - name: Linux package and repository tests
         if: runner.os == 'Linux'
