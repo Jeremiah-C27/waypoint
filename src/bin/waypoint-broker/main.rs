@@ -8,12 +8,13 @@ mod tests;
 mod unifi;
 
 use eframe::egui;
-use session::{Request, Session, State};
+use session::{Event, Refusal, Request, Session, State};
 use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use zeroize::Zeroize;
 
 const LIMIT: u64 = 4096;
 const WRITE_LIMIT: Duration = Duration::from_secs(2);
@@ -40,13 +41,35 @@ struct Preview {
 }
 
 impl Preview {
-    fn begin_delivery(&mut self, now: Instant, health: bool) -> io::Result<()> {
+    fn settle(&mut self, now: Instant) {
         self.session.tick(now);
+        if !matches!(self.session.state, State::New | State::Pending) {
+            self.code.zeroize();
+            self.entered.zeroize();
+        }
+    }
+
+    fn paired(&self) -> bool {
+        !self.code.is_empty() && self.entered.eq_ignore_ascii_case(&self.code)
+    }
+
+    fn decide(&mut self, allow: bool, now: Instant) {
+        if !allow || self.paired() {
+            self.session.decide(allow, now);
+        }
+        self.settle(now);
+    }
+
+    fn begin_delivery(&mut self, now: Instant, health: bool) -> io::Result<()> {
+        self.settle(now);
         if self.closed
             || (health
                 && (self.session.state != State::Active
                     || self.session.remaining(now) <= WRITE_LIMIT.as_secs()))
         {
+            if health {
+                self.session.undelivered(now);
+            }
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.writing_since = Some(now);
@@ -54,10 +77,11 @@ impl Preview {
     }
 
     fn must_stop(&mut self, now: Instant) -> bool {
-        self.session.tick(now);
+        let active = self.session.state == State::Active;
+        self.settle(now);
         self.writing_since.is_some_and(|start| {
             now.saturating_duration_since(start) >= WRITE_LIMIT
-                || self.session.state == State::Expired
+                || (active && self.session.state == State::Expired)
         })
     }
 }
@@ -73,10 +97,11 @@ fn deliver(
         p.begin_delivery(Instant::now(), health)?;
     }
     let result = output.write_all(bytes).and_then(|()| output.flush());
-    shared
-        .lock()
-        .map_err(|_| io::ErrorKind::BrokenPipe)?
-        .writing_since = None;
+    let mut p = shared.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+    p.writing_since = None;
+    if health && result.is_err() {
+        p.session.undelivered(Instant::now());
+    }
     result
 }
 
@@ -87,8 +112,16 @@ fn serve(
 ) -> io::Result<()> {
     let result = exchange(shared, &mut input, &mut output);
     if let Ok(mut p) = shared.lock() {
-        p.session.revoke();
+        let now = Instant::now();
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+        {
+            p.session.refuse(now, Refusal::Malformed);
+        }
+        p.session.disconnect();
         p.closed = true;
+        p.settle(now);
     }
     result
 }
@@ -115,6 +148,26 @@ fn exchange(
         }
     }
     Ok(())
+}
+
+fn describe(event: Event) -> &'static str {
+    match event {
+        Event::Requested => "Access requested",
+        Event::Allowed => "Access granted",
+        Event::Read => "Health checked",
+        Event::Undelivered => "Result not delivered",
+        Event::Denied => "Request denied",
+        Event::Expired => "Time expired",
+        Event::Revoked => "Access revoked",
+        Event::Disconnected => "Caller disconnected",
+        Event::Released => "Session closed",
+        Event::Refused(Refusal::Caller) => "Check denied: other conversation",
+        Event::Refused(Refusal::Tenant) => "Check denied: other site",
+        Event::Refused(Refusal::Check) => "Check denied: other check",
+        Event::Refused(Refusal::Inactive) => "Check denied: no active access",
+        Event::Refused(Refusal::Pairing) => "Pairing request denied",
+        Event::Refused(Refusal::Malformed) => "Invalid message denied",
+    }
 }
 
 struct Window(Arc<Mutex<Preview>>);
@@ -183,7 +236,7 @@ impl eframe::App for Window {
                 input.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Pairing code")
                 });
-                let valid = p.entered.eq_ignore_ascii_case(&p.code);
+                let valid = p.paired();
                 if p.entered.len() == 8 && !valid {
                     ui.label(
                         muted("Code doesn’t match. Check the other window.")
@@ -195,7 +248,7 @@ impl eframe::App for Window {
                 ui.add_space(13.);
                 ui.horizontal(|ui| {
                     if button(ui, "Deny", 106., false).clicked() {
-                        p.session.decide(false, Instant::now());
+                        p.decide(false, Instant::now());
                     }
                     if ui
                         .add_enabled_ui(valid, |ui| {
@@ -204,9 +257,7 @@ impl eframe::App for Window {
                         .inner
                         .clicked()
                     {
-                        p.session.decide(true, Instant::now());
-                        p.entered.clear();
-                        p.code.clear();
+                        p.decide(true, Instant::now());
                     }
                 });
             } else {
@@ -231,17 +282,7 @@ impl eframe::App for Window {
                     .show(ui, |ui| {
                         for (at, event) in p.session.events.iter().rev() {
                             ui.horizontal(|ui| {
-                                use session::Event;
-                                ui.label(muted(match event {
-                                    Event::Requested => "Access requested",
-                                    Event::Allowed => "Access granted",
-                                    Event::Read => "Health checked",
-                                    Event::Denied => "Request denied",
-                                    Event::Expired => "Time expired",
-                                    Event::Revoked => "Access revoked",
-                                    Event::Released => "Session closed",
-                                    Event::Rejected => "Check denied",
-                                }));
+                                ui.label(muted(describe(*event)));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -252,6 +293,12 @@ impl eframe::App for Window {
                                     },
                                 );
                             });
+                        }
+                        if p.session.dropped > 0 {
+                            ui.label(muted(format!(
+                                "Older checks not shown: {}",
+                                p.session.dropped
+                            )));
                         }
                     });
                 ui.add_space(8.);
