@@ -16,6 +16,40 @@ fn covers(cidr: &str, ip: IpAddr) -> bool {
     }
 }
 
+fn route_matches<'a>(
+    ip: IpAddr,
+    advertised: impl IntoIterator<Item = (String, String, String, bool)>,
+    requested: impl IntoIterator<Item = (&'a str, IpAddr)>,
+    teleport: Option<(&str, &[String])>,
+) -> (Vec<String>, bool) {
+    let mut owners = HashSet::new();
+    let mut lines = Vec::new();
+    for (profile, router, range, online) in advertised {
+        if covers(&range, ip) {
+            let status = if online {
+                "advertised"
+            } else {
+                "router offline"
+            };
+            lines.push(format!("{profile}  ·  {router}  ·  {range}  ·  {status}"));
+            owners.insert(format!("profile/{profile}"));
+        }
+    }
+    for (name, host) in requested {
+        if ip == host {
+            lines.push(format!("{name}  ·  Windows host route requested"));
+            owners.insert(format!("profile/{name}"));
+        }
+    }
+    if let Some((name, routes)) = teleport {
+        for range in routes.iter().filter(|s| covers(s, ip)) {
+            lines.push(format!("{name}  ·  Teleport  ·  {range}"));
+            owners.insert("teleport".into());
+        }
+    }
+    (lines, owners.len() > 1)
+}
+
 impl Desktop {
     pub(super) fn route_context(
         ui: &mut Ui,
@@ -23,42 +57,16 @@ impl Desktop {
         tailnets: &tailnets::Panel,
         teleport: &teleport::Panel,
     ) {
-        let mut owners = HashSet::new();
-        let mut lines = Vec::new();
-        for (profile, router, range, online) in tailnets.route_views() {
-            if covers(&range, ip) {
-                let status = if online {
-                    "advertised"
-                } else {
-                    "router offline"
-                };
-                lines.push(format!("{profile}  ·  {router}  ·  {range}  ·  {status}"));
-                owners.insert(format!("profile/{profile}"));
-            }
-        }
-        for (name, host) in tailnets.windows_routes() {
-            if ip == host {
-                lines.push(format!("{name}  ·  Windows host route requested"));
-                owners.insert(format!("profile/{name}"));
-            }
-        }
-        if let Some(dir) = teleport.directory()
-            && let Some(active) = dir.active
-        {
-            for range in dir.routes.iter().filter(|s| covers(s, ip)) {
-                let name = dir
-                    .sites
-                    .iter()
-                    .find(|s| s.id == active)
-                    .map_or("Teleport", |s| s.name.as_str());
-                lines.push(format!("{name}  ·  Teleport  ·  {range}"));
-                owners.insert("teleport".into());
-            }
-        }
+        let (lines, overlap) = route_matches(
+            ip,
+            tailnets.route_views(),
+            tailnets.windows_routes(),
+            teleport.active_routes(),
+        );
         if !lines.is_empty() {
             card(ui, |ui| {
                 ui.strong(format!("VPN matches for {ip}"));
-                if owners.len() > 1 {
+                if overlap {
                     ui.colored_label(
                         WARNING,
                         "Multiple accounts cover this address. Verify the system interface above.",
@@ -96,6 +104,28 @@ impl Desktop {
             }
         });
     }
+}
+
+#[test]
+fn invited_routes_and_advertised_routes_can_cover_the_same_service() {
+    let routes = ["10.2.0.0/16".to_owned()];
+    let matches = |ip: &str| {
+        route_matches(
+            ip.parse().unwrap(),
+            [("Office".into(), "Router".into(), "10.0.0.0/8".into(), true)],
+            [],
+            Some(("Invited gateway", &routes)),
+        )
+    };
+    let (lines, overlap) = matches("10.2.3.4");
+    assert!(overlap && lines.len() == 2);
+    assert!(
+        lines
+            .iter()
+            .any(|s| s.contains("Invited gateway") && s.contains("10.2.0.0/16"))
+    );
+    let (lines, overlap) = matches("10.3.3.4");
+    assert!(!overlap && lines.len() == 1);
 }
 
 #[test]

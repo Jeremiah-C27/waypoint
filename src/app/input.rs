@@ -1,4 +1,270 @@
-use eframe::egui::{self, Event, Key};
+use super::{Cmd, ImportDialog, PaletteState, shortcut};
+use eframe::egui::{self, Context, Event, Key, KeyboardShortcut, Modifiers};
+
+// egui's consume_shortcut accepts extra Shift and Alt modifiers and held keys.
+// A repeat or a different chord must never start a second network operation.
+pub(super) fn consume_exact(ctx: &Context, shortcut: KeyboardShortcut) -> bool {
+    ctx.input_mut(|input| {
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                repeat,
+                ..
+            } = event
+                && *key == shortcut.logical_key
+                && modifiers.matches_exact(shortcut.modifiers)
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
+        });
+        pressed
+    })
+}
+
+pub(super) fn palette_shortcut(
+    ctx: &Context,
+    palette: &mut Option<PaletteState>,
+    blocked: bool,
+) -> bool {
+    if blocked {
+        return true;
+    }
+    if consume_exact(ctx, shortcut(Modifiers::COMMAND, Key::K)) {
+        if palette.take().is_none() {
+            *palette = Some(PaletteState {
+                query: String::new(),
+                selected: None,
+                focus: true,
+            });
+        }
+        return true;
+    }
+    palette.is_some()
+}
+
+pub(super) fn vpn_shortcut(ctx: &Context, windows: bool) -> Option<Cmd> {
+    if ctx.wants_keyboard_input() {
+        return None;
+    }
+    if consume_exact(ctx, shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::D)) {
+        return Some(if windows {
+            Cmd::AddVpn
+        } else {
+            Cmd::DisconnectAll
+        });
+    }
+    (!windows && consume_exact(ctx, shortcut(Modifiers::COMMAND, Key::Z))).then_some(Cmd::Undo)
+}
+
+impl PaletteState {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        matches: impl FnOnce(&str) -> Vec<super::Item>,
+    ) -> egui::ModalResponse<Option<Cmd>> {
+        use crate::{
+            palette,
+            theme::*,
+            widgets::{self, Icon, kbd, text},
+        };
+        use egui::{Align2, Color32, Frame, Id, Margin, Stroke, vec2};
+
+        let screen = ctx.screen_rect();
+        let top = ((screen.height() - 500.) / 2.).clamp(6., 88.);
+        let id = Id::new("palette");
+        let input = Id::new(super::PALETTE_ID);
+        egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., top)))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(
+                Frame::new()
+                    .fill(ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(R_XL)
+                    .shadow(ctx.style().visuals.window_shadow),
+            )
+            .show(ctx, |ui| {
+                ui.set_width((screen.width() - 24.).clamp(160., 580.));
+                ui.spacing_mut().item_spacing.y = 0.;
+                let active = !self.focus && ctx.memory(|m| !m.any_popup_open());
+                let pressed = |key| active && ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+                let movement =
+                    i32::from(pressed(Key::ArrowDown)) - i32::from(pressed(Key::ArrowUp));
+                let enter = active && consume_exact(ctx, shortcut(Modifiers::NONE, Key::Enter));
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (icon, _) =
+                                ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
+                            widgets::icon_at(ui, icon.center(), Icon::Search, 15., TEXT_3);
+                            let field = ui.add(widgets::edit(
+                                egui::TextEdit::singleline(&mut self.query)
+                                    .id(input)
+                                    .return_key(None)
+                                    .hint_text(
+                                        egui::RichText::new("Search commands, sites and VPNs…")
+                                            .color(TEXT_3),
+                                    )
+                                    .font(font(15., Weight::Regular))
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY)
+                                    .margin(Margin::symmetric(0, 4)),
+                            ));
+                            if std::mem::take(&mut self.focus) || movement != 0 {
+                                field.request_focus();
+                            }
+                            if field.changed() {
+                                self.selected = None;
+                            }
+                        });
+                    });
+                let query = self.query.trim();
+                let items = matches(query);
+                let reveal = self.selected.is_none() || movement != 0;
+                let selected = palette::selection(&items, &mut self.selected, movement);
+                let mut run = if enter && ctx.memory(|m| m.has_focus(input)) {
+                    selected.map(|i| items[i].cmd.clone())
+                } else {
+                    None
+                };
+                widgets::divider(ui);
+                if selected.is_none() && !items.is_empty() {
+                    super::description(ui, "That action changed. Select a command to continue.");
+                }
+                // Reserve space for the footer, its divider and the bottom edge.
+                let height = (screen.bottom() - ui.next_widget_position().y - 56.).clamp(36., 380.);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(36.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        Frame::new().inner_margin(Margin::same(6)).show(ui, |ui| {
+                            let hovered = palette::results(
+                                ui,
+                                input,
+                                &items,
+                                selected,
+                                query.is_empty(),
+                                reveal,
+                            );
+                            if let Some((index, clicked)) = hovered {
+                                self.selected = Some(items[index].cmd.clone());
+                                if clicked {
+                                    run = self.selected.clone();
+                                }
+                            }
+                        });
+                    });
+                widgets::divider(ui);
+                Frame::new()
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                            for (k, what) in [("↑↓", "navigate"), ("↵", "run"), ("Esc", "close")]
+                            {
+                                kbd(ui, k);
+                                ui.add(
+                                    egui::Label::new(text(what, 11., Weight::Regular, TEXT_3))
+                                        .selectable(false),
+                                );
+                            }
+                        });
+                    });
+                run
+            })
+    }
+}
+
+impl ImportDialog {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        picker: bool,
+        submit: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        use crate::{
+            system,
+            theme::*,
+            widgets::{self, Button, text},
+        };
+        use egui::{Align, Color32, Frame, Id, Layout, Margin, Stroke, vec2};
+
+        let mut cancel = false;
+        let mut import = false;
+        let modal = egui::Modal::new(Id::new("import"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(
+                Frame::new()
+                    .fill(ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(R_XL)
+                    .inner_margin(Margin::same(20))
+                    .shadow(ctx.style().visuals.window_shadow),
+            )
+            .show(ctx, |ui| {
+                ui.set_width((ctx.screen_rect().width() - 64.).clamp(160., 460.));
+                ui.label(text(
+                    "Import WireGuard configuration",
+                    16.,
+                    Weight::Semibold,
+                    TEXT,
+                ));
+                super::description(
+                    ui,
+                    "NetworkManager stores the keys. Waypoint never reads them.",
+                );
+                ui.add_space(12.);
+                if let Some(Some(p)) = self.picking.poll() {
+                    self.path = p.display().to_string();
+                }
+                ui.horizontal(|ui| {
+                    let w = ui.available_width() - if picker { 92. } else { 0. };
+                    let path = ui.add_sized(
+                        vec2(w, 30.),
+                        widgets::edit(
+                            egui::TextEdit::singleline(&mut self.path)
+                                .hint_text(egui::RichText::new("/path/to/wg0.conf").color(TEXT_3))
+                                .return_key(None)
+                                .font(mono(12.5))
+                                .margin(Margin::symmetric(8, 7)),
+                        ),
+                    );
+                    ctx.accesskit_node_builder(path.id, |node| {
+                        node.set_label("WireGuard file path")
+                    });
+                    import = path.has_focus()
+                        && consume_exact(ctx, shortcut(Modifiers::NONE, Key::Enter));
+                    if picker
+                        && Button::new("Browse…")
+                            .busy(self.picking.busy())
+                            .show(ui)
+                            .clicked()
+                    {
+                        self.picking.start(system::pick_file);
+                    }
+                });
+                ui.add_space(16.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let enabled = !self.path.trim().is_empty() && !self.picking.busy();
+                    import = (Button::primary("Import")
+                        .enabled(enabled)
+                        .show(ui)
+                        .clicked()
+                        || import)
+                        && enabled;
+                    cancel = Button::new("Cancel").show(ui).clicked();
+                });
+            });
+        cancel || modal.should_close() || (import && submit(self.path.trim()))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct FormInput {
@@ -140,6 +406,208 @@ impl FormInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Action, ActionRequest, Live, Role};
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn frame(events: Vec<Event>) -> egui::RawInput {
+        egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(380., 270.),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn network_shortcuts_require_exact_modifiers_and_no_focused_editor() {
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for (key, modifiers, windows, expected) in [
+            (Key::Z, ctrl, false, Some(Cmd::Undo)),
+            (Key::Z, ctrl | Modifiers::SHIFT, false, None),
+            (Key::Z, ctrl | Modifiers::ALT, false, None),
+            (
+                Key::D,
+                ctrl | Modifiers::SHIFT,
+                false,
+                Some(Cmd::DisconnectAll),
+            ),
+            (Key::D, ctrl | Modifiers::SHIFT, true, Some(Cmd::AddVpn)),
+            (
+                Key::D,
+                ctrl | Modifiers::SHIFT | Modifiers::ALT,
+                false,
+                None,
+            ),
+        ] {
+            for editing in [false, true] {
+                let ctx = Context::default();
+                let _ = ctx.run(frame(vec![press(key, modifiers)]), |ctx| {
+                    if editing {
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("editor")));
+                    }
+                    let action = vpn_shortcut(ctx, windows);
+                    assert_eq!(action.as_ref(), expected.as_ref().filter(|_| !editing));
+                    assert_eq!(ctx.input(|i| i.key_pressed(key)), action.is_none());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn another_dialog_blocks_the_palette() {
+        let ctx = Context::default();
+        let mut palette = None;
+        let _ = ctx.run(frame(vec![press(Key::K, Modifiers::COMMAND)]), |ctx| {
+            assert!(palette_shortcut(ctx, &mut palette, true));
+            assert!(palette.is_none());
+        });
+    }
+
+    #[test]
+    fn wireguard_dialog_respects_focus_cancel_and_rejected_submissions() {
+        for (label, key, accepted, calls, close) in [
+            ("Cancel", Key::Enter, true, 0, true),
+            ("WireGuard file path", Key::Escape, true, 0, true),
+            ("WireGuard file path", Key::Enter, true, 1, true),
+            ("Import", Key::Enter, true, 1, true),
+            ("Import", Key::Enter, false, 1, false),
+        ] {
+            let ctx = Context::default();
+            crate::theme::install(&ctx);
+            ctx.enable_accesskit();
+            let mut dialog = ImportDialog {
+                path: " demo.conf ".to_owned(),
+                picking: Default::default(),
+            };
+            let mut received = Vec::new();
+            let mut closed = false;
+            let mut draw = |events| {
+                ctx.run(frame(events), |ctx| {
+                    closed = dialog.show(ctx, false, |path| {
+                        received.push(path.to_owned());
+                        accepted
+                    });
+                })
+                .platform_output
+                .accesskit_update
+                .unwrap()
+            };
+            draw(vec![]);
+            let tree = draw(vec![]);
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap()
+                .0;
+            let focused = draw(vec![Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target,
+                data: None,
+            })]);
+            assert_eq!(focused.focus, target, "{label}");
+            draw(vec![press(key, Modifiers::NONE)]);
+            assert_eq!(received, vec!["demo.conf"; calls], "{label} {key:?}");
+            assert_eq!(closed, close, "{label} {key:?}");
+            assert_eq!(dialog.path, " demo.conf ");
+        }
+    }
+
+    #[test]
+    fn zoomed_palette_names_and_announces_the_command_that_enter_runs() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut palette = PaletteState {
+            query: String::new(),
+            selected: None,
+            focus: true,
+        };
+        let title = format!("Disconnect {} Amsterdam", "long profile name ".repeat(4));
+        let target = Cmd::Disconnect("ams".into());
+        let mut run = None;
+        let mut draw = |events| {
+            ctx.run(frame(events), |ctx| {
+                let modal = palette.show(ctx, |q| {
+                    let items = [
+                        ("Open VPN".to_owned(), Cmd::Vpns),
+                        (title.clone(), target.clone()),
+                        (
+                            "Disconnect Berlin".to_owned(),
+                            Cmd::Disconnect("ber".into()),
+                        ),
+                        (
+                            "Disconnect London".to_owned(),
+                            Cmd::Disconnect("lon".into()),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(title, cmd)| crate::palette::Item {
+                        icon: crate::widgets::Icon::Shield,
+                        title,
+                        subtitle: "VPN".into(),
+                        group: "VPNs",
+                        hint: None,
+                        cmd,
+                    })
+                    .collect();
+                    crate::palette::rank(q, items)
+                });
+                assert!(
+                    ctx.screen_rect().contains_rect(modal.response.rect),
+                    "{:?}",
+                    modal.response.rect
+                );
+                run = modal.inner;
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        draw(vec![]);
+        draw(vec![]);
+        let tree = draw(vec![press(Key::ArrowDown, Modifiers::NONE)]);
+        let field = &tree
+            .nodes
+            .iter()
+            .find(|(id, _)| id == &tree.focus)
+            .unwrap()
+            .1;
+        let selected = &tree
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == field.active_descendant())
+            .unwrap()
+            .1;
+        assert_eq!(selected.role(), Role::ListBoxOption);
+        assert_eq!(selected.is_selected(), Some(true));
+        assert_eq!(selected.label(), Some(format!("{title} · VPN").as_str()));
+        assert!(tree.nodes.iter().any(|(_, n)| {
+            n.live() == Some(Live::Polite) && n.label().is_some_and(|s| s.contains(&title))
+        }));
+        let filtered = draw(vec![Event::Text("Amsterdam".into())]);
+        assert_eq!(
+            filtered
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == Role::ListBoxOption)
+                .count(),
+            1
+        );
+        draw(vec![press(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(run, Some(target));
+    }
 
     #[test]
     fn wheel_moves_once_and_preserves_trackpad_and_zoom() {

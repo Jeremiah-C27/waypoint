@@ -95,7 +95,8 @@ impl Quality {
         }
         let (gateway, loss) = match c.gateway {
             Probe::Ok(p) if (0.0..=100.).contains(&p.loss_pct) => (
-                (p.loss_pct < 100. && p.avg_ms.is_finite() && p.avg_ms >= 0.).then_some(p.avg_ms),
+                p.avg_ms
+                    .filter(|ms| p.loss_pct < 100. && ms.is_finite() && *ms >= 0.),
                 Some(p.loss_pct),
             ),
             _ => (None, None),
@@ -536,7 +537,7 @@ mod tests {
         Checks {
             gateway: Probe::Ok(crate::network::Ping {
                 jitter_ms: None,
-                avg_ms,
+                avg_ms: Some(avg_ms),
                 loss_pct: 0.,
             }),
             dns_ms: Probe::Ok(10.),
@@ -651,6 +652,24 @@ mod tests {
         assert_eq!(q.nearest(plot, 19.), Some(1));
         assert_eq!(q.nearest(plot, 160.), None);
         assert_eq!(q.nearest(plot, 310.), Some(2));
+    }
+
+    #[test]
+    fn gateway_loss_includes_silence_without_inventing_latency() {
+        let mut q = Quality::default();
+        let mut c = check(Instant::now(), 12.);
+        let link = Link::default();
+        let points = VecDeque::new();
+        q.record(c.at, &link, Some(&c), &points);
+        c.at += Duration::from_secs(1);
+        c.gateway = Probe::Ok(crate::network::Ping::NO_REPLIES);
+        q.record(c.at, &link, Some(&c), &points);
+        assert_eq!(q.samples[1].gateway, None);
+        assert_eq!(q.samples[1].jitter, None);
+        assert_eq!(q.variation(), None);
+        let summary = q.summary();
+        assert!(summary.contains(&"Gateway loss mean 50.0 % (2 readings)".into()));
+        assert!(summary.contains(&"Gateway latency mean 12.0 ms (1 reading)".into()));
     }
 
     #[test]

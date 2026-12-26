@@ -1,9 +1,9 @@
 //! Bounded summaries of existing measurements. Never retain identities, raw
 //! probe errors, destinations or network configuration in the history file.
 use super::*;
+use config::privacy::HistoryWriter;
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "history-v1.json";
 const DAY: u64 = 1440;
 const MAX_EVENTS: usize = 256;
 
@@ -180,8 +180,9 @@ impl Latency {
 #[derive(Default)]
 pub(super) struct Panel {
     log: Log,
-    loading: Job<Result<Log, String>>,
-    saving: Option<std::thread::JoinHandle<Result<(), String>>>,
+    loading: Job<Result<(Log, HistoryWriter), String>>,
+    writer: Option<HistoryWriter>,
+    saving: Option<std::thread::JoinHandle<(HistoryWriter, bool)>>,
     removal_pending: bool,
     last_trim: Option<u64>,
     outage: Option<(u64, u32)>,
@@ -287,18 +288,9 @@ impl Drop for Desktop {
             panel.capture(&self.m, Instant::now(), now);
             panel.log.trim(now);
         }
-        if (panel.log.keep || panel.removal_pending || panel.flush)
-            && persist(panel.log.keep.then_some(&panel.log)).is_err()
-        {
+        if panel.persist_final().is_err() {
             eprintln!("Could not save the final Waypoint monitoring history change.");
         }
-    }
-}
-
-fn persist(data: Option<&Log>) -> Result<(), String> {
-    match data {
-        Some(data) => config::save_json(FILE, data),
-        None => config::remove_inventory(FILE),
     }
 }
 
@@ -345,11 +337,25 @@ impl Panel {
     }
     fn finish_write(&mut self) {
         if let Some(writer) = self.saving.take() {
-            self.storage_error = !matches!(writer.join(), Ok(Ok(())));
+            self.storage_error = match writer.join() {
+                Ok((version, success)) => {
+                    self.writer = Some(version);
+                    !success
+                }
+                Err(_) => true,
+            };
             if !self.storage_error {
                 self.removal_pending = false;
             }
         }
+    }
+    fn persist_final(&mut self) -> Result<(), String> {
+        if (self.log.keep || self.removal_pending || self.flush)
+            && let Some(writer) = &mut self.writer
+        {
+            writer.persist(self.log.keep.then_some(&self.log))?;
+        }
+        Ok(())
     }
     fn clear(&mut self, instant: Instant) {
         self.sampled = Some(instant);
@@ -386,8 +392,8 @@ impl Panel {
             Verdict::Online => Event::Online,
             Verdict::Offline(_) => Event::Offline,
             Verdict::Degraded(_) => match &record.checks.gateway {
-                Probe::Ok(p) if p.loss_pct >= 20. => Event::GatewayLoss,
-                Probe::Ok(p) if p.avg_ms > 100. => Event::GatewaySlow,
+                Probe::Ok(p) if p.significant_partial_loss() => Event::GatewayLoss,
+                Probe::Ok(p) if p.avg_ms.is_some_and(|ms| ms > 100.) => Event::GatewaySlow,
                 _ if matches!(record.checks.dns_ms, Probe::Failed(_)) => Event::DnsIssue,
                 _ => Event::Degraded,
             },
@@ -462,7 +468,11 @@ impl Panel {
             if let Some(result) = self.loading.poll() {
                 self.ready = true;
                 match result {
-                    Ok(mut data) if data.keep => {
+                    Ok((mut data, writer)) => {
+                        self.writer = Some(writer);
+                        if !data.keep {
+                            return true;
+                        }
                         // Older logs used insertion order for delayed measurements.
                         data.events
                             .make_contiguous()
@@ -475,12 +485,11 @@ impl Panel {
                         self.log = data;
                         self.saved = Some(Instant::now());
                     }
-                    Ok(_) => {}
                     Err(_) => self.storage_error = true,
                 }
             } else {
                 if !self.loading.busy() {
-                    self.loading.start(|| config::load_inventory::<Log>(FILE));
+                    self.loading.start(HistoryWriter::open);
                 }
                 ctx.request_repaint_after(Duration::from_millis(100));
                 return false;
@@ -499,13 +508,18 @@ impl Panel {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
         if self.saving.is_none() && (self.flush || due) {
             self.flush = false;
+            let Some(mut writer) = self.writer else {
+                return true;
+            };
             self.saved = Some(Instant::now());
             let data = self.log.keep.then(|| self.log.clone());
             self.removal_pending = data.is_none();
             match std::thread::Builder::new()
                 .name("waypoint-history".into())
-                .spawn(move || persist(data.as_ref()))
-            {
+                .spawn(move || {
+                    let success = writer.persist(data.as_ref()).is_ok();
+                    (writer, success)
+                }) {
                 Ok(writer) => {
                     self.saving = Some(writer);
                     self.log.dirty = false;
@@ -538,7 +552,7 @@ impl Panel {
                 self.more = 0;
             }
             ui.add_space(12.);
-            ui.add_enabled_ui(self.saving.is_none(), |ui| {
+            ui.add_enabled_ui(self.saving.is_none() && self.writer.is_some(), |ui| {
                 if widgets::toggle(ui, &mut self.log.keep, "Save history locally").changed() {
                     self.flush = true;
                     ui.ctx().request_repaint();
@@ -566,7 +580,7 @@ impl Panel {
             banner(
                 ui,
                 WARNING,
-                "History storage failed. Local changes may be unsaved or previous data may remain on disk.",
+                "History storage failed or changed in another window. Previous data may remain on disk. Restart Waypoint to reload.",
             );
         }
         let now = seconds(SystemTime::now());
@@ -816,6 +830,40 @@ fn clock(seconds: u64, pattern: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_gateway_loss_is_a_peak_even_with_working_internet() {
+        use crate::network::Ping;
+        let mut panel = Panel::default();
+        let mut record = CheckRecord {
+            revision: 0,
+            at: SystemTime::UNIX_EPOCH,
+            verdict: Verdict::Online,
+            checks: Checks {
+                gateway: Probe::Ok(Ping {
+                    avg_ms: Some(1.),
+                    jitter_ms: None,
+                    loss_pct: 0.,
+                }),
+                dns_ms: Probe::Ok(1.),
+                internet_ms: Probe::Ok(10.),
+                internet_target: None,
+                public_ip: None,
+                at: Instant::now(),
+            },
+        };
+        panel.check(&record);
+        record.checks.gateway = Probe::Ok(Ping::NO_REPLIES);
+        assert_eq!(ping_text(&record.checks.gateway), "100% loss");
+        panel.check(&record);
+        assert_eq!(panel.log.minutes[0].loss, Some(100.));
+        assert_eq!(panel.log.minutes[0].offline, 0);
+        record.checks.dns_ms = Probe::Failed("No answer".into());
+        record.verdict = Verdict::Degraded("DNS".into());
+        panel.check(&record);
+        assert_eq!(panel.log.events[0].1, Event::DnsIssue);
+    }
+
     #[test]
     fn check_errors_and_targets_do_not_enter_the_saved_log() {
         let mut panel = Panel::default();
@@ -975,15 +1023,93 @@ mod tests {
     fn shutdown_waits_for_earlier_writes_and_retries_failed_removal() {
         let mut panel = Panel {
             removal_pending: true,
-            saving: Some(std::thread::spawn(|| Err("busy".into()))),
+            saving: Some(std::thread::spawn(|| (HistoryWriter::default(), false))),
             ..Default::default()
         };
         panel.finish_write();
         assert!(panel.storage_error && panel.removal_pending);
         assert!(panel.saving.is_none());
-        panel.saving = Some(std::thread::spawn(|| Ok(())));
+        panel.saving = Some(std::thread::spawn(|| (HistoryWriter::default(), true)));
         panel.finish_write();
         assert!(!panel.storage_error && !panel.removal_pending);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_invalidates_other_windows_and_survives_restart() {
+        // Isolate the real inventory path without changing other tests' environment.
+        let Some(root) = std::env::var_os("WAYPOINT_HISTORY_TEST_DIR") else {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("WAYPOINT_HISTORY_TEST_DIR", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(dir.path().join("waypoint/.history-generation").is_file());
+            return;
+        };
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME"), Some(root.clone()));
+        let path = std::path::PathBuf::from(root).join("waypoint/history-v1.json");
+        let open = || {
+            let (log, writer) = HistoryWriter::open().unwrap();
+            Panel {
+                log,
+                writer: Some(writer),
+                ready: true,
+                ..Default::default()
+            }
+        };
+        let ctx = Context::default();
+        let flush = |panel: &mut Panel| {
+            panel.flush = true;
+            assert!(panel.storage(&ctx, 100));
+            panel.finish_write();
+        };
+        for deleting_exits_first in [true, false] {
+            let mut initially_empty = open();
+            assert!(!initially_empty.log.keep);
+            let mut a = open();
+            a.log.keep = true;
+            a.log.push(100, Event::Online);
+            flush(&mut a);
+            assert!(!a.storage_error && path.is_file());
+            let mut b = open();
+            assert!(b.log.keep);
+            a.log.push(110, Event::Offline);
+            flush(&mut a);
+            assert!(!a.storage_error);
+            assert!(b.persist_final().is_err());
+            assert_eq!(open().log.events.len(), 2);
+            b.log.keep = false;
+            flush(&mut b);
+            assert!(!b.storage_error && !path.exists());
+            if deleting_exits_first {
+                b.persist_final().unwrap();
+            }
+            flush(&mut a);
+            assert!(a.storage_error && !path.exists());
+            assert!(a.persist_final().is_err());
+            if !deleting_exits_first {
+                b.persist_final().unwrap();
+            }
+            initially_empty.log.keep = true;
+            assert!(initially_empty.persist_final().is_err());
+            assert!(!path.exists() && !open().log.keep);
+
+            // Even recreating identical bytes must not revive an old writer.
+            b.log = a.log.clone();
+            flush(&mut b);
+            assert!(!b.storage_error && path.is_file());
+            assert!(a.persist_final().is_err());
+            a.log.keep = false;
+            a.flush = true;
+            assert!(a.persist_final().is_err() && path.is_file());
+            b.log.keep = false;
+            flush(&mut b);
+            assert!(!b.storage_error && !path.exists());
+        }
     }
     #[test]
     fn unchanged_log_does_not_request_another_write() {

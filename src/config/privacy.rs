@@ -10,7 +10,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -20,14 +20,12 @@ const MARKER: &str = ".inventory-encryption-v1";
 const HEADER: &[u8] = b"WPMETA01";
 const MAX: usize = 24 * 1024 * 1024;
 const OVERHEAD: usize = 8 + 12 + 16;
-const LOCKED: &str =
-    "Cannot unlock protected profiles. Unlock your system keyring and restart Waypoint.";
+const LOCKED: &str = "Cannot unlock protected profiles. Unlock your system keyring and retry.";
 const INVALID: &str =
     "Cannot verify local inventory. Check the file and its original keyring before retrying.";
 const BUSY: &str = "Another inventory update is in progress. Try saving again.";
 
 static KEY: OnceLock<Bytes> = OnceLock::new();
-static STARTUP: Mutex<Option<mpsc::Receiver<Result<Bytes, String>>>> = Mutex::new(None);
 static STATUS: Mutex<State> = Mutex::new(State::Off);
 enum State {
     Off,
@@ -267,53 +265,34 @@ fn set_result(result: Result<(), String>) {
     };
 }
 
-// Prewarm before window creation. Only the first protected startup read can
-// wait, bounded even when a Linux keyring prompt is left unanswered.
-pub fn prepare() {
-    let Some(dir) = config_dir() else { return };
-    let marker = match read(&dir.join(MARKER), 64) {
-        Ok(None) => return,
-        Err(e) => return set_result(Err(e)),
-        Ok(Some(marker)) => marker,
+// Runs on the shared profile loader. UI readers never wait on the OS keyring.
+pub fn prepare() -> Result<(), String> {
+    let Some(dir) = config_dir() else {
+        return Ok(());
     };
-    let (tx, rx) = mpsc::channel();
-    *STARTUP.lock().unwrap() = Some(rx);
+    let Some(marker) = read(&dir.join(MARKER), 64)? else {
+        *STATUS.lock().unwrap() = State::Off;
+        return Ok(());
+    };
     *STATUS.lock().unwrap() = State::Busy;
-    std::thread::spawn(move || {
-        let result = keyring_key(false).and_then(|k| pending(&marker, &k).map(|_| k));
-        let _ = tx.send(result);
-        set_result(active_key().and_then(|k| {
-            if open(k, MARKER, &marker)?.as_slice() != b"complete-v2" {
-                migrate(&dir, k)?
-            }
-            Ok(())
-        }));
-    });
+    let result = unlock(&dir, &marker, || keyring_key(false));
+    set_result(result.clone());
+    result
 }
 
-fn active_key() -> Result<&'static [u8], String> {
-    if let Some(key) = KEY.get() {
-        return Ok(key.as_slice());
+fn unlock(
+    dir: &Path,
+    marker: &[u8],
+    fetch: impl FnOnce() -> Result<Bytes, String>,
+) -> Result<(), String> {
+    let key = fetch()?;
+    match open(&key, MARKER, marker)?.as_slice() {
+        b"complete-v2" => {}
+        b"pending" | b"complete" => migrate(dir, &key)?,
+        _ => return Err(INVALID.into()),
     }
-    let rx = STARTUP.lock().unwrap().take();
-    if let Some(rx) = rx {
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(key)) => {
-                let _ = KEY.set(key);
-                return KEY.get().map(|k| k.as_slice()).ok_or_else(|| LOCKED.into());
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Keep the receiver so a slower keyring prompt can still complete.
-                *STARTUP.lock().unwrap() = Some(rx);
-                return Err(LOCKED.into());
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {}
-        }
-    }
-    let key = keyring_key(false)?;
     let _ = KEY.set(key);
-    KEY.get().map(|k| k.as_slice()).ok_or_else(|| LOCKED.into())
+    Ok(())
 }
 
 fn enable() -> Result<(), String> {
@@ -332,30 +311,41 @@ pub fn inventory_protected() -> bool {
 }
 pub fn settings(ui: &mut eframe::egui::Ui) {
     let mut status = STATUS.lock().unwrap();
-    ui.horizontal(|ui| {
-        ui.set_min_height(44.);
-        crate::widgets::row_text(ui, |ui| {
-            crate::widgets::label(
-                ui,
-                crate::widgets::text("Local inventory", 13., crate::theme::Weight::Medium, crate::theme::TEXT),
-            )
-            .on_hover_text(
-                "IPMI profiles, destinations, Tailscale profiles, monitoring history, Wi-Fi client assessments, UniFi bookmarks and inventory",
-            );
-            match &*status {
+    if inventory_row(ui, &status) {
+        *status = State::Busy;
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            set_result(enable());
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn inventory_row(ui: &mut eframe::egui::Ui, status: &State) -> bool {
+    use crate::{
+        theme::{SUCCESS, TEXT, TEXT_3, WARNING, Weight},
+        widgets::{Button, Size, label, setting_controls, text},
+    };
+    let encrypt = Button::new("Encrypt with OS keyring").size(Size::Small);
+    let width = if matches!(status, State::Off) {
+        encrypt.width(ui)
+    } else {
+        0.
+    };
+    let mut clicked = false;
+    setting_controls(
+        ui,
+        width,
+        |ui| {
+            label(ui, text("Local inventory", 13., Weight::Medium, TEXT))
+                .on_hover_text(
+                    "IPMI profiles, destinations, Tailscale profiles, monitoring history, Wi-Fi client assessments, UniFi bookmarks and inventory",
+                );
+            match status {
                 State::Off => {
-                    crate::widgets::label(
-                        ui,
-                        crate::widgets::text(
-                            "One-way migration. Losing your keyring means losing access.",
-                            12.,
-                            crate::theme::Weight::Regular,
-                            crate::theme::TEXT_3,
-                        ),
-                    )
-                    .on_hover_text(
-                        "Older builds cannot read these files. Losing your keyring means losing access to encrypted data.",
-                    );
+                    let detail = "One-way migration. Losing your keyring means losing access.";
+                    ui.add(eframe::egui::Label::new(text(detail, 12., Weight::Regular, TEXT_3)).wrap())
+                        .on_hover_text("Older builds cannot read these files. Losing your keyring means losing access to encrypted data.");
                 }
                 State::Busy => {
                     ui.horizontal(|ui| {
@@ -364,41 +354,19 @@ pub fn settings(ui: &mut eframe::egui::Ui) {
                     });
                 }
                 State::Enabled => {
-                    crate::widgets::label(
+                    label(
                         ui,
-                        crate::widgets::text(
-                            "Encrypted with AES-256-GCM",
-                            12.,
-                            crate::theme::Weight::Regular,
-                            crate::theme::SUCCESS,
-                        ),
+                        text("Encrypted with AES-256-GCM", 12., Weight::Regular, SUCCESS),
                     );
                 }
                 State::Error(e) => {
-                    ui.colored_label(
-                        crate::theme::WARNING,
-                        format!("Protection incomplete. {e} Restart to retry."),
-                    );
+                    ui.colored_label(WARNING, format!("Protection incomplete. {e}"));
                 }
             }
-        });
-        if matches!(*status, State::Off) {
-            ui.with_layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center), |ui| {
-                if crate::widgets::Button::new("Encrypt with OS keyring")
-                    .size(crate::widgets::Size::Small)
-                    .show(ui)
-                    .clicked()
-                {
-                    *status = State::Busy;
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        set_result(enable());
-                        ctx.request_repaint();
-                    });
-                }
-            });
-        }
-    });
+        },
+        |ui| clicked = encrypt.show(ui).clicked(),
+    );
+    clicked
 }
 
 fn protection(dir: &Path) -> Result<Option<(&'static [u8], bool)>, String> {
@@ -406,7 +374,7 @@ fn protection(dir: &Path) -> Result<Option<(&'static [u8], bool)>, String> {
         None if KEY.get().is_some() => Err(INVALID.into()),
         None => Ok(None),
         Some(marker) => {
-            let key = active_key()?;
+            let key = KEY.get().ok_or(LOCKED)?.as_slice();
             Ok(Some((key, pending(&marker, key)?)))
         }
     }
@@ -475,26 +443,35 @@ pub fn save_versioned<T: serde::Serialize + ?Sized>(
 fn save_checked<T: serde::Serialize + ?Sized>(
     file: &str,
     data: &T,
-    mut token: Option<&mut Revision>,
+    token: Option<&mut Revision>,
 ) -> Result<(), String> {
     let dir = config_dir().ok_or("No configuration directory")?;
     let raw = Zeroizing::new(serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?);
+    let _guard = lock(&dir, ".inventory.lock")?;
+    save_locked(&dir, file, &raw, token)
+}
+
+fn save_locked(
+    dir: &Path,
+    file: &str,
+    raw: &[u8],
+    mut token: Option<&mut Revision>,
+) -> Result<(), String> {
     if raw.len() > MAX {
         return Err(INVALID.into());
     }
-    let _guard = lock(&dir, ".inventory.lock")?;
     if let Some(expected) = token.as_ref() {
         ensure_current(&dir.join(file), **expected)?;
     }
     let mut persist = |bytes: &[u8]| {
-        write(&dir, file, bytes)?;
+        write(dir, file, bytes)?;
         if let Some(next) = token.as_mut() {
             **next = Some(revision(bytes));
         }
         Ok(())
     };
-    if let Some((key, _)) = protection(&dir)? {
-        return persist(&seal(key, file, &raw)?);
+    if let Some((key, _)) = protection(dir)? {
+        return persist(&seal(key, file, raw)?);
     }
     // A missing marker must never turn an encrypted file into a plaintext save.
     let path = dir.join(file);
@@ -512,16 +489,72 @@ fn save_checked<T: serde::Serialize + ?Sized>(
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
         _ => {}
     }
-    persist(&raw)
+    persist(raw)
 }
 
 pub fn remove_inventory(file: &str) -> Result<(), String> {
     let dir = config_dir().ok_or("No configuration directory")?;
     let _guard = lock(&dir, ".inventory.lock")?;
-    protection(&dir)?;
+    remove_locked(&dir, file)
+}
+
+fn remove_locked(dir: &Path, file: &str) -> Result<(), String> {
+    protection(dir)?;
     match fs::remove_file(dir.join(file)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
+    }
+}
+
+// A content revision alone cannot distinguish a never-created file from a
+// deleted one, or two opt-ins with identical data. Only a random deletion
+// marker survives an opt-out. It contains no measurements or identifiers.
+const HISTORY: &str = "history-v1.json";
+const HISTORY_GENERATION: &str = ".history-generation";
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
+pub struct HistoryWriter {
+    generation: Revision,
+    contents: Revision,
+}
+
+impl HistoryWriter {
+    pub fn open<T: serde::de::DeserializeOwned + Default>() -> Result<(T, Self), String> {
+        let dir = config_dir().ok_or("No configuration directory")?;
+        let _guard = lock(&dir, ".inventory.lock")?;
+        let generation = read(&dir.join(HISTORY_GENERATION), 16)?.map(|v| revision(&v));
+        let (data, contents) = load_versioned(HISTORY)?;
+        Ok((
+            data,
+            Self {
+                generation,
+                contents,
+            },
+        ))
+    }
+
+    pub fn persist<T: serde::Serialize>(&mut self, data: Option<&T>) -> Result<(), String> {
+        let dir = config_dir().ok_or("No configuration directory")?;
+        let _guard = lock(&dir, ".inventory.lock")?;
+        ensure_current(&dir.join(HISTORY_GENERATION), self.generation)?;
+        if let Some(data) = data {
+            let raw = Zeroizing::new(serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?);
+            return save_locked(&dir, HISTORY, &raw, Some(&mut self.contents));
+        }
+
+        // Opt-out supersedes another window's periodic saves for this opt-in.
+        // A window that never saw a file cannot delete a subsequent opt-in.
+        if self.contents.is_none() {
+            ensure_current(&dir.join(HISTORY), None)?;
+        }
+        let mut marker = [0; 16];
+        getrandom::fill(&mut marker).map_err(|_| "Cannot obtain secure randomness.")?;
+        write(&dir, HISTORY_GENERATION, &marker)?;
+        self.generation = Some(revision(&marker));
+        remove_locked(&dir, HISTORY)?;
+        self.contents = None;
+        Ok(())
     }
 }
 
@@ -618,6 +651,15 @@ mod tests {
     const RAW: &[u8] = br#"[{"name":"lab-site-private"}]"#;
 
     #[test]
+    fn inventory_settings_show_the_full_warning_beside_the_action() {
+        crate::widgets::check_setting_layout(
+            |ui| assert!(!inventory_row(ui, &State::Off)),
+            "One-way migration",
+            &["Encrypt with OS keyring"],
+        );
+    }
+
+    #[test]
     fn bookmark_pipe_round_trips_encrypted_rows_and_blocks_keyless_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -632,6 +674,21 @@ mod tests {
         assert!(bookmark_io(path, name, None, "save", Some(vec![])).is_err());
         bookmark_io(path, name, mode, "save", Some(vec![])).unwrap();
         assert!(!path.join(name).exists());
+    }
+
+    #[test]
+    fn protected_startup_rejects_an_unavailable_or_unverified_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = seal(&[1; 32], MARKER, b"complete-v2").unwrap();
+        assert_eq!(
+            unlock(dir.path(), &marker, || Err(LOCKED.into())).unwrap_err(),
+            LOCKED
+        );
+        assert_eq!(
+            unlock(dir.path(), &marker, || Ok(Zeroizing::new(vec![2; 32]))).unwrap_err(),
+            INVALID
+        );
+        assert!(dir.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]

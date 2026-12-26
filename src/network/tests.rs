@@ -359,7 +359,7 @@ fn ping_parses_iputils_output() {
         parse_ping(out, ""),
         Probe::Ok(Ping {
             jitter_ms: None,
-            avg_ms: 2.5,
+            avg_ms: Some(2.5),
             loss_pct: 0.,
         })
     );
@@ -373,7 +373,7 @@ fn ping_rounds_fractional_loss() {
         panic!("expected a reply");
     };
     assert!(close(p.loss_pct, 33.3));
-    assert!(close(p.avg_ms, 1.5));
+    assert_eq!(p.avg_ms, Some(1.5));
     assert_eq!(format_pct(p.loss_pct), "33.3%");
 }
 
@@ -384,20 +384,60 @@ fn ping_without_replies_or_output() {
             "4 packets transmitted, 0 received, 100% packet loss, time 3060ms\n",
             ""
         ),
-        Probe::Failed("No reply".into())
+        Probe::Ok(Ping::NO_REPLIES)
     );
     assert_eq!(
         parse_ping(
             "4 packets transmitted, 0 received, +4 errors, 100% packet loss, time 3060ms\n",
             ""
         ),
-        Probe::Failed("No reply".into())
+        Probe::Ok(Ping::NO_REPLIES)
     );
     assert_eq!(
         parse_ping("", "ping: socket: Operation not permitted\n"),
         Probe::Failed("ping: socket: Operation not permitted".into())
     );
     assert_eq!(parse_ping("", ""), Probe::Failed("Ping unavailable".into()));
+}
+
+#[test]
+fn does_not_count_unreachable_or_summary_as_echo_replies() {
+    let Probe::Ok(p) = parse_windows_ping(
+        "Reply from 192.0.2.1: bytes=32 time<1ms TTL=128\r\nAntwort von 192.0.2.1: Bytes=32 Zeit=3ms TTL=128\r\nRequest timed out.\r\nReply from 192.0.2.2: Destination host unreachable.\r\nMinimum = 0ms, Maximum = 3ms, Average = 1ms",
+    ) else {
+        panic!()
+    };
+    assert_eq!(p.loss_pct, 50.);
+    assert_eq!(p.avg_ms, Some(1.75));
+    assert!(matches!(parse_windows_ping("No answer."), Probe::Failed(_)));
+}
+
+#[test]
+fn no_replies_and_missing_measurements_are_distinct() {
+    assert_eq!(
+        parse_windows_ping("Packets: Sent = 4, Received = 0, Lost = 4 (100% loss),"),
+        Probe::Ok(Ping::NO_REPLIES)
+    );
+    assert_eq!(
+        parse_windows_ping("Pakete: Gesendet = 4, Empfangen = 0, Verloren = 4\r\n(100% Verlust),"),
+        Probe::Ok(Ping::NO_REPLIES)
+    );
+    assert!(matches!(
+        parse_windows_ping("General failure."),
+        Probe::Failed(_)
+    ));
+    assert!(matches!(
+        parse_ping("0 packets transmitted, 0 received, 100% packet loss", ""),
+        Probe::Failed(_)
+    ));
+    assert_eq!(
+        parse_ping("4 packets transmitted, 2 received, 50% packet loss", ""),
+        Probe::Ok(Ping {
+            avg_ms: None,
+            jitter_ms: None,
+            loss_pct: 50.
+        })
+    );
 }
 
 #[test]
@@ -411,7 +451,7 @@ fn ping_parses_busybox_output() {
         parse_ping(out, ""),
         Probe::Ok(Ping {
             jitter_ms: None,
-            avg_ms: 0.75,
+            avg_ms: Some(0.75),
             loss_pct: 0.,
         })
     );
@@ -569,7 +609,7 @@ fn checks_with(gateway: Probe<Ping>, dns: Probe<f32>, internet: Probe<f32>) -> C
 fn verdict_cases() {
     let good = Ping {
         jitter_ms: None,
-        avg_ms: 3.,
+        avg_ms: Some(3.),
         loss_pct: 0.,
     };
     let wired = Link {
@@ -605,16 +645,12 @@ fn verdict_cases() {
         Verdict::Offline("Connected to eth0 but no internet".into())
     );
     assert_eq!(verdict(&wired, &ok()), Verdict::Online);
-    let icmp_dropped = checks_with(
-        Probe::Failed("No reply".into()),
-        Probe::Ok(20.),
-        Probe::Ok(30.),
-    );
+    let icmp_dropped = checks_with(Probe::Ok(Ping::NO_REPLIES), Probe::Ok(20.), Probe::Ok(30.));
     assert_eq!(verdict(&wired, &icmp_dropped), Verdict::Online);
     let lossy = checks_with(
         Probe::Ok(Ping {
             jitter_ms: None,
-            avg_ms: 3.,
+            avg_ms: Some(3.),
             loss_pct: 25.,
         }),
         Probe::Ok(20.),
@@ -624,7 +660,7 @@ fn verdict_cases() {
     let slow_router = checks_with(
         Probe::Ok(Ping {
             jitter_ms: None,
-            avg_ms: 150.,
+            avg_ms: Some(150.),
             loss_pct: 0.,
         }),
         Probe::Ok(20.),

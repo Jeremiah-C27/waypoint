@@ -68,9 +68,14 @@ impl Snapshot {
         let active: Vec<_> = s.active().map(|a| a.name.clone()).collect();
         if !active.is_empty() {
             let kind = if matches!(s.inventory, Inventory::Ready) {
-                "VPN"
+                "VPN".to_owned()
+            } else if let Some(at) = s.inventory_checked {
+                format!(
+                    "VPN (last known · {})",
+                    crate::network::format_ago(at.elapsed())
+                )
             } else {
-                "VPN (last known)"
+                "VPN (last known)".to_owned()
             };
             status = format!("{status} · {kind} {}", active.join(", "));
         }
@@ -124,11 +129,8 @@ pub fn show_window(ctx: &Context) {
 }
 
 pub fn quit(ctx: &Context, monitor: &Monitor) {
-    monitor.lock().quitting = true;
-    monitor.refresh();
-    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(ViewportCommand::Close);
-    ctx.request_repaint();
+    monitor.lock().request_quit();
+    show_window(ctx);
 }
 
 #[cfg(not(windows))]

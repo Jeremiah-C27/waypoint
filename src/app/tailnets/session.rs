@@ -39,6 +39,8 @@ pub struct Status {
     pub peers: Vec<Peer>,
     #[serde(skip)]
     pub routes: std::sync::OnceLock<super::hosts::RouteIndex>,
+    #[serde(skip)]
+    pub devices: Option<Box<super::devices::DeviceIndex>>,
     pub rates: Option<[f32; 2]>,
 }
 #[derive(Deserialize)]

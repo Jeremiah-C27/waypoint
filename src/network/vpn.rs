@@ -9,6 +9,7 @@ type Active = BTreeSet<String>;
 pub struct Undo {
     expected: Active,
     restore: Active,
+    pub recovery: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +38,30 @@ pub fn active(sites: &[Site]) -> Active {
 }
 
 impl Undo {
+    #[cfg(test)]
+    pub(crate) fn restore_profile(id: &str) -> Self {
+        Self {
+            expected: Active::new(),
+            restore: Active::from([id.into()]),
+            recovery: true,
+        }
+    }
+
+    pub fn summary(&self, sites: &[Site]) -> String {
+        let names: Vec<_> = sites
+            .iter()
+            .filter(|site| self.restore.contains(&site.uuid))
+            .map(|site| site.name.as_str())
+            .collect();
+        if self.restore.is_empty() {
+            "Disconnect all NetworkManager VPNs".into()
+        } else if names.len() < self.restore.len() {
+            "Restore previous NetworkManager VPNs".into()
+        } else {
+            format!("Restore only {}", names.join(", "))
+        }
+    }
+
     pub fn still_applies(&self, sites: &[Site]) -> bool {
         active(sites) == self.expected
             && self
@@ -83,7 +108,13 @@ fn run(backend: &mut impl Backend, op: Op) -> (Outcome, Option<Undo>) {
     }
     let sites = match backend.inventory() {
         Ok(sites) => sites,
-        Err(e) => return fail(e),
+        Err(e) => {
+            if let Op::Undo(undo) = op {
+                // No connection was touched. A later retry still rechecks the active set.
+                return (Outcome::Failed(e), Some(undo));
+            }
+            return fail(e);
+        }
     };
     let before = active(&sites);
     let mut desired = before.clone();
@@ -135,6 +166,7 @@ fn run(backend: &mut impl Backend, op: Op) -> (Outcome, Option<Undo>) {
             let undo = (!matches!(op, Op::Undo(_))).then_some(Undo {
                 expected: current,
                 restore: before,
+                recovery: false,
             });
             (Outcome::Done(message), undo)
         }
@@ -160,10 +192,8 @@ fn run(backend: &mut impl Backend, op: Op) -> (Outcome, Option<Undo>) {
             let undo = (current != restore).then_some(Undo {
                 expected: current,
                 restore,
+                recovery: true,
             });
-            if undo.is_some() {
-                e.push_str(" Some changes remain. Use Undo to retry recovery.");
-            }
             (Outcome::Failed(e), undo)
         }
     }
@@ -228,11 +258,14 @@ fn apply(
                 ));
             }
             let reason = match result {
-                Err(e) => format!(
-                    "Could not {} {}. {e}",
-                    if up { "connect" } else { "disconnect" },
-                    site.name
-                ),
+                Err(e) => {
+                    let action = if up { "connect" } else { "disconnect" };
+                    let mut message = format!("Could not {action} {}. {}", site.name, e.trim());
+                    if !message.ends_with(['.', '!', '?']) {
+                        message.push('.');
+                    }
+                    message
+                }
                 Ok(()) if *current != expected => {
                     format!("NetworkManager did not apply the change to {}.", site.name)
                 }

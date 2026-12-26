@@ -145,32 +145,25 @@ pub(super) struct DestinationPage {
 }
 
 impl DestinationPage {
-    pub(super) fn new(m: &Monitor) -> Self {
-        let loaded = config::load_json::<Vec<Target>>(FILE).and_then(|targets| {
+    pub(super) fn load() -> Result<Vec<Target>, String> {
+        config::load_json::<Vec<Target>>(FILE).and_then(|targets| {
             if targets.len() > 32 || targets.iter().any(|t| t.validate().is_err()) {
                 return Err(format!(
                     "Check the saved targets in {FILE} before making changes."
                 ));
             }
             Ok(targets)
-        });
-        let (saved, load_error) = match loaded {
-            Ok(items) => (items, None),
-            Err(e) => (Vec::new(), Some(e)),
-        };
-        m.set_destinations(saved.clone());
-        Self {
-            host: String::new(),
-            port: "443".into(),
-            device: String::new(),
-            auto_device: false,
-            profile: None,
-            focus: false,
-            saved,
-            load_error,
-            problem: None,
-            job: Job::default(),
-            history: VecDeque::new(),
+        })
+    }
+
+    pub(super) fn set_saved(&mut self, m: &Monitor, targets: Result<Vec<Target>, String>) {
+        match targets {
+            Ok(saved) => {
+                self.load_error = None;
+                m.set_destinations(saved.clone());
+                self.saved = saved;
+            }
+            Err(e) => self.load_error = Some(e),
         }
     }
 
@@ -197,7 +190,7 @@ impl DestinationPage {
         self.device = TAILSCALE_DEVICE.into();
         self.auto_device = true;
         self.host.clear();
-        self.port = "443".into();
+        self.port.clear();
         self.focus = true;
         self.problem = None;
     }
@@ -464,7 +457,9 @@ impl Desktop {
                         .enabled(!v.changing)
                         .show(ui)
                         .clicked();
-                    d.save_button(ui, &self.m);
+                    if self.inventory_startup.is_none() {
+                        d.save_button(ui, &self.m);
+                    }
                 });
                 description(
                     ui,
@@ -643,6 +638,27 @@ fn render(ui: &mut Ui, item: &Observation, previous: Option<&Observation>, revis
 mod tests {
     use super::*;
     use crate::network::{Route, destination::Path};
+
+    #[test]
+    fn copied_interface_address_runs_a_route_check_unless_a_port_is_selected() {
+        let mut page = DestinationPage {
+            host: local_ip("192.0.2.50/24").unwrap().into(),
+            ..Default::default()
+        };
+        let target = page.target().unwrap();
+        assert_eq!(target.host, "192.0.2.50");
+        assert_eq!(target.port, None);
+        assert_eq!(local_ip("192.0.2.50"), Some("192.0.2.50"));
+        assert_eq!(local_ip("unavailable"), None);
+        page.port = "443".into();
+        assert_eq!(page.target().unwrap().port, Some(443));
+        page.for_profile(Profile {
+            id: "test".into(),
+            account: "office".into(),
+            tailnet: "example".into(),
+        });
+        assert!(page.port.is_empty());
+    }
 
     #[test]
     fn saves_preserve_unrelated_entries_and_respect_scope() {

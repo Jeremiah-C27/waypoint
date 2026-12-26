@@ -188,7 +188,7 @@ impl Updates {
                 ui.add(egui::Label::new(&release.notes).wrap().selectable(true));
                 ui.add_space(6.);
                 #[cfg(target_os = "linux")]
-                ui.label("Installed with APT or DNF? Use your system package manager. For other copies, visit Downloads.");
+                ui.add(egui::Label::new("Added the Waypoint repository? Update with APT or DNF. For a standalone install, choose Open downloads and get the matching DEB, RPM or archive.").wrap());
                 #[cfg(windows)]
                 ui.label("Run Setup to upgrade. Closing Waypoint stops its tunnels.");
                 #[cfg(not(windows))]

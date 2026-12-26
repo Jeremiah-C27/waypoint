@@ -1,6 +1,8 @@
 // A separate, supervised userspace node per saved account. Native profile
 // switching and its route-change handling remain the system client's concern.
+mod devices;
 mod hosts;
+mod recovery;
 mod session;
 use super::*;
 use hosts::{HostBook, ViewMode};
@@ -10,13 +12,32 @@ use session::{Event, Link, Session, Status};
 
 const FILE: &str = "tailnets.json";
 
+enum Tool {
+    Snmp(u16),
+    Ipmi(ipmi::Shortcut),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
-struct Profile {
+pub(super) struct Profile {
     id: String,
     name: String,
     auto: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hosts: Vec<std::net::Ipv4Addr>,
+}
+
+impl Profile {
+    fn matches(&self, node: &Node, filter: &str) -> bool {
+        filter.is_empty()
+            || [
+                &self.name,
+                &node.status.user,
+                &node.status.network,
+                &node.status.ip,
+            ]
+            .iter()
+            .any(|field| field.to_lowercase().contains(filter))
+    }
 }
 
 #[derive(Default)]
@@ -28,6 +49,7 @@ struct Node {
     retried: bool,
     status: Status,
     links: Vec<Link>,
+    interrupted: Vec<recovery::Interrupted>,
     problem: String,
     watch_id: u64,
     speeds: VecDeque<(f32, f32)>,
@@ -60,6 +82,9 @@ impl Node {
         match &self.session {
             None => ("Disconnected", TEXT_3),
             Some(s) if s.writer.is_none() => ("Stopping…", TEXT_2),
+            _ if self.running() && !self.interrupted.is_empty() => {
+                ("Connected · links interrupted", WARNING)
+            }
             _ if self.running() => ("Connected", SUCCESS),
             _ => match self.status.state.as_str() {
                 "NeedsLogin" if self.status.login.is_empty() => {
@@ -81,6 +106,7 @@ impl Node {
             *self = Self {
                 session: Some(Session::start(id.to_owned(), ctx.clone())),
                 expanded: self.expanded,
+                interrupted: std::mem::take(&mut self.interrupted),
                 ..Default::default()
             };
         }
@@ -111,6 +137,7 @@ impl Node {
         if let Some(s) = &mut self.session {
             s.stop()
         }
+        self.interrupted.clear();
         self.status = Status::default();
         self.reset_samples();
     }
@@ -141,8 +168,12 @@ impl Node {
                     // Retry only a crashed, previously running, opted-in helper once.
                     // Never replay temporary routes or commands into the new process.
                     let recover = self.can_restart(profile.auto);
-                    self.disconnect();
+                    if s.writer.is_some() {
+                        self.interrupt_links();
+                    }
                     self.session = None;
+                    self.status = Status::default();
+                    self.reset_samples();
                     self.links.clear();
                     if recover {
                         self.connect(&profile.id, ctx);
@@ -158,13 +189,14 @@ impl Node {
                     self.problem = "The Tailscale helper stopped. Reconnect this account.".into();
                 }
                 Ok(Event::Error { error }) => {
+                    self.reset_reopens();
                     if !self.crashed {
                         self.problem = error
                     }
                 }
                 Ok(Event::Status(st)) => {
                     if st.state != "Running" {
-                        self.links.clear();
+                        self.interrupt_links();
                         self.reset_samples();
                     } else if let Some([rx, tx]) = st.rates {
                         self.speeds.push_back((rx, tx));
@@ -184,7 +216,7 @@ impl Node {
                     }
                     self.status = st;
                 }
-                Ok(Event::Link(f)) => self.links.push(f),
+                Ok(Event::Link(f)) => self.link_opened(f),
                 Ok(Event::Closed { closed }) => self.links.retain(|l| l.local != closed),
                 Ok(Event::Inventory {
                     request_id,
@@ -237,6 +269,7 @@ struct Editor {
     book: HostBook,
     mode: ViewMode,
     search: String,
+    device_page: usize,
     target: String,
     service: usize,
     port: u16,
@@ -257,6 +290,7 @@ impl Default for Editor {
             book: HostBook::default(),
             mode: ViewMode::default(),
             search: String::new(),
+            device_page: 0,
             target: String::new(),
             service: 0,
             port: SERVICES[0].1,
@@ -365,9 +399,13 @@ impl Panel {
         })
     }
 
-    pub fn new(ctx: &Context) -> Self {
+    pub(super) fn load() -> Result<Vec<Profile>, String> {
+        config::load_inventory(FILE)
+    }
+
+    pub(super) fn from_saved(ctx: &Context, saved: Result<Vec<Profile>, String>) -> Self {
         let mut panel = Self::default();
-        match config::load_inventory::<Vec<Profile>>(FILE) {
+        match saved {
             Ok(rows) if valid(&rows) => {
                 panel.profiles = rows;
                 let dormant: Vec<_> = panel
@@ -412,6 +450,9 @@ impl Panel {
             return false;
         }
         self.profiles = rows;
+        if self.profiles.is_empty() {
+            self.query.clear();
+        }
         self.error.clear();
         true
     }
@@ -430,6 +471,12 @@ impl Panel {
 
     fn select(&mut self, id: &str) {
         if let Some(node) = self.nodes.get_mut(id) {
+            if !self.query.is_empty()
+                && let Some(profile) = self.profiles.iter().find(|p| p.id == id)
+                && !profile.matches(node, &self.query.trim().to_lowercase())
+            {
+                self.query.clear();
+            }
             node.expanded = true;
             node.editor.get_or_insert_default();
             self.reveal = Some(id.into());
@@ -588,7 +635,19 @@ impl Panel {
             .collect()
     }
 
-    fn account(&mut self, ui: &mut Ui, index: usize) -> Option<(String, u16)> {
+    pub(super) fn has_ipmi_shortcut(&self, shortcut: &ipmi::Shortcut) -> bool {
+        self.nodes.get(&shortcut.account_id).is_some_and(|node| {
+            node.running()
+                && node.links.iter().any(|link| {
+                    link.service == "IPMI"
+                        && link.local == shortcut.local
+                        && link.target == shortcut.remote.ip()
+                        && link.port == shortcut.remote.port()
+                })
+        })
+    }
+
+    fn account(&mut self, ui: &mut Ui, index: usize) -> Option<Tool> {
         let p = &self.profiles[index];
         let id = p.id.clone();
         let n = self.nodes.get_mut(&id).unwrap();
@@ -681,6 +740,7 @@ impl Panel {
         if !n.problem.is_empty() {
             banner(ui, WARNING, &n.problem);
         }
+        n.recovery(ui);
         let mut close = None;
         for f in n.links.iter().filter(|f| f.service == "Windows") {
             ui.push_id(f.local, |ui| {
@@ -871,7 +931,7 @@ fn traffic(ui: &mut Ui, n: &Node) {
 }
 
 impl Panel {
-    fn show(&mut self, ui: &mut Ui) -> Option<(String, u16)> {
+    fn show(&mut self, ui: &mut Ui) -> Option<Tool> {
         if self.add_form_open() {
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -915,8 +975,8 @@ impl Panel {
         let mut action = None;
         let connected = self.connected();
         let total = self.profiles.len();
-        if total >= 4 {
-            ui.horizontal(|ui| {
+        if total >= 4 || !self.query.is_empty() {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(crate::widgets::edit(
                     egui::TextEdit::singleline(&mut self.query)
                         .hint_text("Filter accounts…")
@@ -932,7 +992,10 @@ impl Panel {
                     label(
                         ui,
                         text(
-                            format!("{connected} connected  ·  {total} accounts"),
+                            format!(
+                                "{connected} connected  ·  {total} {}",
+                                if total == 1 { "account" } else { "accounts" }
+                            ),
                             12.,
                             Weight::Regular,
                             TEXT_2,
@@ -942,18 +1005,11 @@ impl Panel {
             });
             ui.add_space(6.);
         }
-        let filter = self.query.trim().to_ascii_lowercase();
+        let filter = self.query.trim().to_lowercase();
         let mut shown = 0usize;
         for index in 0..self.profiles.len() {
             let p = &self.profiles[index];
-            let matches = filter.is_empty()
-                || p.name.to_ascii_lowercase().contains(&filter)
-                || self.nodes.get(&p.id).is_some_and(|n| {
-                    n.status.user.to_ascii_lowercase().contains(&filter)
-                        || n.status.network.to_ascii_lowercase().contains(&filter)
-                        || n.status.ip.to_ascii_lowercase().contains(&filter)
-                });
-            if !matches {
+            if !p.matches(&self.nodes[&p.id], &filter) {
                 continue;
             }
             let key = ui.make_persistent_id(("tailnet", &p.id));
@@ -978,7 +1034,7 @@ impl Panel {
         }
         action
     }
-    fn tools(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<(String, u16)> {
+    fn tools(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<Tool> {
         ui.horizontal_wrapped(|ui| {
             if widgets::segmented(
                 ui,
@@ -1007,12 +1063,20 @@ impl Panel {
             }
             if edit.mode == ViewMode::Peers {
                 ui.add_space(6.);
-                ui.add(crate::widgets::edit(
+                let filter = ui.add(crate::widgets::edit(
                     egui::TextEdit::singleline(&mut edit.search)
                         .hint_text("Filter devices and routes")
                         .desired_width(245.)
                         .char_limit(160),
                 ));
+                if !edit.search.is_empty()
+                    && Button::ghost("Clear").size(Size::Small).show(ui).clicked()
+                {
+                    edit.search.clear();
+                    edit.device_page = 0;
+                } else if filter.changed() {
+                    edit.device_page = 0;
+                }
             }
         });
         ui.add_space(6.);
@@ -1047,7 +1111,7 @@ impl Panel {
             }
         }
     }
-    fn detail(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<(String, u16)> {
+    fn detail(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) -> Option<Tool> {
         let mut tool = None;
         card(ui, |ui| {
             if let Some(p) = self.profiles.iter().find(|p| p.id == id)
@@ -1245,7 +1309,15 @@ impl Panel {
                                             );
                                             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                                         }
-                                        "IPMI" | "SNMP" => tool = Some((f.service.clone(), f.local)),
+                                        "SNMP" => tool = Some(Tool::Snmp(f.local)),
+                                        "IPMI" => {
+                                            tool = Some(Tool::Ipmi(ipmi::Shortcut {
+                                                account_id: p.id.clone(),
+                                                account: p.name.clone(),
+                                                remote: (f.target, f.port).into(),
+                                                local: f.local,
+                                            }));
+                                        }
                                         _ => {
                                             let alias = format!(
                                                 "waypoint-{}-{}-{}",
@@ -1274,120 +1346,16 @@ impl Panel {
         }
         tool
     }
-    fn devices(&mut self, ui: &mut Ui, id: &str, edit: &mut Editor) {
-        let query = edit.search.trim().to_lowercase();
-        let mut choice = None;
-        let mut count = 0;
-        for p in &self.profiles {
-            let n = self.nodes.get_mut(&p.id).unwrap();
-            if p.id != id || !n.running() {
-                continue;
-            }
-            for d in &n.status.peers {
-                let routes = d.routes.join(", ");
-                if !query.is_empty()
-                    && ![&p.name, &d.name, &d.ip, &routes, &n.status.network]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&query))
-                {
-                    continue;
-                }
-                count += 1;
-                ui.add_space(4.);
-                widgets::divider(ui);
-                ui.push_id((&p.id, &d.ip), |ui| {
-                    let wide = ui.available_width() >= 720.;
-                    ui.horizontal(|ui| {
-                        let cell = |ui: &mut Ui, width: f32, value: RichText, tip: &str| {
-                            ui.allocate_ui_with_layout(
-                                vec2(width, 26.),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    label(ui, value).on_hover_text(tip);
-                                },
-                            );
-                        };
-                        let width = ui.available_width();
-
-                        let name = (width - if wide { 407. } else { 287. }).max(68.);
-                        let (r, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
-                        ui.painter().circle_filled(
-                            r.center(),
-                            3.5,
-                            if d.online { SUCCESS } else { TEXT_3 },
-                        );
-                        cell(
-                            ui,
-                            name,
-                            text(&d.name, 13., Weight::Semibold, TEXT),
-                            &format!(
-                                "{} · {}",
-                                d.name,
-                                if d.online { "Online" } else { "Offline" }
-                            ),
-                        );
-                        cell(ui, 115., mono_text(&d.ip, 12., TEXT_2), &d.ip);
-                        if wide {
-                            let path = if !d.online {
-                                "Offline"
-                            } else if d.path.is_empty() {
-                                "Online"
-                            } else {
-                                &d.path
-                            };
-                            cell(ui, 112., text(path, 12., Weight::Regular, TEXT_2), path);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Button::new("Use")
-                                .size(Size::Small)
-                                .enabled(d.online)
-                                .show(ui)
-                                .clicked()
-                            {
-                                choice = Some((p.id.clone(), d.ip.clone(), false));
-                            }
-                            if Button::ghost("Ping")
-                                .size(Size::Small)
-                                .enabled(d.online)
-                                .show(ui)
-                                .clicked()
-                            {
-                                choice = Some((p.id.clone(), d.ip.clone(), true));
-                            }
-                        });
-                    });
-                    if !routes.is_empty() {
-                        description(ui, &format!("Private routes  ·  {routes}"))
-                    }
-                });
-            }
-        }
-        if count == 0 {
-            description(ui, "No matching devices.")
-        }
-        if let Some((id, ip, ping)) = choice {
-            edit.mode = ViewMode::Routes;
-            edit.route_confirm = None;
-            edit.book = HostBook::default();
-            edit.target.clone_from(&ip);
-            let n = self.nodes.get_mut(&id).unwrap();
-            if ping && n.start_ping(&ip, json!({"op":"watch","target":ip})) {
-                edit.mode = ViewMode::Traffic;
-            }
-            ui.scroll_to_rect(
-                egui::Rect::from_min_size(ui.min_rect().min, vec2(1., 1.)),
-                Some(Align::Min),
-            );
-        }
-    }
 }
 impl Desktop {
     pub(super) fn parallel_accounts(&mut self, ui: &mut Ui) {
-        if let Some((kind, port)) = self.tailnets.show(ui) {
-            if kind == "SNMP" && self.switches.shortcut(port) {
-                self.go(Page::Switches)
-            } else if kind == "IPMI" && self.ipmi.shortcut(port) {
-                self.go(Page::Ipmi)
+        if let Some(tool) = self.tailnets.show(ui) {
+            let opened = match tool {
+                Tool::Snmp(port) => self.switches.shortcut(port).then_some(Page::Switches),
+                Tool::Ipmi(shortcut) => self.ipmi.shortcut(shortcut).then_some(Page::Ipmi),
+            };
+            if let Some(page) = opened {
+                self.go(page)
             } else {
                 self.m.info(
                     "Finish the active session before changing devices.",
@@ -1401,6 +1369,251 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw(ctx: &Context, panel: &mut Panel, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Default::default(), vec2(470., 600.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    panel.show(ui);
+                    assert!(ui.min_rect().width() <= 471.);
+                });
+        })
+    }
+
+    fn row_pos(output: &egui::FullOutput, label: &str, nth: usize) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.job.text == label
+                {
+                    Some(pos2(
+                        t.pos.x + t.galley.size().x * 0.5,
+                        t.pos.y + t.galley.size().y * 0.5,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .nth(nth)
+            .unwrap_or_else(|| panic!("row label {label:?} #{nth} not found"))
+    }
+
+    fn click(ctx: &Context, panel: &mut Panel, pos: egui::Pos2) -> egui::FullOutput {
+        for pressed in [true, false] {
+            draw(
+                ctx,
+                panel,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        draw(ctx, panel, vec![])
+    }
+
+    #[test]
+    fn account_filter_survives_removal_and_reveals_a_hidden_selection() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = Panel {
+            query: "north".into(),
+            ..Default::default()
+        };
+        for name in ["East", "West", "South", "North"] {
+            panel.profiles.push(Profile {
+                id: name.into(),
+                name: name.into(),
+                auto: false,
+                hosts: vec![],
+            });
+            panel.nodes.insert(name.into(), Node::default());
+        }
+        let out = draw(&ctx, &mut panel, vec![]);
+        row_pos(&out, "North", 0);
+        panel.profiles.pop();
+        panel.nodes.remove("North");
+        let out = draw(&ctx, &mut panel, vec![]);
+        row_pos(&out, "No accounts match this filter.", 0);
+        let out = click(&ctx, &mut panel, row_pos(&out, "Clear", 0));
+        assert!(panel.query.is_empty());
+        for name in ["East", "West", "South"] {
+            row_pos(&out, name, 0);
+        }
+        panel.query = "west".into();
+        panel.open_profile("West");
+        assert_eq!(panel.query, "west");
+        panel.open_profile("East");
+        assert!(panel.query.is_empty() && panel.nodes["East"].expanded);
+        let out = draw(&ctx, &mut panel, vec![]);
+        row_pos(&out, "East", 0);
+        assert!(panel.reveal.is_none());
+    }
+
+    fn peer_status(count: usize) -> Status {
+        Status {
+            state: "Running".into(),
+            network: "example.test".into(),
+            peers: (0..count)
+                .map(|i| session::Peer {
+                    addresses: vec![],
+                    router_id: format!("peer-{i}"),
+                    name: format!("server-{i:04}.example.test"),
+                    ip: format!("100.64.{}.{}", i / 256, i % 256),
+                    online: true,
+                    path: "Direct".into(),
+                    routes: vec![format!("10.{}.{}.0/24", i / 256, i % 256)],
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn with_peers(count: usize) -> Panel {
+        let mut panel = Panel::default();
+        panel.profiles.push(Profile {
+            id: "id".into(),
+            name: "Office".into(),
+            auto: false,
+            hosts: vec![],
+        });
+        panel.nodes.insert(
+            "id".into(),
+            Node {
+                session: Some(Session::fixture()),
+                status: peer_status(count),
+                ..Default::default()
+            },
+        );
+        panel
+    }
+
+    #[test]
+    fn device_pages_filter_the_whole_snapshot_and_clamp_after_an_update() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = with_peers(5000);
+        panel.select("id");
+        let node = panel.nodes.get_mut("id").unwrap();
+        node.editor.as_mut().unwrap().mode = ViewMode::Peers;
+        let out = draw(&ctx, &mut panel, vec![]);
+        row_pos(&out, "1–25 of 5000", 0);
+        let out = click(&ctx, &mut panel, row_pos(&out, "Next", 0));
+        row_pos(&out, "26–50 of 5000", 0);
+        row_pos(&out, "server-0025.example.test", 0);
+        let node = panel.nodes.get_mut("id").unwrap();
+        node.editor.as_mut().unwrap().search = "10.19.135.0/24".into();
+        let out = draw(&ctx, &mut panel, vec![]);
+        row_pos(&out, "server-4999.example.test", 0);
+        let node = panel.nodes.get_mut("id").unwrap();
+        assert_eq!(node.editor.as_ref().unwrap().device_page, 0);
+        node.status = Status {
+            state: "Running".into(),
+            ..Default::default()
+        };
+        let out = draw(&ctx, &mut panel, vec![]);
+        row_pos(&out, "No matching devices.", 0);
+    }
+
+    #[test]
+    fn interrupted_shortcut_and_route_need_individual_reopening() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = with_peers(1);
+        let (events, queue) = std::sync::mpsc::sync_channel(8);
+        let (commands, rx) = std::sync::mpsc::sync_channel(8);
+        let node = panel.nodes.get_mut("id").unwrap();
+        let session = node.session.as_mut().unwrap();
+        session.events = queue;
+        session.writer = Some(commands);
+        let shortcut = |local| Link {
+            local,
+            target: "100.64.0.0".parse().unwrap(),
+            service: "SSH".into(),
+            port: 2222,
+        };
+        let route = || Link {
+            local: 1,
+            target: "10.0.0.8".parse().unwrap(),
+            service: "Windows".into(),
+            port: 8006,
+        };
+        node.links.extend([shortcut(32000), route()]);
+        for _ in 0..2 {
+            events
+                .send(Event::Status(Status {
+                    state: "Unavailable".into(),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        events.send(Event::Status(peer_status(1))).unwrap();
+        node.tick(&panel.profiles[0], &ctx);
+        assert!(node.running() && node.links.is_empty());
+        assert_eq!(node.interrupted.len(), 2);
+        assert!(panel.windows_routes().next().is_none());
+        let out = draw(&ctx, &mut panel, vec![]);
+        row_pos(&out, "Interrupted links", 0);
+        row_pos(&out, "Review route", 0);
+        assert!(rx.try_recv().is_err());
+        click(&ctx, &mut panel, row_pos(&out, "Reopen shortcut", 0));
+        let cmd: serde_json::Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            cmd,
+            json!({
+                "op":"open", "target":"100.64.0.0", "service":"SSH", "port":2222,
+                "subnet":null, "routerID":null
+            })
+        );
+        let node = panel.nodes.get_mut("id").unwrap();
+        assert_eq!(node.interrupted.len(), 2);
+        node.reopen(0);
+        assert!(rx.try_recv().is_err());
+        events.send(Event::Link(shortcut(32001))).unwrap();
+        node.tick(&panel.profiles[0], &ctx);
+        assert_eq!(node.interrupted.len(), 1);
+        assert_eq!(node.links[0].local, 32001);
+        let mut changed = peer_status(1);
+        changed.peers[0].router_id = "replacement".into();
+        events.send(Event::Status(changed)).unwrap();
+        node.tick(&panel.profiles[0], &ctx);
+        node.reopen(0);
+        assert!(node.editor.as_ref().unwrap().route_confirm.is_none());
+        events.send(Event::Status(peer_status(1))).unwrap();
+        node.tick(&panel.profiles[0], &ctx);
+        node.reopen(0);
+        assert!(node.editor.as_ref().unwrap().route_confirm.is_some());
+        assert!(rx.try_recv().is_err());
+        let out = draw(&ctx, &mut panel, vec![]);
+        click(&ctx, &mut panel, row_pos(&out, "Add host route", 0));
+        let cmd: serde_json::Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            cmd,
+            json!({
+                "op":"open", "target":"10.0.0.8", "service":"Windows",
+                "subnet":"10.0.0.0/24", "routerID":"peer-0"
+            })
+        );
+        events.send(Event::Link(route())).unwrap();
+        let node = panel.nodes.get_mut("id").unwrap();
+        node.tick(&panel.profiles[0], &ctx);
+        assert!(node.interrupted.is_empty());
+        assert_eq!(panel.windows_routes().count(), 1);
+    }
+
     #[test]
     fn multiple_account_rows_open_and_collapse_independently() {
         let ctx = egui::Context::default();
@@ -1417,61 +1630,10 @@ mod tests {
             });
             panel.nodes.insert(id.clone(), Node::default());
         }
-        let draw = |panel: &mut Panel, events| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(470., 600.))),
-                events,
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ctx, |ui| {
-                        panel.show(ui);
-                        assert!(ui.min_rect().width() <= 471.);
-                    });
-            })
-        };
-        let row_pos = |output: &egui::FullOutput, label: &str, nth: usize| {
-            output
-                .shapes
-                .iter()
-                .filter_map(|s| {
-                    if let egui::Shape::Text(t) = &s.shape
-                        && t.galley.job.text == label
-                    {
-                        Some(pos2(
-                            t.pos.x + t.galley.size().x * 0.5,
-                            t.pos.y + t.galley.size().y * 0.5,
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .nth(nth)
-                .unwrap_or_else(|| panic!("row label {label:?} #{nth} not found"))
-        };
-        let click = |panel: &mut Panel, pos| {
-            for pressed in [true, false] {
-                draw(
-                    panel,
-                    vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
-                        },
-                    ],
-                );
-            }
-            draw(panel, vec![])
-        };
-        let out = draw(&mut panel, vec![]);
+        let out = draw(&ctx, &mut panel, vec![]);
         assert!(panel.nodes.values().all(|n| !n.expanded));
         let second_pos = row_pos(&out, "Same label", 1);
-        let out = click(&mut panel, second_pos);
+        let out = click(&ctx, &mut panel, second_pos);
         assert!(
             panel.nodes[&second].expanded,
             "clicking {second_pos:?} did not expand second account"
@@ -1485,7 +1647,7 @@ mod tests {
             .unwrap()
             .search = "storage".into();
         let first_pos = row_pos(&out, "Same label", 0);
-        let out = click(&mut panel, first_pos);
+        let out = click(&ctx, &mut panel, first_pos);
         assert!(panel.nodes.values().all(|n| n.expanded));
         let edit = panel
             .nodes
@@ -1497,7 +1659,7 @@ mod tests {
         edit.confirm = true;
         edit.target = "10.2.3.4".into();
         let first_pos = row_pos(&out, "Same label", 0);
-        click(&mut panel, first_pos);
+        click(&ctx, &mut panel, first_pos);
         assert!(!panel.nodes[&first].expanded);
         assert!(!panel.nodes[&first].editor.as_ref().unwrap().confirm);
         assert!(panel.nodes[&second].expanded);

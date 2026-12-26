@@ -31,7 +31,6 @@ fn main() -> eframe::Result<()> {
     let Some(launch) = handoff::begin(hidden, flag("--prepare-update")) else {
         return Ok(());
     };
-    config::privacy::prepare();
     eframe::run_native(
         "Waypoint",
         eframe::NativeOptions {

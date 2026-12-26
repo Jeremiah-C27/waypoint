@@ -1,5 +1,9 @@
 use crate::network::teleport::direct::{Console, inventory::Switch};
-use crate::widgets::Icon;
+use crate::{
+    theme::*,
+    widgets::{self, Icon},
+};
+use eframe::egui::{self, Id, Sense, Ui, accesskit, pos2, vec2};
 use std::fmt::Write;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +59,170 @@ pub struct Item {
     pub group: &'static str,
     pub hint: Option<&'static str>,
     pub cmd: Cmd,
+}
+
+impl Item {
+    fn label(&self) -> String {
+        if self.subtitle.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} · {}", self.title, self.subtitle)
+        }
+    }
+
+    fn row(&self, ui: &mut Ui, selected: bool) -> egui::Response {
+        let width = ui.available_width();
+        let hint = self.hint.filter(|_| width >= 280.).map(|hint| {
+            ui.painter()
+                .layout_no_wrap(hint.to_owned(), font(11., Weight::Medium), TEXT_2)
+        });
+        let right = hint.as_ref().map_or(10., |g| g.size().x + 30.);
+        let title_font = font(13., Weight::Medium);
+        let title = widgets::display_name(ui, &self.title, &title_font).into_owned();
+        let mut job = egui::text::LayoutJob::single_section(
+            title,
+            egui::TextFormat::simple(title_font, TEXT),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width((width - 36. - right).max(1.));
+        if selected {
+            // Expand the focused row within the viewport so long, similar names
+            // can be distinguished without a pointer.
+            job.wrap.break_anywhere = false;
+            job.wrap.max_rows = ((ui.clip_rect().height() - 24.) / 17.).clamp(1., 6.) as usize;
+        }
+        if !self.subtitle.is_empty() {
+            let subtitle_font = font(12., Weight::Regular);
+            job.append(
+                &widgets::display_name(ui, &self.subtitle, &subtitle_font),
+                10.,
+                egui::TextFormat::simple(subtitle_font, TEXT_3),
+            );
+        }
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        // The search field owns keyboard focus. Arrow keys move its active descendant.
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(width, (galley.size().y + 12.).max(36.)), Sense::CLICK);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                selected,
+                self.label(),
+            )
+        });
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter_at(rect);
+            if selected || resp.hovered() {
+                painter.rect_filled(rect, R_MD, if selected { SELECTED } else { HOVER });
+            }
+            widgets::icon_at(
+                ui,
+                pos2(rect.left() + 18., rect.center().y),
+                self.icon,
+                14.,
+                if selected { TEXT } else { TEXT_3 },
+            );
+            painter.galley(
+                pos2(rect.left() + 36., rect.center().y - galley.size().y / 2.),
+                galley,
+                TEXT,
+            );
+            if let Some(hint) = hint {
+                let pos = pos2(
+                    rect.right() - 15. - hint.size().x,
+                    rect.center().y - hint.size().y / 2.,
+                );
+                let key = egui::Rect::from_min_size(pos, hint.size()).expand2(vec2(5., 2.));
+                painter.rect_filled(key, R_SM, white(8));
+                painter.rect_stroke(
+                    key,
+                    R_SM,
+                    egui::Stroke::new(1.0_f32, BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(pos, hint, TEXT_2);
+            }
+        }
+        resp.on_hover_ui(|ui| {
+            ui.label(self.label());
+        })
+    }
+}
+
+pub fn results(
+    ui: &mut Ui,
+    input: Id,
+    items: &[Item],
+    selected: Option<usize>,
+    show_groups: bool,
+    reveal: bool,
+) -> Option<(usize, bool)> {
+    let ctx = ui.ctx().clone();
+    let list = input.with("results");
+    ctx.accesskit_node_builder(list, |node| {
+        node.set_role(accesskit::Role::ListBox);
+        node.set_label("Commands");
+    });
+    let mut active = None;
+    let mut pick = None;
+    ctx.with_accessibility_parent(list, || {
+        if items.is_empty() {
+            widgets::align_center(ui, |ui| {
+                ui.add_space(16.);
+                ui.label("No results");
+                ui.add_space(16.);
+            });
+        }
+        let mut group = "";
+        for (i, item) in items.iter().enumerate() {
+            if show_groups && group != item.group {
+                group = item.group;
+                ui.add_space(if i == 0 { 2. } else { 8. });
+                ui.add(
+                    egui::Label::new(widgets::text(group, 11., Weight::Medium, TEXT_3))
+                        .selectable(false),
+                );
+                ui.add_space(4.);
+            }
+            let sel = selected == Some(i);
+            let resp = item.row(ui, sel);
+            ctx.accesskit_node_builder(resp.id, |node| {
+                node.set_role(accesskit::Role::ListBoxOption);
+                node.clear_toggled();
+                node.set_selected(sel);
+                node.set_size_of_set(items.len());
+                node.set_position_in_set(i + 1);
+            });
+            if sel {
+                active = Some(resp.id);
+                if reveal {
+                    resp.scroll_to_me(None);
+                }
+            }
+            if resp.clicked() || (resp.hovered() && ui.input(|i| i.pointer.delta().length() > 0.)) {
+                pick = Some((i, resp.clicked()));
+            }
+        }
+    });
+    ctx.accesskit_node_builder(input, |node| {
+        node.set_role(accesskit::Role::EditableComboBox);
+        node.set_label("Search commands, sites and VPNs");
+        node.set_expanded(true);
+        node.push_controlled(list.value().into());
+        if let Some(id) = active {
+            node.set_active_descendant(id.value().into());
+        }
+    });
+    ctx.accesskit_node_builder(input.with("status"), |node| {
+        node.set_role(accesskit::Role::Status);
+        node.set_live(accesskit::Live::Polite);
+        node.set_label(match selected {
+            Some(i) => format!("{}, {} of {}", items[i].label(), i + 1, items.len()),
+            None if items.is_empty() => "No results".into(),
+            None => "That action changed. Select a command to continue.".into(),
+        });
+    });
+    pick
 }
 
 // Pin the action (including its UUID and direction) while results refresh.

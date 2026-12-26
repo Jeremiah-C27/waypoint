@@ -92,13 +92,36 @@ fn failed_recovery_can_be_retried_without_replaying_a_completed_step() {
     nm.fail(C, true);
     nm.fail(B, true);
     let (result, undo) = run(&mut nm, Op::Switch(C.into()));
-    assert!(result.message().contains("Undo"));
+    assert!(result.message().contains("Recovery failed"));
+    assert!(undo.as_ref().unwrap().recovery);
     assert_eq!(nm.active, Fake::with(&[A]).active);
     nm.actions.clear();
     let (result, again) = run(&mut nm, Op::Undo(undo.unwrap()));
     assert!(matches!(result, Outcome::Done(_)));
     assert!(again.is_none());
     assert_eq!(nm.actions, [(B.into(), true)]);
+}
+
+#[test]
+fn temporary_unavailability_preserves_undo_until_the_next_validated_read() {
+    let mut nm = Fake::with(&[A]);
+    let (_, undo) = run(&mut nm, Op::Switch(C.into()));
+    let undo = undo.unwrap();
+    assert!(!undo.recovery);
+    assert_eq!(
+        undo.summary(&nm.inventory().unwrap()),
+        format!("Restore only {A}")
+    );
+    nm.read_failures = 1;
+    let (result, retry) = run(&mut nm, Op::Undo(undo.clone()));
+    assert!(matches!(result, Outcome::Failed(_)));
+    assert_eq!(retry.as_ref(), Some(&undo));
+    nm.active.insert(B.into());
+    nm.actions.clear();
+    let (result, retry) = run(&mut nm, Op::Undo(retry.unwrap()));
+    assert!(matches!(result, Outcome::Failed(_)));
+    assert!(retry.is_none());
+    assert!(nm.actions.is_empty());
 }
 
 #[test]
