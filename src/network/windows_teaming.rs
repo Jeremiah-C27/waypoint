@@ -76,15 +76,20 @@ pub struct TeamNic {
 }
 
 impl Team {
+    pub fn active_members(&self) -> impl Iterator<Item = &Member> {
+        let online =
+            self.kind == Kind::Lbfo && matches!(self.status.as_str(), "Up" | "Degraded" | "OK");
+        self.members.iter().filter(move |m| {
+            online
+                && !m.id.is_empty()
+                && m.up == Some(true)
+                && matches!(m.role.as_str(), "Active" | "Standby")
+                && m.status == "Active"
+        })
+    }
+
     pub fn active_speed(&self) -> Option<u32> {
-        if self.kind != Kind::Lbfo || !matches!(self.status.as_str(), "Up" | "Degraded" | "OK") {
-            return None;
-        }
-        let mut active = self
-            .members
-            .iter()
-            .filter(|m| m.up == Some(true) && m.role != "Standby" && m.status == "Active");
-        active
+        self.active_members()
             .try_fold(0_u32, |total, m| total.checked_add(m.speed?))
             .filter(|n| *n > 0)
     }
@@ -351,20 +356,22 @@ impl Inventory {
                 if selected.next().is_some() || !literal(&member.name) {
                     return Err(stale);
                 }
-                let can_leave = team
-                    .members
-                    .iter()
-                    .any(|m| m.id != *id && m.role == "Active");
+                // A promoted standby carries traffic now but may revert after a change.
+                if !matches!(change.action, Action::Activate { .. })
+                    && !team
+                        .active_members()
+                        .any(|m| m.role == "Active" && !m.id.eq_ignore_ascii_case(id))
+                {
+                    return Err(
+                        "No other connected, operationally active adapter would remain. Restore another link first to avoid losing remote access.",
+                    );
+                }
                 match &change.action {
                     Action::Detach { .. } if !self.detach_member => return Err(unavailable),
-                    Action::Detach { .. } if !can_leave => {
-                        return Err("Keep at least one active adapter on the team.");
-                    }
                     Action::Detach { .. } => {}
                     _ if !self.set_role => return Err(unavailable),
                     Action::Standby { .. }
-                        if !can_leave
-                            || member.role != "Active"
+                        if member.role != "Active"
                             || team.members.iter().any(|m| m.role == "Standby") =>
                     {
                         return Err("Keep an active adapter and at most one standby adapter.");
@@ -607,6 +614,76 @@ mod tests {
         assert_eq!(team.active_speed(), Some(10_000));
         team.members[0].up = None;
         assert_eq!(team.active_speed(), None);
+    }
+
+    #[test]
+    fn promoted_standby_reports_traffic_but_cannot_authorize_a_detach_or_role_change() {
+        let mut inv = pc();
+        inv.detach_member = true;
+        inv.set_role = true;
+        let team: Team = serde_json::from_str(r#"{
+            "name":"Lab","kind":"lbfo","mode":"LACP","balance":"Dynamic","status":"Degraded",
+            "primary":true,"members":[
+                {"name":"Ethernet 1","id":"a","up":false,"speed":1000,"role":"Active","status":"Failed"},
+                {"name":"Backup","id":"b","up":true,"speed":2500,"role":"Standby","status":"Active"}
+            ]}"#).unwrap();
+        assert_eq!(team.active_speed(), Some(2500));
+        assert_eq!(team.active_members().next().unwrap().name, "Backup");
+        inv.teams = vec![team.clone()];
+        for action in [
+            Action::Detach { id: "a".into() },
+            Action::Standby { id: "a".into() },
+        ] {
+            assert!(
+                inv.validate(&Change::on(&team, action))
+                    .unwrap_err()
+                    .contains("remote access")
+            );
+        }
+    }
+
+    #[test]
+    fn detach_and_standby_require_another_operational_link_even_on_degraded_lbfo() {
+        let mut inv = pc();
+        inv.detach_member = true;
+        inv.set_role = true;
+        let mut team: Team = serde_json::from_str(r#"{
+            "name":"Lab","kind":"lbfo","mode":"LACP","balance":"Dynamic","status":"Degraded",
+            "primary":true,"members":[
+                {"name":"Ethernet 1","id":"a","up":true,"speed":1000,"role":"Active","status":"Active"},
+                {"name":"Ethernet 2","id":"b","up":true,"speed":1000,"role":"Active","status":"Active"}
+            ]}"#).unwrap();
+        for action in [
+            Action::Detach { id: "a".into() },
+            Action::Standby { id: "a".into() },
+        ] {
+            team.members[1].up = Some(true);
+            team.members[1].status = "Active".into();
+            inv.teams = vec![team.clone()];
+            let reviewed = Change::on(&team, action.clone());
+            assert_eq!(inv.validate(&reviewed), Ok(()));
+            for (up, status) in [
+                (Some(false), "Active"),
+                (None, "Active"),
+                (Some(true), "Failed"),
+                (Some(true), ""),
+            ] {
+                team.members[1].up = up;
+                team.members[1].status = status.into();
+                inv.teams = vec![team.clone()];
+                assert!(inv.validate(&reviewed).is_err());
+                let unsafe_change = Change::on(&team, action.clone());
+                assert!(
+                    inv.validate(&unsafe_change)
+                        .unwrap_err()
+                        .contains("remote access")
+                );
+                assert!(
+                    inv.validate(&Change::on(&team, Action::Detach { id: "b".into() }))
+                        .is_ok()
+                );
+            }
+        }
     }
 
     #[test]

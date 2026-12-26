@@ -400,7 +400,42 @@ fn review_operation(ui: &mut Ui, change: &Change) {
                     ),
                 );
             }
-            "Traffic may move to another link. Check that the remaining active adapters have a working connection to the correct switch ports."
+            if matches!(change.action, Action::Activate { .. }) {
+                "Traffic may move to this adapter. Check the switch port and VLANs before activating it."
+            } else if let Some(team) = &change.previous {
+                let remaining = team
+                    .active_members()
+                    .filter(|m| !m.id.eq_ignore_ascii_case(id))
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>();
+                let vlans = match team.interfaces.as_deref() {
+                    None | Some([]) => "unknown".into(),
+                    Some(rows) => {
+                        let tags = rows
+                            .iter()
+                            .filter(|nic| nic.vlan > 0)
+                            .map(|nic| format!("{} ({})", nic.vlan, nic.name))
+                            .collect::<Vec<_>>();
+                        if tags.is_empty() {
+                            "none".into()
+                        } else {
+                            tags.join(", ")
+                        }
+                    }
+                };
+                description(ui, &format!("Dependent VLANs  ·  {vlans}"));
+                if remaining.is_empty() {
+                    "No other active link is confirmed. You could lose remote access."
+                } else {
+                    description(
+                        ui,
+                        &format!("Remaining active links  ·  {}", remaining.join(", ")),
+                    );
+                    "Traffic may be interrupted. Verify that the remaining switch ports carry the required VLANs."
+                }
+            } else {
+                "Refresh to check the remaining links and VLANs."
+            }
         }
         Action::AddVlan { vlan } => {
             label(

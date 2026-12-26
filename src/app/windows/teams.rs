@@ -419,6 +419,25 @@ fn team_card(ui: &mut Ui, t: &Team, inv: &Inventory, allowed: bool) -> Option<Ed
         description(ui, "The provider did not return a member list.");
     }
     if t.kind == Kind::Lbfo {
+        if t.members.len() > 1 {
+            let mut live = t.active_members();
+            match (live.next(), live.next()) {
+                (None, _) => banner(
+                    ui,
+                    WARNING,
+                    "No active link is confirmed. Restore a link before detaching an adapter or moving one to standby.",
+                ),
+                (Some(only), None) => banner(
+                    ui,
+                    WARNING,
+                    &format!(
+                        "{} is the only confirmed active link. Detaching it or moving it to standby could disconnect this team and its VLANs.",
+                        only.name
+                    ),
+                ),
+                _ => {}
+            }
+        }
         if inv.add_member {
             ui.add_space(4.);
             let available = inv

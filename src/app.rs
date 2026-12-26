@@ -1,9 +1,15 @@
 mod accounts;
 mod destination;
+mod exit;
 mod graph;
 mod history;
 mod input;
 mod intersite;
+mod inventory;
+#[cfg(windows)]
+mod native_events;
+#[cfg(windows)]
+pub(crate) use native_events::NativeEvents;
 mod ipmi;
 pub(crate) mod lock;
 mod routes;
@@ -20,7 +26,7 @@ use crate::vault::VaultPage;
 use crate::{
     chart,
     config::{self, Interval, Settings},
-    monitor::{CheckRecord, Inventory, Monitor, Op, SpeedState, Toast, Tone, Undo},
+    monitor::{CheckRecord, Inventory, Monitor, Op, SettingsError, SpeedState, Toast, Tone, Undo},
     network::{
         Checks, Job, Link, LinkKind, Probe, Sample, Site, Speed, SpeedPhase, Tunnel, Verdict,
         VpnKind, format_ago, format_pct, format_rate,
@@ -74,36 +80,121 @@ struct View {
     verdict: Option<Verdict>,
     sites: Vec<Site>,
     inventory: Inventory,
+    inventory_checked: Option<Instant>,
     tunnels: HashMap<String, Tunnel>,
     since: HashMap<String, Instant>,
     busy: HashSet<String>,
     failures: HashMap<String, String>,
     toasts: VecDeque<Toast>,
     last_undo: Option<Undo>,
+    vpn_undo_expired: bool,
     speed: SpeedState,
     speeds: VecDeque<(SystemTime, Speed)>,
     history: VecDeque<CheckRecord>,
     check_count: usize,
     settings: Settings,
+    settings_error: Option<SettingsError>,
     tray: bool,
     tailscale: crate::monitor::TailscaleState,
     changing: bool,
     revision: u64,
-    quitting: bool,
 }
 
 impl View {
+    fn snapshot(s: &crate::monitor::State, page: &Page) -> Self {
+        View {
+            link: s.link.clone(),
+            samples: if s.dashboard_visible {
+                s.traffic.window(Instant::now(), s.settings.graph_history)
+            } else {
+                Vec::new()
+            },
+            latest: s.traffic.latest().copied(),
+            checks: s.checks.clone(),
+            checking: s.checking,
+            verdict: s.verdict.clone(),
+            sites: s.sites.clone(),
+            inventory: s.inventory.clone(),
+            inventory_checked: s.inventory_checked,
+            tunnels: s.tunnels.clone(),
+            since: s.since.clone(),
+            busy: s.busy.clone(),
+            failures: s.failures.clone(),
+            toasts: s.toasts.clone(),
+            last_undo: s.last_undo.clone(),
+            vpn_undo_expired: s.vpn_undo_expired,
+            speed: s.speed.clone(),
+            speeds: s.speeds.clone(),
+            history: if *page == Page::Diagnostics {
+                s.history.iter().take(12).cloned().collect()
+            } else {
+                VecDeque::new()
+            },
+            check_count: s.history.len(),
+            settings: s.settings.clone(),
+            settings_error: s.settings_error.clone(),
+            tray: s.tray,
+            tailscale: s.tailscale.clone(),
+            changing: s.changing,
+            revision: s.revision,
+        }
+    }
+
     fn active(&self) -> impl Iterator<Item = &Site> {
         self.sites.iter().filter(|s| s.active)
     }
     fn site(&self, uuid: &str) -> Option<&Site> {
         self.sites.iter().find(|s| s.uuid == uuid)
     }
+
+    fn vpn_status_age(&self) -> String {
+        self.inventory_checked.map_or_else(
+            || "Last known status".into(),
+            |at| format!("Last known · {}", format_ago(at.elapsed())),
+        )
+    }
+
+    fn vpn_ready(&self) -> bool {
+        self.inventory == Inventory::Ready && !self.changing
+    }
+
+    fn can_import_vpn(&self) -> bool {
+        !cfg!(windows) && !self.changing
+    }
+
+    fn check_status(&self, ui: &mut Ui) {
+        let mut parts = Vec::new();
+        if self.settings.interval == Interval::Manual {
+            parts.push("Manual".to_owned());
+        }
+        if self.checking {
+            parts.push("Checking…".to_owned());
+        }
+        if let Some(c) = &self.checks {
+            parts.push(format!("Checked {}", format_ago(c.at.elapsed())));
+        }
+        if !parts.is_empty() {
+            label(ui, text("·", 12., Weight::Regular, TEXT_3));
+            label(ui, text(parts.join(" · "), 12., Weight::Regular, TEXT_3));
+        }
+    }
+
+    fn settings_warning(&self, ui: &mut Ui, error: &SettingsError) -> bool {
+        let (message, detail) = match error {
+            SettingsError::Read(e) => ("Can't read settings.conf.", e),
+            SettingsError::Write(e) => ("Can't save settings. Session only.", e),
+        };
+        let retry = Button::new("Retry").size(Size::Small).show(ui).clicked();
+        self.check_status(ui);
+        label(ui, text(message, 12., Weight::Medium, WARNING)).on_hover_text(detail);
+        retry
+    }
 }
 
 struct PaletteState {
     query: String,
     selected: Option<Cmd>,
+    selected_index: Option<usize>,
     focus: bool,
 }
 
@@ -114,12 +205,15 @@ struct ImportDialog {
 
 pub struct Desktop {
     app_lock: lock::Panel,
+    inventory_startup: Option<inventory::Startup>,
     showing_lock: bool,
     wifi: wifi::Panel,
     history: history::Panel,
     repair_pending: bool,
     #[cfg(windows)]
     native_tray: Option<tray::NativeTray>,
+    #[cfg(windows)]
+    update_request: Option<crate::handoff::UpdateRequest>,
     m: Arc<Monitor>,
     page: Page,
     form_input: input::FormInput,
@@ -128,7 +222,7 @@ pub struct Desktop {
     sheet: bool,
     sheet_shown: bool,
     import: Option<ImportDialog>,
-    onboarding: bool,
+    onboarding: Option<Settings>,
     filter: String,
     cursor: Option<String>,
     g_prefix: Option<Instant>,
@@ -163,6 +257,12 @@ pub struct Desktop {
 const FILTER_ID: &str = "vpn-filter";
 const PALETTE_ID: &str = "palette-input";
 
+fn local_ip(address: &str) -> Option<&str> {
+    let host = address.split('/').next()?;
+    host.parse::<std::net::Ipv4Addr>().ok()?;
+    Some(host)
+}
+
 fn shortcut(m: Modifiers, k: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(m, k)
 }
@@ -172,9 +272,9 @@ impl Desktop {
         install(&cc.egui_ctx);
         let app_lock = lock::Panel::default();
         let settings = Settings::load();
-        let onboarding = !settings.onboarded;
+        let onboarding = settings.as_ref().ok().and_then(welcome_settings);
         let m = Monitor::spawn(cc.egui_ctx.clone(), settings);
-        let destination = destination::DestinationPage::new(&m);
+        let inventory_startup = Some(inventory::Startup::begin(&cc.egui_ctx));
         #[cfg(not(windows))]
         {
             let ctx = cc.egui_ctx.clone();
@@ -186,8 +286,6 @@ impl Desktop {
         }
         #[cfg(windows)]
         let native_tray = tray::NativeTray::start(cc, &m);
-        #[cfg(windows)]
-        crate::handoff::listen(cc.egui_ctx.clone(), &m);
         Self {
             app_lock,
             showing_lock: false,
@@ -197,6 +295,8 @@ impl Desktop {
             m,
             #[cfg(windows)]
             native_tray,
+            #[cfg(windows)]
+            update_request: crate::handoff::UpdateRequest::new(),
             page: Page::Home,
             form_input: input::FormInput::default(),
             palette: None,
@@ -217,13 +317,14 @@ impl Desktop {
             win_teams: windows::Teams::default(),
             switches: switches::Switches::default(),
             ipmi: ipmi::Panel::default(),
-            destination,
+            destination: Default::default(),
+            inventory_startup,
             intersite: Default::default(),
             hidden: false,
             start_at_login: config::start_at_login(),
             running_file: std::env::current_exe().ok(),
             teleport: teleport::Panel::default(),
-            tailnets: tailnets::Panel::new(&cc.egui_ctx),
+            tailnets: Default::default(),
             tailscale_install: None,
             #[cfg(target_os = "linux")]
             operator_request: Job::default(),
@@ -242,40 +343,7 @@ impl Desktop {
         // Sampling continues in the background. Only copy the graph window and
         // schedule frame-rate redraws when the dashboard can actually be seen.
         s.dashboard_visible = visible && self.page == Page::Home && !self.app_lock.is_locked();
-        View {
-            link: s.link.clone(),
-            samples: if s.dashboard_visible {
-                s.traffic.window(Instant::now(), s.settings.graph_history)
-            } else {
-                Vec::new()
-            },
-            latest: s.traffic.latest().copied(),
-            checks: s.checks.clone(),
-            checking: s.checking,
-            verdict: s.verdict.clone(),
-            sites: s.sites.clone(),
-            inventory: s.inventory.clone(),
-            tunnels: s.tunnels.clone(),
-            since: s.since.clone(),
-            busy: s.busy.clone(),
-            failures: s.failures.clone(),
-            toasts: s.toasts.clone(),
-            last_undo: s.last_undo.clone(),
-            speed: s.speed.clone(),
-            speeds: s.speeds.clone(),
-            history: if self.page == Page::Diagnostics {
-                s.history.iter().take(12).cloned().collect()
-            } else {
-                VecDeque::new()
-            },
-            check_count: s.history.len(),
-            settings: s.settings.clone(),
-            tray: s.tray,
-            tailscale: s.tailscale.clone(),
-            changing: s.changing,
-            revision: s.revision,
-            quitting: s.quitting,
-        }
+        View::snapshot(&s, &self.page)
     }
 
     fn go(&mut self, page: Page) {
@@ -329,9 +397,9 @@ impl Desktop {
                 self.go(Page::Tailscale);
                 self.tailnets.open_profile(&id);
             }
-            Cmd::SiteResult(_, name) => {
+            Cmd::SiteResult(id, _) => {
                 self.go(Page::Teleport);
-                self.teleport.search_sites(name);
+                self.teleport.open_site(&id, &self.m);
             }
             Cmd::DeviceResult(_, site, name) => {
                 self.go(Page::Switches);
@@ -399,6 +467,10 @@ impl Desktop {
                 Some(u) => {
                     self.m.op(Op::Undo(u));
                 }
+                None if v.vpn_undo_expired => self.m.info(
+                    "VPNs changed. Review active connections before continuing.",
+                    Tone::Info,
+                ),
                 None => self.m.info("Nothing to undo", Tone::Info),
             },
             Cmd::RunChecks => self.m.run_checks(),
@@ -408,7 +480,7 @@ impl Desktop {
             }
             Cmd::Refresh => match self.page {
                 Page::Tailscale => self.m.refresh_tailscale(true),
-                Page::Teleport => self.teleport.refresh(),
+                Page::Teleport => self.teleport.refresh(&self.m),
                 #[cfg(windows)]
                 Page::Adapters => self.adapters.refresh(),
                 #[cfg(windows)]
@@ -456,10 +528,11 @@ impl Desktop {
         let mut items = Vec::new();
         let mut sites: Vec<&Site> = v.sites.iter().collect();
         sites.sort_by_key(|s| !s.active);
+        let can_change_vpns = !cfg!(windows) && v.inventory == Inventory::Ready;
         let others_active = |u: &str| v.active().any(|a| a.uuid != u);
         for s in &sites {
             let kind = kind_name(s.kind);
-            if s.active {
+            if can_change_vpns && s.active {
                 items.push(Item {
                     icon: Icon::Power,
                     title: format!("Disconnect {}", s.name),
@@ -468,7 +541,7 @@ impl Desktop {
                     hint: None,
                     cmd: Cmd::Disconnect(s.uuid.clone()),
                 });
-            } else {
+            } else if can_change_vpns {
                 items.push(Item {
                     icon: Icon::Shield,
                     title: format!("Connect {}", s.name),
@@ -544,7 +617,7 @@ impl Desktop {
             None,
             Cmd::SpeedTest,
         );
-        if v.active().next().is_some() {
+        if can_change_vpns && v.active().next().is_some() {
             action(
                 Icon::Power,
                 "Disconnect all VPNs",
@@ -553,14 +626,13 @@ impl Desktop {
                 Cmd::DisconnectAll,
             );
         }
-        if v.last_undo.is_some() {
-            action(
-                Icon::Undo,
-                "Undo last VPN change",
-                "",
-                Some("Ctrl Z"),
-                Cmd::Undo,
-            );
+        if can_change_vpns && let Some(undo) = &v.last_undo {
+            let (title, subtitle) = if undo.recovery {
+                ("Retry recovery", "Finish undoing the last VPN change")
+            } else {
+                ("Undo last VPN change", "")
+            };
+            action(Icon::Undo, title, subtitle, Some("Ctrl Z"), Cmd::Undo);
         }
         if let Some(Probe::Ok(ip)) = v.checks.as_ref().and_then(|c| c.public_ip.clone()) {
             action(
@@ -571,13 +643,13 @@ impl Desktop {
                 Cmd::CopyText(ip.clone(), "public IP"),
             );
         }
-        if let Some(a) = v.link.address4.clone() {
+        if let Some(a) = v.link.address4.as_deref().and_then(local_ip) {
             action(
                 Icon::Copy,
                 "Copy local IP",
-                &a,
+                a,
                 None,
-                Cmd::CopyText(a.clone(), "local IP"),
+                Cmd::CopyText(a.to_owned(), "local IP"),
             );
         }
         action(
@@ -591,7 +663,7 @@ impl Desktop {
             None,
             Cmd::AddVpn,
         );
-        if !cfg!(windows) {
+        if v.can_import_vpn() {
             action(
                 Icon::Import,
                 "Import WireGuard configuration",
@@ -715,41 +787,32 @@ impl Desktop {
     }
 
     fn overlay_open(&self, v: &View) -> bool {
-        self.palette.is_some()
-            || self.graph_expanded
+        self.palette.is_some() || self.dialog_open(v)
+    }
+
+    fn dialog_open(&self, v: &View) -> bool {
+        let global = self.graph_expanded
             || self.sheet
             || self.import.is_some()
-            || self.onboarding
+            || self.onboarding.is_some()
             || self.ipmi.overlay()
-            || self.teaming.overlay()
-            || v.tailscale.pending.is_some()
+            || v.tailscale.pending.is_some();
+        Self::dialog_visible(&self.page, global, self.teaming.overlay())
+    }
+
+    fn dialog_visible(page: &Page, global: bool, teaming: bool) -> bool {
+        global || (*page == Page::Teaming && teaming)
     }
 
     fn keys(&mut self, ctx: &Context, v: &View) {
+        let blocked = input::popup_open(ctx) || self.dialog_open(v);
+        if input::palette_shortcut(ctx, &mut self.palette, blocked) {
+            self.g_prefix = None;
+            return;
+        }
         let typing = ctx.wants_keyboard_input();
-        if self.graph_expanded
-            || self.ipmi.overlay()
-            || self.teaming.overlay()
-            || v.tailscale.pending.is_some()
-        {
-            return;
-        }
         let cmd = Modifiers::COMMAND;
-        let consume = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
-        if consume(shortcut(cmd, Key::K)) {
-            self.palette = match self.palette {
-                Some(_) => None,
-                None => Some(PaletteState {
-                    query: String::new(),
-                    selected: None,
-                    focus: true,
-                }),
-            };
-            return;
-        }
-        if self.overlay_open(v) {
-            return;
-        }
+        let consume = |s: KeyboardShortcut| input::consume_exact(ctx, s);
         if consume(shortcut(cmd, Key::Q)) {
             return self.exec(ctx, v, Cmd::Quit);
         }
@@ -762,27 +825,11 @@ impl Desktop {
         if consume(shortcut(cmd, Key::Comma)) {
             return self.go(Page::Settings);
         }
-        if !typing && consume(shortcut(cmd | Modifiers::SHIFT, Key::D)) {
-            return self.exec(ctx, v, Cmd::DisconnectAll);
-        }
-        for (k, p) in [
-            (Key::Num1, Page::Home),
-            (Key::Num2, Page::Vpns),
-            (Key::Num3, Page::Teaming),
-            (Key::Num4, Page::Diagnostics),
-            (Key::Num5, Page::Settings),
-            (Key::Num6, Page::Tailscale),
-            (Key::Num7, Page::Switches),
-            (Key::Num8, Page::Destination),
-            (Key::Num9, Page::Ipmi),
-            (Key::Num0, Page::Teleport),
-        ] {
-            if consume(shortcut(cmd, k)) {
-                if p == Page::Destination {
-                    self.destination.focus = true;
-                }
-                return self.go(p);
+        if let Some(page) = input::section_shortcut(ctx) {
+            if page == Page::Destination {
+                self.destination.focus = true;
             }
+            return self.go(page);
         }
         #[cfg(windows)]
         if self.page == Page::Teaming && consume(shortcut(cmd, Key::N)) {
@@ -792,8 +839,8 @@ impl Desktop {
         if self.page == Page::Vault {
             return;
         }
-        if !typing && consume(shortcut(cmd, Key::Z)) {
-            return self.exec(ctx, v, Cmd::Undo);
+        if let Some(action) = input::vpn_shortcut(ctx, cfg!(windows)) {
+            return self.exec(ctx, v, action);
         }
         if typing {
             if ctx.input(|i| i.key_pressed(Key::Escape)) && self.page == Page::Vpns {
@@ -847,7 +894,7 @@ impl Desktop {
                 return self.m.refresh_tailscale(true);
             }
             if self.page == Page::Teleport {
-                return self.teleport.refresh();
+                return self.teleport.refresh(&self.m);
             }
             if self.page == Page::Destination {
                 return self.destination.run(&self.m);
@@ -898,14 +945,18 @@ impl Desktop {
                 {
                     if plain(Key::Enter) {
                         self.go(Page::Vpn(uuid));
-                    } else if plain(Key::Space) || consume(shortcut(cmd, Key::Enter)) {
+                    } else if consume(shortcut(Modifiers::NONE, Key::Space))
+                        || consume(shortcut(cmd, Key::Enter))
+                    {
                         self.toggle_vpn(v, &uuid);
                     }
                 }
             }
             Page::Vpn(u) => {
                 let u = u.clone();
-                if plain(Key::Space) || consume(shortcut(cmd, Key::Enter)) {
+                if consume(shortcut(Modifiers::NONE, Key::Space))
+                    || consume(shortcut(cmd, Key::Enter))
+                {
                     self.toggle_vpn(v, &u);
                 }
             }
@@ -946,11 +997,7 @@ impl Desktop {
                     .tooltip("Search and commands (Ctrl K)")
                     .show(ui);
                 if resp.clicked() {
-                    self.palette = Some(PaletteState {
-                        query: String::new(),
-                        selected: None,
-                        focus: true,
-                    });
+                    self.palette = Some(PaletteState::new());
                 }
             });
         });
@@ -991,11 +1038,7 @@ impl Desktop {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Search or run a command")
         });
         if resp.clicked() {
-            self.palette = Some(PaletteState {
-                query: String::new(),
-                selected: None,
-                focus: true,
-            });
+            self.palette = Some(PaletteState::new());
         }
         ui.add_space(12.);
         let active_count = v.active().count();
@@ -1018,7 +1061,11 @@ impl Desktop {
                 Icon::Shield,
                 "VPNs",
                 Page::Vpns,
-                (active_count > 0).then_some((count.as_str(), SUCCESS)),
+                if matches!(v.inventory, Inventory::Stale(_)) {
+                    Some(("Stale", WARNING))
+                } else {
+                    (active_count > 0).then_some((count.as_str(), SUCCESS))
+                },
             ),
             (
                 Icon::Account,
@@ -1122,7 +1169,9 @@ impl Desktop {
                                     &s.name,
                                     selected,
                                     busy.then_some(("…", TEXT_3)),
-                                    Some(if s.active {
+                                    Some(if v.inventory != Inventory::Ready {
+                                        TEXT_3
+                                    } else if s.active {
                                         SUCCESS
                                     } else if v.failures.contains_key(&s.uuid) {
                                         DANGER
@@ -1130,7 +1179,7 @@ impl Desktop {
                                         white(40)
                                     }),
                                 );
-                                if row.response.clicked() {
+                                if row.response.on_hover_text(&s.name).clicked() {
                                     self.go(Page::Vpn(s.uuid.clone()));
                                 }
                             }
@@ -1145,13 +1194,10 @@ impl Desktop {
                                 WARNING,
                             );
                             ui.add_space(16.);
-                            label(
-                                ui,
-                                text("List may be out of date", 11., Weight::Regular, WARNING),
-                            );
+                            label(ui, text(v.vpn_status_age(), 11., Weight::Regular, WARNING));
                         });
                     }
-                    if !matches!(v.inventory, Inventory::Failed(_))
+                    if v.inventory == Inventory::Ready
                         && nav_row(ui, Some(Icon::Plus), "Add VPN", false, None, None)
                             .response
                             .clicked()
@@ -1280,7 +1326,10 @@ impl Desktop {
                         ),
                     ],
                 );
-                if self.tailnets.parallel && !self.tailnets.add_form_open() {
+                if self.inventory_startup.is_none()
+                    && self.tailnets.parallel
+                    && !self.tailnets.add_form_open()
+                {
                     ui.add_space(12.);
                     if Button::primary("Add account")
                         .icon(Icon::Plus)
@@ -1374,7 +1423,7 @@ impl Desktop {
                             self.go(Page::Teleport);
                         }
                     }
-                    Page::Teleport => self.teleport.refresh_button(ui),
+                    Page::Teleport => self.teleport.refresh_button(ui, &self.m),
                     Page::Ipmi => self.ipmi.refresh_button(ui, &self.m),
                     Page::Tailscale if self.tailnets.parallel => {}
                     Page::Tailscale => {
@@ -1405,11 +1454,10 @@ impl Desktop {
                         }
                     }
                     Page::Vpns if !cfg!(windows) => {
-                        let ready = !matches!(v.inventory, Inventory::Failed(_));
                         if Button::new("Import")
                             .icon(Icon::Import)
                             .size(Size::Small)
-                            .enabled(ready)
+                            .enabled(v.can_import_vpn())
                             .show(ui)
                             .clicked()
                         {
@@ -1418,40 +1466,11 @@ impl Desktop {
                         if Button::new("Add VPN")
                             .icon(Icon::Plus)
                             .size(Size::Small)
-                            .enabled(ready)
+                            .enabled(v.vpn_ready())
                             .show(ui)
                             .clicked()
                         {
                             self.exec(&ctx, v, Cmd::AddVpn);
-                        }
-                    }
-                    Page::Vpn(u) => {
-                        if let Some(s) = v.site(&u) {
-                            let busy = v.busy.contains(&u);
-                            let b = if s.active {
-                                Button::new("Disconnect").icon(Icon::Power)
-                            } else {
-                                Button::primary("Connect").icon(Icon::Power)
-                            };
-                            if b.size(Size::Small)
-                                .busy(busy)
-                                .shortcut("Space")
-                                .show(ui)
-                                .clicked()
-                            {
-                                self.toggle_vpn(v, &u);
-                            }
-                            if !s.active
-                                && v.active().any(|a| a.uuid != u)
-                                && Button::new("Switch to this VPN")
-                                    .size(Size::Small)
-                                    .enabled(!busy)
-                                    .tooltip("Disconnect other VPNs, then connect this one")
-                                    .show(ui)
-                                    .clicked()
-                            {
-                                self.m.op(Op::Switch(u.clone()));
-                            }
                         }
                     }
                     _ => {}
@@ -1465,6 +1484,16 @@ impl Desktop {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.add_space(16.);
+            if let Some(error) = &v.settings_error {
+                if v.settings_warning(ui, error) {
+                    self.m.retry_settings();
+                    let state = self.m.lock();
+                    if state.settings_error.is_none() {
+                        self.onboarding = welcome_settings(&state.settings);
+                    }
+                }
+                return;
+            }
             let c = verdict_color(v.verdict.as_ref());
             let (r, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
             ui.painter().circle_filled(r.center(), 3.5, c);
@@ -1480,6 +1509,7 @@ impl Desktop {
                     TEXT_2,
                 ),
             );
+            v.check_status(ui);
             if self.page == Page::Tailscale && self.tailnets.parallel {
                 let count = self.tailnets.connected();
                 label(ui, text("·", 12., Weight::Regular, TEXT_3));
@@ -1496,27 +1526,9 @@ impl Desktop {
                     ),
                 );
             }
-            if !v.link.device.is_empty() && ui.available_width() > 350. {
+            if !v.link.device.is_empty() && ui.available_width() > 250. {
                 label(ui, text("·", 12., Weight::Regular, TEXT_3));
                 label(ui, mono_text(&v.link.device, 11.5, TEXT_3)).on_hover_text(&v.link.device);
-            }
-            if ui.available_width() > 270.
-                && let Some(c) = &v.checks
-            {
-                label(ui, text("·", 12., Weight::Regular, TEXT_3));
-                label(
-                    ui,
-                    text(
-                        if v.checking {
-                            "Checking…".to_owned()
-                        } else {
-                            format!("Checked {}", format_ago(c.at.elapsed()))
-                        },
-                        12.,
-                        Weight::Regular,
-                        TEXT_3,
-                    ),
-                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.);
@@ -1552,6 +1564,14 @@ impl Desktop {
     }
 
     fn page(&mut self, ui: &mut Ui, v: &View) {
+        if let Some(startup) = &mut self.inventory_startup {
+            startup.show(ui);
+            if matches!(self.page, Page::History | Page::Wifi | Page::Teleport)
+                || (self.page == Page::Tailscale && self.tailnets.parallel)
+            {
+                return;
+            }
+        }
         match self.page.clone() {
             Page::Home => self.home(ui, v),
             #[cfg(windows)]
@@ -1596,9 +1616,12 @@ impl Desktop {
                     self.go(Page::Teleport);
                 }
             }
-            Page::Ipmi => self
-                .ipmi
-                .show(ui, &self.m, !v.changing && !self.overlay_open(v)),
+            Page::Ipmi => self.ipmi.show(
+                ui,
+                &self.m,
+                !v.changing && !self.overlay_open(v),
+                self.inventory_startup.is_none(),
+            ),
             Page::Diagnostics | Page::Destination | Page::InterSite => {
                 self.diagnostics_tabs(ui);
                 match self.page {
@@ -1854,81 +1877,70 @@ impl Desktop {
                 });
             });
             ui.add_space(6.);
-            let parallel_rows = self.tailnets.connected_summaries();
-            if cfg!(windows) {
-                let sys_account = v.tailscale.current().and_then(|s| {
-                    s.selected()
-                        .map(|a| (a.name().to_owned(), s.connection.label()))
-                });
-                let mut shown = false;
-                if let Some((name, state)) = sys_account {
-                    shown = true;
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(10., 18.), Sense::hover());
-                        ui.painter().circle_filled(
-                            r.center(),
-                            3.5,
-                            if v.tailscale.connected() {
-                                SUCCESS
-                            } else {
-                                TEXT_3
-                            },
-                        );
-                        label(
-                            ui,
-                            text(format!("Tailscale · {name}"), 13., Weight::Medium, TEXT),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            label(
-                                ui,
-                                text(
-                                    state,
-                                    12.,
-                                    Weight::Regular,
-                                    if v.tailscale.connected() {
-                                        SUCCESS
-                                    } else {
-                                        TEXT_2
-                                    },
-                                ),
-                            );
-                        });
-                    });
-                }
-                let mut open_id = None;
-                for (id, name, detail, color) in parallel_rows {
-                    if shown {
-                        widgets::divider(ui);
-                    }
-                    shown = true;
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(10., 18.), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 3.5, color);
-                        label(ui, text(&name, 13., Weight::Medium, TEXT));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Button::ghost("Open").size(Size::Small).show(ui).clicked() {
-                                open_id = Some(id.clone());
-                            }
-                            label(ui, text(&detail, 12., Weight::Regular, color));
-                        });
-                    });
-                }
-                if let Some(id) = open_id {
-                    self.tailnets.parallel = true;
-                    self.tailnets.open_profile(&id);
-                    self.go(Page::Tailscale);
-                }
-                if !shown {
-                    description(
+            if let Some(snapshot) = v.tailscale.current() {
+                let name = snapshot.selected().map(|a| a.name());
+                ui.horizontal_wrapped(|ui| {
+                    label(
                         ui,
-                        "Open VPNs for Windows connections and Tailscale accounts.",
+                        text("Tailscale · System client", 13., Weight::Medium, TEXT),
                     );
+                    if let Some(name) = name {
+                        label(ui, text(name, 13., Weight::Regular, TEXT_2)).on_hover_text(name);
+                    }
+                    let color = if v.tailscale.connected() {
+                        SUCCESS
+                    } else {
+                        TEXT_2
+                    };
+                    label(
+                        ui,
+                        text(snapshot.connection.label(), 12., Weight::Medium, color),
+                    );
+                });
+            }
+            let parallel_rows = self.tailnets.connected_summaries();
+            if !parallel_rows.is_empty() {
+                label(
+                    ui,
+                    text(
+                        "Tailscale · Simultaneous accounts",
+                        13.,
+                        Weight::Medium,
+                        TEXT,
+                    ),
+                );
+                description(
+                    ui,
+                    "Account connections alone do not change the system route.",
+                );
+                for (id, name, detail, color) in parallel_rows {
+                    ui.horizontal_wrapped(|ui| {
+                        label(ui, text(&name, 13., Weight::Medium, TEXT)).on_hover_text(&name);
+                        label(ui, text(&detail, 12., Weight::Regular, color));
+                        if Button::ghost("Open").size(Size::Small).show(ui).clicked() {
+                            self.tailnets.parallel = true;
+                            self.tailnets.open_profile(&id);
+                            self.go(Page::Tailscale);
+                        }
+                    });
                 }
+            }
+            if cfg!(windows) {
+                description(
+                    ui,
+                    "Open VPNs for Windows connections and Tailscale accounts.",
+                );
                 return;
             }
+            if v.tailscale.current().is_some() || self.tailnets.connected() > 0 {
+                widgets::divider(ui);
+            }
+            label(ui, text("NetworkManager VPNs", 13., Weight::Medium, TEXT));
+            self.vpn_status(ui, v);
             let active: Vec<Site> = v.active().cloned().collect();
             if active.is_empty() {
                 match &v.inventory {
+                    Inventory::Loading => description(ui, "Reading NetworkManager profiles…"),
                     Inventory::Failed(e) => {
                         label(ui, text(e.message(), 13., Weight::Regular, TEXT_2));
                     }
@@ -1941,6 +1953,7 @@ impl Desktop {
                             }
                             if Button::new("Import WireGuard file")
                                 .icon(Icon::Import)
+                                .enabled(v.can_import_vpn())
                                 .show(ui)
                                 .clicked()
                             {
@@ -1949,95 +1962,132 @@ impl Desktop {
                         });
                     }
                     _ => {
-                        label(
-                            ui,
-                            text("Not connected to a VPN.", 13., Weight::Regular, TEXT_2),
-                        );
+                        if v.inventory == Inventory::Ready {
+                            description(ui, "No active NetworkManager VPNs.");
+                        }
                         ui.add_space(4.);
                         for s in v.sites.iter().take(3) {
-                            self.site_row(ui, v, s);
+                            self.site_row(ui, v, s, false);
                         }
                     }
                 }
             } else {
                 for s in &active {
-                    self.site_row(ui, v, s);
-                }
-            }
-            if !parallel_rows.is_empty() {
-                ui.add_space(6.);
-                let mut open_id = None;
-                for (id, name, detail, color) in parallel_rows {
-                    widgets::divider(ui);
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(10., 18.), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 3.5, color);
-                        label(ui, text(&name, 13., Weight::Medium, TEXT));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Button::ghost("Open").size(Size::Small).show(ui).clicked() {
-                                open_id = Some(id.clone());
-                            }
-                            label(ui, text(&detail, 12., Weight::Regular, color));
-                        });
-                    });
-                }
-                if let Some(id) = open_id {
-                    self.tailnets.parallel = true;
-                    self.tailnets.open_profile(&id);
-                    self.go(Page::Tailscale);
+                    self.site_row(ui, v, s, false);
                 }
             }
         });
     }
 
-    fn site_row(&mut self, ui: &mut Ui, v: &View, s: &Site) {
-        let busy = v.busy.contains(&s.uuid);
+    fn vpn_status(&self, ui: &mut Ui, v: &View) {
+        if let Inventory::Stale(e) = &v.inventory {
+            ui.horizontal_wrapped(|ui| {
+                label(ui, text(v.vpn_status_age(), 13., Weight::Medium, WARNING))
+                    .on_hover_text(e.message());
+                label(
+                    ui,
+                    text("NetworkManager unavailable", 12., Weight::Regular, TEXT_2),
+                );
+                if Button::new("Refresh").size(Size::Small).show(ui).clicked() {
+                    self.m.refresh();
+                }
+            });
+        }
+        if v.vpn_undo_expired {
+            description(
+                ui,
+                "Undo unavailable. VPNs changed or could not be verified. Check active connections.",
+            );
+        } else if let Some(undo) = &v.last_undo {
+            let action = if undo.recovery {
+                "Retry recovery"
+            } else {
+                "Undo last VPN change"
+            };
+            ui.horizontal_wrapped(|ui| {
+                if Button::new(action)
+                    .icon(Icon::Undo)
+                    .size(Size::Small)
+                    .shortcut("Ctrl Z")
+                    .enabled(v.vpn_ready())
+                    .show(ui)
+                    .clicked()
+                {
+                    self.m.op(Op::Undo(undo.clone()));
+                }
+                let summary = undo.summary(&v.sites);
+                label(ui, text(&summary, 12., Weight::Regular, TEXT_2)).on_hover_text(summary);
+            });
+        }
+    }
+
+    fn site_row(&mut self, ui: &mut Ui, v: &View, s: &Site, focused: bool) {
         let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
-        if resp.hovered() {
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &s.name));
+        if focused {
+            ui.painter().rect_filled(rect, R_MD, SELECTED);
+        } else if resp.hovered() {
             ui.painter().rect_filled(rect, R_MD, HOVER);
         }
-        let mut child = ui.new_child(
+        let mut row = ui.new_child(
             UiBuilder::new()
                 .max_rect(rect.shrink2(vec2(10., 0.)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        let (d, _) = child.allocate_exact_size(vec2(10., 10.), Sense::hover());
-        child
-            .painter()
-            .circle_filled(d.center(), 3.5, if s.active { SUCCESS } else { white(40) });
-        label(&mut child, text(&s.name, 13., Weight::Medium, TEXT));
-        label(
-            &mut child,
-            text(kind_name(s.kind), 12., Weight::Regular, TEXT_3),
-        );
-        failure_note(&mut child, v, s);
-        if let Some(t) = v.since.get(&s.uuid) {
-            label(
-                &mut child,
-                text(
-                    format!("· connected {}", format_ago(t.elapsed())),
-                    12.,
-                    Weight::Regular,
-                    TEXT_3,
-                ),
+        let (dot, _) = row.allocate_exact_size(vec2(10., 10.), Sense::hover());
+        row.painter()
+            .circle_filled(dot.center(), 3.5, vpn_dot(v, s));
+        let busy = v.busy.contains(&s.uuid);
+        let toggle = Button::new(if s.active { "Disconnect" } else { "Connect" })
+            .size(Size::Small)
+            .busy(busy)
+            .enabled(v.vpn_ready())
+            .min_width(92.);
+        let width =
+            (row.available_width() - toggle.width(&row) - row.spacing().item_spacing.x).max(1.);
+        row.allocate_ui_with_layout(vec2(width, 34.), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 1.;
+            widgets::row_label(ui, text(&s.name, 13., Weight::Medium, TEXT), &resp)
+                .on_hover_text(&s.name);
+            let mut detail = kind_name(s.kind).to_owned();
+            if s.kind == VpnKind::WireGuard && s.autoconnect {
+                detail.push_str(" · Auto");
+            }
+            let mut color = TEXT_3;
+            if v.inventory != Inventory::Ready {
+                detail.push_str(if s.active {
+                    " · Last known connected"
+                } else {
+                    " · Last known disconnected"
+                });
+                color = WARNING;
+            } else if s.active {
+                detail.push_str(" · Connected");
+                if let Some(t) = v.since.get(&s.uuid) {
+                    detail.push(' ');
+                    detail.push_str(&format_ago(t.elapsed()));
+                }
+            } else if !busy && v.failures.contains_key(&s.uuid) {
+                detail.push_str(" · Connect failed");
+                color = DANGER;
+            }
+            let info = ui.add(
+                egui::Label::new(text(detail, 12., Weight::Regular, color))
+                    .truncate()
+                    .selectable(false),
             );
-        }
-        child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let b = if s.active {
-                Button::new("Disconnect")
-            } else {
-                Button::new("Connect")
-            };
-            if b.size(Size::Small)
-                .busy(busy)
-                .min_width(92.)
-                .show(ui)
-                .clicked()
+            if !busy
+                && !s.active
+                && let Some(why) = v.failures.get(&s.uuid)
             {
-                self.toggle_vpn(v, &s.uuid);
+                info.on_hover_text(why);
             }
         });
+        if toggle.show(&mut row).clicked() {
+            self.toggle_vpn(v, &s.uuid);
+        }
         if resp.clicked() {
             self.go(Page::Vpn(s.uuid.clone()));
         }
@@ -2046,6 +2096,7 @@ impl Desktop {
     #[cfg(not(windows))]
     fn vpns(&mut self, ui: &mut Ui, v: &View) {
         let ctx = ui.ctx().clone();
+        self.vpn_status(ui, v);
         ui.horizontal(|ui| {
             ui.set_max_width(320.);
             widgets::search_field(
@@ -2057,14 +2108,6 @@ impl Desktop {
             );
         });
         ui.add_space(12.);
-        if let Inventory::Stale(e) = &v.inventory {
-            banner(
-                ui,
-                WARNING,
-                &format!("Showing the last known list. {}", e.message()),
-            );
-            ui.add_space(8.);
-        }
         let list = self.visible_sites(v);
         if self
             .cursor
@@ -2119,6 +2162,7 @@ impl Desktop {
                             }
                             if Button::new("Import .conf")
                                 .icon(Icon::Import)
+                                .enabled(v.can_import_vpn())
                                 .show(ui)
                                 .clicked()
                             {
@@ -2132,7 +2176,15 @@ impl Desktop {
             return;
         }
         let active_n = list.iter().filter(|s| s.active).count();
-        for (group, range) in [("Active", 0..active_n), ("Saved", active_n..list.len())] {
+        let active_heading = if v.inventory == Inventory::Ready {
+            "Active"
+        } else {
+            "Last known active"
+        };
+        for (group, range) in [
+            (active_heading, 0..active_n),
+            ("Saved", active_n..list.len()),
+        ] {
             if range.is_empty() {
                 continue;
             }
@@ -2157,67 +2209,7 @@ impl Desktop {
                     for i in range {
                         let s = list[i];
                         let focused = self.cursor.as_ref() == Some(&s.uuid);
-                        let busy = v.busy.contains(&s.uuid);
-                        let width = ui.available_width();
-                        let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.), Sense::click());
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &s.name)
-                        });
-                        if focused {
-                            ui.painter().rect_filled(rect, R_MD, SELECTED);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, R_MD, HOVER);
-                        }
-                        let mut row = ui.new_child(
-                            UiBuilder::new()
-                                .max_rect(rect.shrink2(vec2(12., 0.)))
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        let (d, _) = row.allocate_exact_size(vec2(10., 10.), Sense::hover());
-                        row.painter().circle_filled(
-                            d.center(),
-                            3.5,
-                            if s.active { SUCCESS } else { white(40) },
-                        );
-                        row.add_space(2.);
-                        label(&mut row, text(&s.name, 13., Weight::Medium, TEXT));
-                        label(
-                            &mut row,
-                            text(kind_name(s.kind), 12., Weight::Regular, TEXT_3),
-                        );
-                        if s.kind == VpnKind::WireGuard && s.autoconnect {
-                            label(&mut row, text("· Auto", 12., Weight::Regular, TEXT_3));
-                        }
-                        failure_note(&mut row, v, s);
-                        row.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let b = if s.active {
-                                Button::new("Disconnect")
-                            } else {
-                                Button::new("Connect")
-                            };
-                            if b.size(Size::Small)
-                                .busy(busy)
-                                .min_width(92.)
-                                .show(ui)
-                                .clicked()
-                            {
-                                self.toggle_vpn(v, &s.uuid);
-                            }
-                            if let (true, Some(t)) = (s.active, v.since.get(&s.uuid)) {
-                                label(
-                                    ui,
-                                    text(
-                                        format_ago(t.elapsed()).replace(" ago", ""),
-                                        12.,
-                                        Weight::Regular,
-                                        TEXT_3,
-                                    ),
-                                );
-                            }
-                        });
-                        if resp.clicked() {
-                            self.go(Page::Vpn(s.uuid.clone()));
-                        }
+                        self.site_row(ui, v, s, focused);
                     }
                 });
             ui.add_space(14.);
@@ -2254,54 +2246,9 @@ impl Desktop {
             return;
         };
         let busy = v.busy.contains(uuid);
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(40., 40.), Sense::hover());
-            ui.painter().rect_filled(
-                r,
-                R_LG,
-                if s.active {
-                    tint(SUCCESS, 34)
-                } else {
-                    white(8)
-                },
-            );
-            ui.painter()
-                .rect_stroke(r, R_LG, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
-            widgets::icon_at(
-                ui,
-                r.center(),
-                Icon::Shield,
-                18.,
-                if s.active { SUCCESS } else { TEXT_2 },
-            );
-            ui.add_space(4.);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.;
-                label(ui, text(&s.name, 20., Weight::Semibold, TEXT));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    if busy {
-                        pill(ui, "Changing…", ACCENT_TEXT, true);
-                    } else if s.active {
-                        pill(ui, "Connected", SUCCESS, true);
-                    } else {
-                        pill(ui, "Disconnected", TEXT_2, true);
-                    }
-                    pill(ui, kind_name(s.kind), TEXT_2, false);
-                    if let Some(t) = v.since.get(uuid) {
-                        label(
-                            ui,
-                            text(
-                                format!("Connected {}", format_ago(t.elapsed())),
-                                12.,
-                                Weight::Regular,
-                                TEXT_3,
-                            ),
-                        );
-                    }
-                });
-            });
-        });
+        if let Some(op) = vpn_header(ui, v, &s) {
+            self.m.op(op);
+        }
         ui.add_space(16.);
         if !s.active
             && !busy
@@ -2314,8 +2261,14 @@ impl Desktop {
             );
             ui.add_space(12.);
         }
+        self.vpn_status(ui, v);
         card(ui, |ui| {
-            label(ui, text("Tunnel", 14., Weight::Semibold, TEXT));
+            let title = if v.inventory == Inventory::Ready {
+                "Tunnel"
+            } else {
+                "Last known tunnel"
+            };
+            label(ui, text(title, 14., Weight::Semibold, TEXT));
             ui.add_space(8.);
             if let (true, Some(t)) = (s.active, v.tunnels.get(uuid)) {
                 let mut rows: Vec<(&str, String)> = vec![
@@ -2351,6 +2304,8 @@ impl Desktop {
                     rows.push(("Transferred", format!("↓ {}  ↑ {}", bytes(rx), bytes(tx))));
                 }
                 grid(ui, &rows);
+            } else if v.inventory != Inventory::Ready {
+                description(ui, "Refresh NetworkManager to check tunnel details.");
             } else if s.active {
                 label(
                     ui,
@@ -2386,7 +2341,14 @@ impl Desktop {
                 );
                 if s.kind == VpnKind::WireGuard {
                     let mut on = s.autoconnect;
-                    if widgets::toggle(ui, &mut on, "Connect automatically").changed() {
+                    if ui
+                        .add_enabled_ui(v.vpn_ready(), |ui| {
+                            widgets::toggle(ui, &mut on, "Connect automatically")
+                        })
+                        .inner
+                        .changed()
+                        && v.vpn_ready()
+                    {
                         self.m.op(Op::Autoconnect(uuid.to_owned(), on));
                     }
                 } else {
@@ -2426,7 +2388,7 @@ impl Desktop {
             ui.horizontal(|ui| {
                 if Button::new("Edit in NetworkManager")
                     .icon(Icon::External)
-                    .enabled(self.nm_editor)
+                    .enabled(self.nm_editor && v.vpn_ready())
                     .tooltip(if self.nm_editor {
                         "Opens nm-connection-editor"
                     } else {
@@ -2793,13 +2755,29 @@ impl Desktop {
         self.updates.settings(ui);
         let mut s = v.settings.clone();
         let mut changed = false;
+        let readable = !matches!(v.settings_error, Some(SettingsError::Read(_)));
+        if !readable {
+            banner(
+                ui,
+                WARNING,
+                "Check settings.conf and choose Retry below. Saved preferences remain untouched. Public IP lookup is off.",
+            );
+        }
         card(ui, |ui| {
             label(ui, text("Privacy", 14., Weight::Semibold, TEXT));
             self.app_lock.settings(ui);
             widgets::divider(ui);
-            config::privacy::settings(ui);
+            if self.inventory_startup.is_none() {
+                config::privacy::settings(ui);
+            } else {
+                ui.label("Local inventory unavailable until profiles load.");
+            }
             widgets::divider(ui);
             widgets::collapsing(ui, "Credential review reminder", |ui| {
+                if !readable {
+                    ui.label("Reminder unavailable until preferences load.");
+                    return;
+                }
                 let left = s.review_day.saturating_sub(Self::today());
                 ui.label(if s.review_day == 0 {
                     "Off".into()
@@ -2859,7 +2837,7 @@ impl Desktop {
                     "No system tray is available in this session."
                 },
                 &mut s.close_to_tray,
-                v.tray,
+                readable && v.tray,
             );
             widgets::divider(ui);
             changed |= setting_row(
@@ -2871,48 +2849,16 @@ impl Desktop {
                     "Alert when the internet drops or a VPN disconnects unexpectedly."
                 },
                 &mut s.notifications,
-                !crate::app::lock::ui_locked(),
+                readable && !crate::app::lock::ui_locked(),
             );
         });
         ui.add_space(12.);
         card(ui, |ui| {
             label(ui, text("Monitoring", 14., Weight::Semibold, TEXT));
             ui.add_space(6.);
-            ui.horizontal(|ui| {
-                ui.set_min_height(44.);
-                widgets::row_text(ui, |ui| {
-                    label(ui, text("Check interval", 13., Weight::Medium, TEXT));
-                    label(
-                        ui,
-                        text(
-                            "Also checks on network changes.",
-                            12.,
-                            Weight::Regular,
-                            TEXT_3,
-                        ),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    changed |= widgets::segmented(
-                        ui,
-                        &mut s.interval,
-                        &[
-                            (Interval::Manual, "Manual"),
-                            (Interval::Secs30, "30s"),
-                            (Interval::Min1, "1m"),
-                            (Interval::Min5, "5m"),
-                        ],
-                    );
-                });
+            ui.add_enabled_ui(readable, |ui| {
+                changed |= monitoring_preferences(ui, &mut s);
             });
-            widgets::divider(ui);
-            changed |= setting_row(
-                ui,
-                "Look up public IP",
-                "Asks api.ipify.org for your public address during checks.",
-                &mut s.public_ip,
-                true,
-            );
         });
         ui.add_space(12.);
         self.repair_settings(ui, v);
@@ -3024,234 +2970,37 @@ impl Desktop {
             self.expanded_graph(ctx, v);
             return;
         }
-        if let Some(mut p) = self.palette.take() {
-            let mut close = false;
-            let mut run: Option<Cmd> = None;
-            let id = Id::new("palette");
-            let modal = egui::Modal::new(id)
-                .area(egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., 88.)))
-                .backdrop_color(Color32::from_black_alpha(120))
-                .frame(
-                    Frame::new()
-                        .fill(ELEVATED)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(R_XL)
-                        .shadow(ctx.style().visuals.window_shadow),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(580.);
-                    let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-                    let movement =
-                        i32::from(pressed(Key::ArrowDown)) - i32::from(pressed(Key::ArrowUp));
-                    let enter = pressed(Key::Enter);
-                    Frame::new()
-                        .inner_margin(Margin {
-                            left: 14,
-                            right: 14,
-                            top: 12,
-                            bottom: 10,
-                        })
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                widgets::icon_at(
-                                    ui,
-                                    ui.cursor().min + vec2(8., 12.),
-                                    Icon::Search,
-                                    15.,
-                                    TEXT_3,
-                                );
-                                ui.add_space(22.);
-                                let before = p.query.clone();
-                                let r = ui.add(crate::widgets::edit(
-                                    egui::TextEdit::singleline(&mut p.query)
-                                        .id(Id::new(PALETTE_ID))
-                                        .hint_text(
-                                            RichText::new("Type a command or VPN name…")
-                                                .color(TEXT_3),
-                                        )
-                                        .font(font(15., Weight::Regular))
-                                        .frame(false)
-                                        .desired_width(f32::INFINITY)
-                                        .margin(Margin::symmetric(0, 4)),
-                                ));
-                                if p.focus {
-                                    r.request_focus();
-                                    p.focus = false;
-                                }
-                                if p.query != before {
-                                    p.selected = None;
-                                }
-                            });
+        if self.dialog_open(v) {
+            self.palette = None;
+        } else if let Some(mut p) = self.palette.take() {
+            let modal = p.show(ctx, |q| {
+                let mut items = self.palette_items(v);
+                if !q.is_empty() {
+                    for (id, name) in self.tailnets.searchable() {
+                        items.push(Item {
+                            title: name.into(),
+                            subtitle: "Parallel account".into(),
+                            group: "Tailscale",
+                            hint: None,
+                            icon: Icon::Account,
+                            cmd: Cmd::ProfileResult(id.into()),
                         });
-                    let mut items = self.palette_items(v);
-                    let q = p.query.trim();
-                    if !q.is_empty() {
-                        for (id, name) in self.tailnets.searchable() {
-                            items.push(Item {
-                                title: name.into(),
-                                subtitle: "Parallel account".into(),
-                                group: "Tailscale",
-                                hint: None,
-                                icon: Icon::Account,
-                                cmd: Cmd::ProfileResult(id.into()),
-                            });
-                        }
                     }
-                    let items = if let Some(dir) = self.teleport.directory() {
-                        palette::rank_with_inventory(q, items, dir.sites, &dir.data.switches)
-                    } else {
-                        palette::rank(q, items)
-                    };
-                    let selected = palette::selection(&items, &mut p.selected, movement);
-                    if enter && let Some(index) = selected {
-                        run = Some(items[index].cmd.clone());
-                    }
-                    widgets::divider(ui);
-                    if selected.is_none() && !items.is_empty() {
-                        description(ui, "That action changed. Select a command to continue.");
-                    }
-                    ScrollArea::vertical()
-                        .max_height(380.)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            Frame::new().inner_margin(Margin::same(6)).show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.;
-                                if items.is_empty() {
-                                    ui.add_space(18.);
-                                    widgets::align_center(ui, |ui| {
-                                        label(ui, text("No results", 13., Weight::Regular, TEXT_3))
-                                    });
-                                    ui.add_space(18.);
-                                }
-                                let mut group = "";
-                                for (i, it) in items.iter().enumerate() {
-                                    if it.group != group && p.query.trim().is_empty() {
-                                        group = it.group;
-                                        ui.add_space(if i == 0 { 2. } else { 8. });
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(10.);
-                                            label(ui, text(group, 11., Weight::Medium, TEXT_3));
-                                        });
-                                        ui.add_space(4.);
-                                    }
-                                    let sel = selected == Some(i);
-                                    let w = ui.available_width();
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(vec2(w, 36.), Sense::click());
-                                    if sel {
-                                        ui.painter().rect_filled(rect, R_MD, SELECTED);
-                                        ui.scroll_to_rect(rect, None);
-                                    } else if resp.hovered() {
-                                        ui.painter().rect_filled(rect, R_MD, HOVER);
-                                    }
-                                    if resp.hovered()
-                                        && ui.input(|i| i.pointer.delta().length() > 0.)
-                                    {
-                                        p.selected = Some(it.cmd.clone());
-                                    }
-                                    widgets::icon_at(
-                                        ui,
-                                        pos2(rect.left() + 18., rect.center().y),
-                                        it.icon,
-                                        14.,
-                                        if sel { TEXT } else { TEXT_3 },
-                                    );
-                                    let mut x = rect.left() + 36.;
-                                    let g = ui.painter().layout_no_wrap(
-                                        it.title.clone(),
-                                        font(13., Weight::Medium),
-                                        TEXT,
-                                    );
-                                    let gw = g.size().x;
-                                    ui.painter().galley(
-                                        pos2(x, rect.center().y - g.size().y / 2.),
-                                        g,
-                                        TEXT,
-                                    );
-                                    x += gw + 10.;
-                                    if !it.subtitle.is_empty() {
-                                        let job = egui::text::LayoutJob {
-                                            wrap: egui::text::TextWrapping::truncate_at_width(
-                                                (rect.right() - 110. - x).max(10.),
-                                            ),
-                                            ..egui::text::LayoutJob::single_section(
-                                                it.subtitle.clone(),
-                                                egui::TextFormat::simple(
-                                                    font(12., Weight::Regular),
-                                                    TEXT_3,
-                                                ),
-                                            )
-                                        };
-                                        let g = ui.fonts(|f| f.layout_job(job));
-                                        ui.painter().galley(
-                                            pos2(x, rect.center().y - g.size().y / 2.),
-                                            g,
-                                            TEXT_3,
-                                        );
-                                    }
-                                    if let Some(h) = it.hint {
-                                        let mut right = rect.right() - 10.;
-                                        for part in h.split(' ').rev() {
-                                            let g = ui.painter().layout_no_wrap(
-                                                part.to_owned(),
-                                                font(11., Weight::Medium),
-                                                TEXT_2,
-                                            );
-                                            let kr = Rect::from_min_size(
-                                                pos2(
-                                                    right - g.size().x - 10.,
-                                                    rect.center().y - 9.,
-                                                ),
-                                                vec2((g.size().x + 10.).max(18.), 18.),
-                                            );
-                                            let kr = kr.translate(vec2(right - kr.right(), 0.));
-                                            ui.painter().rect_filled(kr, R_SM, white(8));
-                                            ui.painter().rect_stroke(
-                                                kr,
-                                                R_SM,
-                                                Stroke::new(1.0_f32, BORDER),
-                                                StrokeKind::Inside,
-                                            );
-                                            ui.painter().galley(
-                                                kr.center() - g.size() / 2.,
-                                                g,
-                                                TEXT_2,
-                                            );
-                                            right = kr.left() - 4.;
-                                        }
-                                    }
-                                    if resp.clicked() {
-                                        run = Some(it.cmd.clone());
-                                    }
-                                }
-                            });
-                        });
-                    widgets::divider(ui);
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(14, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.;
-                                for (k, what) in
-                                    [("↑↓", "navigate"), ("↵", "run"), ("Esc", "close")]
-                                {
-                                    kbd(ui, k);
-                                    label(ui, text(what, 11., Weight::Regular, TEXT_3));
-                                    ui.add_space(8.);
-                                }
-                            });
-                        });
-                });
-            if modal.should_close() {
-                close = true;
+                }
+                if let Some(dir) = self.teleport.directory() {
+                    palette::rank_with_inventory(q, items, dir.sites, &dir.data.switches)
+                } else {
+                    palette::rank(q, items)
+                }
+            });
+            if !modal.should_close() {
+                if let Some(c) = modal.inner {
+                    self.exec(ctx, v, c);
+                } else {
+                    self.palette = Some(p);
+                }
             }
-            if let Some(c) = run {
-                close = true;
-                self.exec(ctx, v, c);
-            }
-            if !close {
-                self.palette = Some(p);
-            }
+            return;
         }
         let reopened = self.sheet && !self.sheet_shown;
         self.sheet_shown = self.sheet;
@@ -3267,7 +3016,7 @@ impl Desktop {
                         .shadow(ctx.style().visuals.window_shadow),
                 )
                 .show(ctx, |ui| {
-                    ui.set_width(520.);
+                    ui.set_width((ctx.screen_rect().width() - 64.).clamp(180., 520.));
                     widgets::fill_height(ui);
                     ui.horizontal(|ui| {
                         label(ui, text("Keyboard shortcuts", 16., Weight::Semibold, TEXT));
@@ -3293,6 +3042,8 @@ impl Desktop {
                                 ("Ctrl ,", "Settings"),
                                 ("Ctrl R", "Refresh"),
                                 ("R", "Run checks"),
+                                #[cfg(windows)]
+                                ("Ctrl ⇧ D", "Windows VPN settings"),
                                 ("Ctrl W", "Hide to tray"),
                                 ("Ctrl Q", "Quit"),
                             ],
@@ -3355,16 +3106,17 @@ impl Desktop {
                     ];
                     let mut list = ScrollArea::vertical()
                         .id_salt("shortcuts-scroll")
-                        .max_height((ctx.screen_rect().height() - 140.).max(180.))
+                        .max_height((ctx.screen_rect().height() - 140.).max(48.))
                         .auto_shrink([false, true]);
                     if reopened {
                         list = list.vertical_scroll_offset(0.);
                     }
                     list.show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        ui.columns(2, |cols| {
+                        let wide = ui.available_width() >= 500.;
+                        ui.columns(if wide { 2 } else { 1 }, |cols| {
                             for (gi, (g, rows)) in groups.iter().enumerate() {
-                                let ui = &mut cols[if gi == 0 || gi == 3 { 0 } else { 1 }];
+                                let ui = &mut cols[usize::from(wide && (gi == 1 || gi == 2))];
                                 label(ui, text(*g, 12., Weight::Medium, TEXT_3));
                                 ui.add_space(2.);
                                 for (k, what) in rows.iter() {
@@ -3391,10 +3143,14 @@ impl Desktop {
                 self.sheet = false;
             }
         }
-        if let Some(mut d) = self.import.take() {
-            let mut keep = true;
-            let r = egui::Modal::new(Id::new("import"))
-                .backdrop_color(Color32::from_black_alpha(120))
+        if let Some(d) = &mut self.import
+            && d.show(ctx, self.picker, |path| self.m.op(Op::Import(path.into())))
+        {
+            self.import = None;
+        }
+        if let Some(mut setup) = self.onboarding.take() {
+            let r = egui::Modal::new(Id::new("welcome"))
+                .backdrop_color(Color32::from_black_alpha(140))
                 .frame(
                     Frame::new()
                         .fill(ELEVATED)
@@ -3404,168 +3160,79 @@ impl Desktop {
                         .shadow(ctx.style().visuals.window_shadow),
                 )
                 .show(ctx, |ui| {
-                    ui.set_width(460.);
-                    label(
-                        ui,
-                        text(
-                            "Import WireGuard configuration",
-                            16.,
-                            Weight::Semibold,
-                            TEXT,
-                        ),
-                    );
-                    label(
-                        ui,
-                        text(
-                            "NetworkManager stores the keys. Waypoint never reads them.",
-                            13.,
-                            Weight::Regular,
-                            TEXT_2,
-                        ),
-                    );
-                    ui.add_space(12.);
+                    ui.set_width((ctx.screen_rect().width() - 64.).clamp(160., 480.));
+                    widgets::fill_height(ui);
                     ui.horizontal(|ui| {
-                        let w = ui.available_width() - if self.picker { 92. } else { 0. };
-                        ui.add_sized(
-                            vec2(w, 30.),
-                            crate::widgets::edit(
-                                egui::TextEdit::singleline(&mut d.path)
-                                    .hint_text(RichText::new("/path/to/wg0.conf").color(TEXT_3))
-                                    .font(mono(12.5))
-                                    .margin(Margin::symmetric(8, 7)),
-                            ),
-                        );
-                        if let Some(Some(p)) = d.picking.poll() {
-                            d.path = p.display().to_string();
-                        }
-                        if self.picker
-                            && Button::new("Browse…")
-                                .busy(d.picking.busy())
-                                .show(ui)
-                                .clicked()
-                        {
-                            d.picking.start(system::pick_file);
-                        }
-                    });
-                    ui.add_space(16.);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let ok = !d.path.trim().is_empty();
-                        if Button::primary("Import").enabled(ok).show(ui).clicked()
-                            || (ok && ui.input(|i| i.key_pressed(Key::Enter)))
-                        {
-                            self.m.op(Op::Import(d.path.trim().into()));
-                            keep = false;
-                        }
-                        if Button::new("Cancel").show(ui).clicked() {
-                            keep = false;
-                        }
-                    });
-                });
-            if r.should_close() {
-                keep = false;
-            }
-            if keep {
-                self.import = Some(d);
-            }
-        }
-        if self.onboarding {
-            let r = egui::Modal::new(Id::new("welcome"))
-                .backdrop_color(Color32::from_black_alpha(140))
-                .frame(
-                    Frame::new()
-                        .fill(ELEVATED)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(R_XL)
-                        .inner_margin(Margin::same(24))
-                        .shadow(ctx.style().visuals.window_shadow),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(440.);
-                    let (r, _) = ui.allocate_exact_size(vec2(36., 36.), Sense::hover());
-                    logo(ui, r);
-                    ui.add_space(10.);
-                    label(
-                        ui,
-                        text(
-                            format!("Welcome to {}", crate::DISPLAY_NAME),
-                            20.,
-                            Weight::Semibold,
-                            TEXT,
-                        ),
-                    );
-                    label(
-                        ui,
-                        text(
-                            "A fast network monitor and VPN switcher for your desktop.",
-                            13.,
-                            Weight::Regular,
-                            TEXT_2,
-                        ),
-                    );
-                    ui.add_space(14.);
-                    for (ok, title, detail) in [
-                        #[cfg(windows)]
-                        (
-                            crate::network::ipmi::helper().is_some(),
-                            "IPMI",
-                            "Server monitoring and power controls".to_owned(),
-                        ),
-                        #[cfg(not(windows))]
-                        (
-                            !matches!(v.inventory, Inventory::Failed(_)),
-                            "NetworkManager",
-                            match &v.inventory {
-                                Inventory::Failed(e) => e.message(),
-                                Inventory::Loading => "Checking…".into(),
-                                _ => format!("{} VPN profiles found", v.sites.len()),
-                            },
-                        ),
-                        (
-                            v.tray,
-                            "System tray",
-                            if v.tray {
-                                "Waypoint keeps watch from the tray".into()
-                            } else {
-                                "Not available here. Closing the window quits.".to_string()
-                            },
-                        ),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(28.);
-                            widgets::icon_at(
-                                ui,
-                                ui.cursor().min + vec2(7., 14.),
-                                if ok { Icon::Check } else { Icon::Alert },
-                                13.,
-                                if ok { SUCCESS } else { WARNING },
-                            );
-                            ui.add_space(20.);
-                            label(ui, text(title, 13., Weight::Medium, TEXT));
-                            label(ui, text(detail, 12., Weight::Regular, TEXT_3));
-                        });
-                    }
-                    ui.add_space(8.);
-                    widgets::divider(ui);
-                    ui.add_space(4.);
-                    self.login_setting(ui);
-                    ui.add_space(14.);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.;
-                        label(ui, text("Press", 12., Weight::Regular, TEXT_3));
-                        kbd(ui, "Ctrl");
-                        kbd(ui, "K");
+                        let (r, _) = ui.allocate_exact_size(vec2(30., 30.), Sense::hover());
+                        logo(ui, r);
                         label(
                             ui,
                             text(
-                                "anywhere to search and run commands.",
-                                12.,
-                                Weight::Regular,
-                                TEXT_3,
+                                format!("Welcome to {}", crate::DISPLAY_NAME),
+                                20.,
+                                Weight::Semibold,
+                                TEXT,
                             ),
                         );
                     });
-                    ui.add_space(16.);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ScrollArea::vertical()
+                        .max_height((ctx.screen_rect().height() - 150.).max(60.))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (ok, title, detail) in [
+                                #[cfg(windows)]
+                                (
+                                    crate::network::ipmi::helper().is_some(),
+                                    "IPMI",
+                                    "Server monitoring and power controls".to_owned(),
+                                ),
+                                #[cfg(not(windows))]
+                                (
+                                    !matches!(v.inventory, Inventory::Failed(_)),
+                                    "NetworkManager",
+                                    match &v.inventory {
+                                        Inventory::Failed(e) => e.message(),
+                                        Inventory::Loading => "Checking…".into(),
+                                        _ => format!("{} VPN profiles found", v.sites.len()),
+                                    },
+                                ),
+                                (
+                                    v.tray,
+                                    "System tray",
+                                    if v.tray {
+                                        "Waypoint keeps watch from the tray".into()
+                                    } else {
+                                        "Not available here. Closing the window quits.".to_string()
+                                    },
+                                ),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(28.);
+                                    widgets::icon_at(
+                                        ui,
+                                        ui.cursor().min + vec2(7., 14.),
+                                        if ok { Icon::Check } else { Icon::Alert },
+                                        13.,
+                                        if ok { SUCCESS } else { WARNING },
+                                    );
+                                    ui.add_space(20.);
+                                    label(ui, text(title, 13., Weight::Medium, TEXT));
+                                    label(ui, text(detail, 12., Weight::Regular, TEXT_3));
+                                });
+                            }
+                            widgets::divider(ui);
+                            self.login_setting(ui);
+                            widgets::divider(ui);
+                            monitoring_preferences(ui, &mut setup);
+                        });
+                    widgets::divider(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        label(ui, text("After setup, press", 12., Weight::Regular, TEXT_3));
+                        kbd(ui, "Ctrl");
+                        kbd(ui, "K");
+                        label(ui, text("to search.", 12., Weight::Regular, TEXT_3));
+                        ui.add_space(8.);
                         Button::primary("Get started")
                             .size(Size::Large)
                             .show(ui)
@@ -3574,8 +3241,10 @@ impl Desktop {
                     .inner
                 });
             if r.inner || r.should_close() {
-                self.onboarding = false;
-                self.m.update_settings(|s| s.onboarded = true);
+                self.m
+                    .update_settings(|s| finish_welcome(s, &setup, r.inner));
+            } else {
+                self.onboarding = Some(setup);
             }
         }
     }
@@ -3641,12 +3310,17 @@ impl Desktop {
                                         .selectable(false),
                                 );
                                 if let Some(u) = &t.undo
-                                    && Button::ghost("Undo")
-                                        .icon(Icon::Undo)
-                                        .size(Size::Small)
-                                        .shortcut("Ctrl Z")
-                                        .show(ui)
-                                        .clicked()
+                                    && Button::ghost(if u.recovery {
+                                        "Retry recovery"
+                                    } else {
+                                        "Undo"
+                                    })
+                                    .icon(Icon::Undo)
+                                    .size(Size::Small)
+                                    .enabled(v.vpn_ready())
+                                    .shortcut("Ctrl Z")
+                                    .show(ui)
+                                    .clicked()
                                 {
                                     self.m.op(Op::Undo(u.clone()));
                                     self.m.dismiss(t.id);
@@ -3677,12 +3351,14 @@ impl eframe::App for Desktop {
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.form_input.apply_wheel(ctx);
+        self.poll_inventory(ctx);
         if ctx.input(|i| i.focused) {
             self.hidden = false;
         }
         let visible = !self.hidden
             && ctx
                 .input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested());
+        self.teleport.poll_actions(ctx, &self.m);
         let v = self.view(visible);
         #[cfg(windows)]
         if let Some(tray) = &mut self.native_tray {
@@ -3699,14 +3375,6 @@ impl eframe::App for Desktop {
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
-        }
-        if ctx.input(|i| i.viewport().close_requested())
-            && !v.quitting
-            && v.tray
-            && v.settings.close_to_tray
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hide(ctx);
         }
         #[cfg(feature = "dev-vault")]
         if let Some(vault) = &mut self.vault {
@@ -3726,11 +3394,11 @@ impl eframe::App for Desktop {
         }
         self.updates.tick(ctx);
         self.check_installation(ctx, &v);
-        self.teleport.poll_actions(ctx, &self.m);
         self.tick_destination(ctx, &v);
         self.ipmi.tick(
             ctx,
             &self.m,
+            &self.tailnets,
             !self.showing_lock
                 && !self.hidden
                 && self.page == Page::Ipmi
@@ -3771,10 +3439,12 @@ impl eframe::App for Desktop {
             }
         }
         self.showing_lock = locked;
-        if locked {
+        if self.handle_exit(ctx) || locked {
             return;
         }
-        self.wifi.tick(ctx, self.page == Page::Wifi && !self.hidden);
+        if self.inventory_startup.is_none() {
+            self.wifi.tick(ctx, self.page == Page::Wifi && !self.hidden);
+        }
         self.wifi.observe(
             &v.link,
             v.checks.as_ref(),
@@ -3893,12 +3563,131 @@ pub fn logo(ui: &Ui, r: Rect) {
     ));
 }
 
-fn failure_note(ui: &mut Ui, v: &View, s: &Site) {
-    if !s.active
-        && !v.busy.contains(&s.uuid)
-        && let Some(why) = v.failures.get(&s.uuid)
-    {
-        label(ui, text("· Connect failed", 12., Weight::Medium, DANGER)).on_hover_text(why);
+fn vpn_header(ui: &mut Ui, v: &View, s: &Site) -> Option<Op> {
+    let uuid = s.uuid.as_str();
+    let busy = v.busy.contains(uuid);
+    let connected = s.active && v.inventory == Inventory::Ready;
+    let toggle = if s.active {
+        Button::new("Disconnect")
+    } else {
+        Button::primary("Connect")
+    }
+    .icon(Icon::Power)
+    .size(Size::Small)
+    .busy(busy)
+    .enabled(v.vpn_ready())
+    .shortcut("Space");
+    let switch = (!s.active && v.active().next().is_some()).then(|| {
+        Button::new("Switch to this VPN")
+            .size(Size::Small)
+            .enabled(v.vpn_ready())
+            .tooltip("Disconnect other NetworkManager VPNs, then connect this one")
+    });
+    let gap = ui.spacing().item_spacing.x;
+    let action_width = toggle.width(ui) + switch.as_ref().map_or(0., |b| b.width(ui) + gap);
+    let name_font = font(20., Weight::Semibold);
+    let name = widgets::display_name(ui, &s.name, &name_font);
+    let name_width = ui
+        .painter()
+        .layout_no_wrap(name.into_owned(), name_font, TEXT)
+        .size()
+        .x;
+    let inline = ui.available_width() >= action_width + gap * 3. + 44. + name_width.max(275.);
+    let mut request = None;
+    let actions = |ui: &mut Ui| {
+        if let Some(button) = switch
+            && button.show(ui).clicked()
+        {
+            request = Some(Op::Switch(uuid.to_owned()));
+        }
+        if toggle.show(ui).clicked() {
+            request = Some(if s.active {
+                Op::Disconnect(uuid.to_owned())
+            } else {
+                Op::Connect(uuid.to_owned())
+            });
+        }
+    };
+    let identity = |ui: &mut Ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(40., 40.), Sense::hover());
+        ui.painter().rect_filled(
+            r,
+            R_LG,
+            if connected {
+                tint(SUCCESS, 34)
+            } else {
+                white(8)
+            },
+        );
+        ui.painter()
+            .rect_stroke(r, R_LG, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        widgets::icon_at(
+            ui,
+            r.center(),
+            Icon::Shield,
+            18.,
+            if connected { SUCCESS } else { TEXT_2 },
+        );
+        ui.add_space(4.);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            widgets::wrapped_label(ui, text(&s.name, 20., Weight::Semibold, TEXT))
+                .on_hover_text(&s.name);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                if busy {
+                    pill(ui, "Changing…", ACCENT_TEXT, true);
+                } else if v.inventory != Inventory::Ready {
+                    let status = if s.active {
+                        "Last known connected"
+                    } else {
+                        "Last known disconnected"
+                    };
+                    pill(ui, status, WARNING, false);
+                } else if s.active {
+                    pill(ui, "Connected", SUCCESS, true);
+                } else {
+                    pill(ui, "Disconnected", TEXT_2, true);
+                }
+                pill(ui, kind_name(s.kind), TEXT_2, false);
+                if connected && let Some(t) = v.since.get(uuid) {
+                    label(
+                        ui,
+                        text(
+                            format!("Connected {}", format_ago(t.elapsed())),
+                            12.,
+                            Weight::Regular,
+                            TEXT_3,
+                        ),
+                    );
+                }
+            });
+        });
+    };
+    if inline {
+        ui.horizontal(|ui| {
+            let width = ui.available_width() - action_width - gap;
+            ui.allocate_ui_with_layout(
+                vec2(width, 44.),
+                Layout::left_to_right(Align::Center),
+                identity,
+            );
+            actions(ui);
+        });
+    } else {
+        ui.horizontal(identity);
+        ui.horizontal_wrapped(actions);
+    }
+    request
+}
+
+fn vpn_dot(v: &View, s: &Site) -> Color32 {
+    if v.inventory != Inventory::Ready {
+        TEXT_3
+    } else if s.active {
+        SUCCESS
+    } else {
+        white(40)
     }
 }
 
@@ -3918,11 +3707,12 @@ fn probe_ms(p: &Probe<f32>) -> String {
 
 fn ping_text(p: &Probe<crate::network::Ping>) -> String {
     match p {
-        Probe::Ok(p) if p.loss_pct > 0. => {
-            format!("{:.1} ms · {} loss", p.avg_ms, format_pct(p.loss_pct))
-        }
-        Probe::Ok(p) if p.avg_ms < 0.1 => "<0.1 ms".into(),
-        Probe::Ok(p) => format!("{:.1} ms", p.avg_ms),
+        Probe::Ok(p) => match p.avg_ms {
+            None => format!("{} loss", format_pct(p.loss_pct)),
+            Some(ms) if p.loss_pct > 0. => format!("{ms:.1} ms · {} loss", format_pct(p.loss_pct)),
+            Some(ms) if ms < 0.1 => "<0.1 ms".into(),
+            Some(ms) => format!("{ms:.1} ms"),
+        },
         Probe::Failed(e) => e.clone(),
     }
 }
@@ -3962,8 +3752,8 @@ fn online_line(v: &View) -> String {
         _ => {}
     }
     let active: Vec<String> = v.active().map(|s| s.name.clone()).collect();
-    if !active.is_empty() {
-        parts.push(format!("VPN active · {}", active.join(", ")));
+    if v.inventory == Inventory::Ready && !active.is_empty() {
+        parts.push(format!("NetworkManager VPN · {}", active.join(", ")));
     }
     if let Some(Probe::Ok(ms)) = v.checks.as_ref().map(|c| &c.internet_ms) {
         parts.push(format!("{ms:.0} ms to the internet"));
@@ -4048,6 +3838,88 @@ fn signal_bars(ui: &mut Ui, pct: u8) {
     resp.on_hover_text(format!("Signal {pct}%"));
 }
 
+fn welcome_settings(settings: &Settings) -> Option<Settings> {
+    (!settings.onboarded).then(|| Settings {
+        public_ip: false,
+        ..settings.clone()
+    })
+}
+
+fn finish_welcome(settings: &mut Settings, setup: &Settings, accepted: bool) {
+    settings.onboarded = true;
+    settings.public_ip = accepted && setup.public_ip;
+    if accepted {
+        settings.interval = setup.interval;
+    }
+}
+
+#[test]
+fn welcome_settings_require_explicit_acceptance_for_public_lookup() {
+    let previous = Settings {
+        public_ip: true,
+        ..Settings::default()
+    };
+    let mut setup = welcome_settings(&previous).unwrap();
+    assert!(!setup.public_ip);
+    setup.public_ip = true;
+    setup.interval = Interval::Min5;
+    let mut dismissed = previous.clone();
+    finish_welcome(&mut dismissed, &setup, false);
+    assert!(!dismissed.public_ip && dismissed.onboarded);
+    assert_eq!(dismissed.interval, previous.interval);
+    let mut accepted = previous;
+    finish_welcome(&mut accepted, &setup, true);
+    assert!(accepted.public_ip && accepted.onboarded);
+    assert_eq!(accepted.interval, Interval::Min5);
+    assert!(welcome_settings(&accepted).is_none());
+}
+
+#[test]
+fn monitoring_settings_keep_all_intervals_visible_at_minimum_width() {
+    let mut settings = Settings::default();
+    widgets::check_setting_layout(
+        |ui| assert!(!monitoring_preferences(ui, &mut settings)),
+        "Also checks on network changes.",
+        &["Manual", "30s", "1m", "5m"],
+    );
+}
+
+fn monitoring_preferences(ui: &mut Ui, settings: &mut Settings) -> bool {
+    let intervals = [
+        (Interval::Manual, "Manual"),
+        (Interval::Secs30, "30s"),
+        (Interval::Min1, "1m"),
+        (Interval::Min5, "5m"),
+    ];
+    let mut changed = false;
+    widgets::setting_controls(
+        ui,
+        widgets::segmented_width(ui, &intervals),
+        |ui| {
+            label(ui, text("Check interval", 13., Weight::Medium, TEXT));
+            ui.add(
+                egui::Label::new(text(
+                    "Also checks on network changes.",
+                    12.,
+                    Weight::Regular,
+                    TEXT_3,
+                ))
+                .wrap(),
+            );
+        },
+        |ui| changed = widgets::segmented(ui, &mut settings.interval, &intervals),
+    );
+    widgets::divider(ui);
+    changed |= setting_row(
+        ui,
+        "Look up public IP",
+        "Asks api.ipify.org for your public address during checks.",
+        &mut settings.public_ip,
+        true,
+    );
+    changed
+}
+
 fn setting_row(ui: &mut Ui, title: &str, detail: &str, on: &mut bool, enabled: bool) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -4073,4 +3945,169 @@ fn setting_row(ui: &mut Ui, title: &str, detail: &str, on: &mut bool, enabled: b
         });
     });
     changed
+}
+
+#[cfg(test)]
+mod vpn_view_tests {
+    use super::*;
+
+    #[test]
+    fn importing_does_not_depend_on_a_current_profile_list() {
+        let monitor = Monitor::without_workers(Context::default());
+        let mut v = View::snapshot(&monitor.lock(), &Page::Vpns);
+        for inventory in [
+            Inventory::Loading,
+            Inventory::Ready,
+            Inventory::Stale(crate::network::NmError::NotInstalled),
+            Inventory::Failed(crate::network::NmError::NotInstalled),
+        ] {
+            v.inventory = inventory;
+            v.changing = false;
+            assert_eq!(v.can_import_vpn(), !cfg!(windows));
+            v.changing = true;
+            assert!(!v.can_import_vpn());
+        }
+    }
+
+    #[test]
+    fn settings_errors_leave_manual_check_age_visible_during_refresh() {
+        let ctx = Context::default();
+        install(&ctx);
+        let monitor = Monitor::without_workers(ctx.clone());
+        let mut v = View::snapshot(&monitor.lock(), &Page::Home);
+        v.settings.interval = Interval::Manual;
+        v.checking = true;
+        v.checks = Some(Checks {
+            gateway: Probe::Failed("Unavailable".into()),
+            dns_ms: Probe::Ok(5.),
+            internet_ms: Probe::Ok(20.),
+            internet_target: None,
+            public_ip: None,
+            at: Instant::now(),
+        });
+        for error in [
+            SettingsError::Read("read".into()),
+            SettingsError::Write("write".into()),
+        ] {
+            let width = 760. - SIDEBAR_W - 8.;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Default::default(),
+                    vec2(width, STATUSBAR_H),
+                )),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            ui.add_space(16.);
+                            assert!(!v.settings_warning(ui, &error));
+                        });
+                    });
+            });
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => {
+                        assert!(!t.galley.elided && t.pos.x + t.galley.size().x <= width + 1.);
+                        Some(t.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.contains(&"Retry"));
+            assert!(labels.iter().any(|s| s.starts_with("Can't ")));
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s.starts_with("Manual · Checking… · Checked "))
+            );
+        }
+    }
+
+    fn header(ready: bool, width: f32) -> HashMap<String, Rect> {
+        let ctx = Context::default();
+        install(&ctx);
+        let monitor = Monitor::without_workers(ctx.clone());
+        let mut state = monitor.lock();
+        state.inventory = if ready {
+            Inventory::Ready
+        } else {
+            Inventory::Stale(crate::network::NmError::NotInstalled)
+        };
+        state.inventory_checked = Some(Instant::now());
+        state.sites = [
+            ("a", "Amsterdam"),
+            (
+                "b",
+                "long profile name distinguishing the two sites by the final word Portland",
+            ),
+        ]
+        .map(|(id, name)| Site {
+            name: name.into(),
+            uuid: id.into(),
+            kind: VpnKind::WireGuard,
+            active: id == "a",
+            device: None,
+            autoconnect: false,
+        })
+        .into();
+        state.since.insert("a".into(), Instant::now());
+        let v = View::snapshot(&state, &Page::Home);
+        if !ready {
+            assert!(!online_line(&v).contains("Amsterdam"));
+            assert!(!v.vpn_ready());
+        }
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(width, 540.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let site = &v.sites[usize::from(ready)];
+                        assert!(vpn_header(ui, &v, site).is_none());
+                        assert!(ui.min_rect().right() <= width + 1.);
+                    });
+            },
+        );
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn narrow_vpn_header_wraps_the_full_name_above_both_actions() {
+        let labels = header(true, 460.);
+        let name = labels
+            .iter()
+            .find(|(s, _)| s.ends_with("Portland"))
+            .unwrap()
+            .1;
+        let switch = labels["Switch to this VPN"];
+        let connect = labels["Connect"];
+        assert!(name.bottom() < switch.top() && name.bottom() < connect.top());
+        assert!(switch.right() < connect.left());
+    }
+
+    #[test]
+    fn vpn_header_has_no_live_timer_with_stale_inventory() {
+        let labels = header(false, 460.);
+        assert!(labels.contains_key("Last known connected"));
+        assert!(!labels.keys().any(|s| s.starts_with("Connected")));
+    }
 }

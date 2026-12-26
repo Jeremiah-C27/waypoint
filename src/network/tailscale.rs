@@ -3,7 +3,7 @@ use super::{RunError, exec};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::IpAddr};
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
 pub struct Profile {
     pub id: String,
     pub account: String,
@@ -80,7 +80,7 @@ pub struct Snapshot {
     pub ips: Vec<IpAddr>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Switch {
     pub from: Option<Profile>,
     pub to: Profile,

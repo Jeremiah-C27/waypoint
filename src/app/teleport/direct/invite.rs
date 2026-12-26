@@ -10,9 +10,11 @@ pub(super) struct Invite {
     pub(super) credential: Secret,
     pub(super) store: Job<Result<Option<Secret>, &'static str>>,
     pub(super) saved: bool,
+    pub(super) save_error: Option<&'static str>,
     name: String,
     forget: bool,
     confirm_close: bool,
+    reveal_save: bool,
 }
 fn entry(name: &str) -> Result<keyring::Entry, &'static str> {
     if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
@@ -36,6 +38,10 @@ impl Invite {
         self.forget = false;
         self.confirm_close = false;
     }
+    pub(super) fn show_pairing(&mut self) {
+        self.confirm_close = false;
+        self.reveal_save = true;
+    }
     pub(super) fn title(&self) -> &str {
         if self.saved && !self.name.trim().is_empty() {
             self.name.trim()
@@ -45,9 +51,23 @@ impl Invite {
     }
     fn name(&mut self, ui: &mut Ui) {
         let w = ui.available_width().min(360.);
-        if widgets::field(ui, "Pairing name", &mut self.name, "Office", w).changed() {
+        let field = widgets::field_with_id(
+            ui,
+            egui::Id::new("teleport-pairing-name"),
+            "Pairing name",
+            &mut self.name,
+            "Office",
+            w,
+        );
+        if field.enabled() && self.reveal_save && !self.credential.is_empty() {
+            field.request_focus();
+            field.scroll_to_me(Some(Align::Center));
+            self.reveal_save = false;
+        }
+        if field.changed() {
             self.forget = false;
             self.saved = false;
+            self.save_error = None;
         }
     }
     pub(super) fn login(&mut self, ui: &mut Ui, allowed: bool) -> Option<Action> {
@@ -176,7 +196,7 @@ impl Invite {
                     }
                 } else if Button::primary("Connect")
                     .icon(Icon::Power)
-                    .enabled(allowed && !routes.is_empty() && !self.store.busy())
+                    .enabled(allowed && directory::valid_lans(routes) && !self.store.busy())
                     .show(ui)
                     .clicked()
                 {
@@ -214,13 +234,22 @@ impl Invite {
                 });
             }
         });
+        self.save_form(ui);
+        action
+    }
+
+    pub(super) fn save_form(&mut self, ui: &mut Ui) {
         ui.add_space(10.);
         card(ui, |ui| {
             if self.saved {
                 description(ui, "Saved in the system keyring.");
+                self.reveal_save = false;
                 return;
             }
             description(ui, "Save before closing to reconnect without a new invite.");
+            if let Some(problem) = self.save_error {
+                banner(ui, WARNING, problem);
+            }
             ui.add_enabled_ui(!self.store.busy(), |ui| {
                 self.name(ui);
                 ui.add_space(6.);
@@ -230,6 +259,7 @@ impl Invite {
                     .show(ui)
                     .clicked()
                 {
+                    self.save_error = None;
                     let secret = self.credential.clone();
                     self.store.start(move || {
                         let slot = entry(&name)?;
@@ -253,13 +283,41 @@ impl Invite {
                 ui.spinner();
             }
         });
-        action
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_a_rejected_pairing_name_keeps_focus_after_the_warning_disappears() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut invite = Invite {
+            credential: Zeroizing::new("fixture".into()),
+            save_error: Some("That name is taken."),
+            reveal_save: true,
+            ..Default::default()
+        };
+        for input in ["", "O", "ffice"] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: if input.is_empty() {
+                        vec![]
+                    } else {
+                        vec![egui::Event::Text(input.into())]
+                    },
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| invite.save_form(ui));
+                },
+            );
+        }
+        assert_eq!(invite.name, "Office");
+        assert!(invite.save_error.is_none());
+    }
+
     #[test]
     fn interrupted_connection_keeps_unsaved_pairing_until_explicit_close() {
         let mut client = Direct {

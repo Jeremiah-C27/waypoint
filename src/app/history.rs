@@ -1,9 +1,9 @@
 //! Bounded summaries of existing measurements. Never retain identities, raw
 //! probe errors, destinations or network configuration in the history file.
 use super::*;
+use config::privacy::{HistoryLoad, HistoryWriter};
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "history-v1.json";
 const DAY: u64 = 1440;
 const MAX_EVENTS: usize = 256;
 
@@ -180,8 +180,10 @@ impl Latency {
 #[derive(Default)]
 pub(super) struct Panel {
     log: Log,
-    loading: Job<Result<Log, String>>,
-    saving: Option<std::thread::JoinHandle<Result<(), String>>>,
+    loading: Job<HistoryLoad<Log>>,
+    retry_load: Option<Instant>,
+    writer: Option<HistoryWriter>,
+    saving: Option<std::thread::JoinHandle<(HistoryWriter, bool)>>,
     removal_pending: bool,
     last_trim: Option<u64>,
     outage: Option<(u64, u32)>,
@@ -210,10 +212,11 @@ impl Desktop {
     pub(super) fn record_history(&mut self, ctx: &Context, v: &View) {
         let panel = &mut self.history;
         let now = seconds(SystemTime::now());
-        if !panel.storage(ctx, now) {
+        let ready = self.inventory_startup.is_none() && panel.storage(ctx, now);
+        self.intersite.tick(ctx, ready.then_some(panel));
+        if !ready {
             return;
         }
-        self.intersite.tick(ctx, panel);
         self.collect_history(ctx, v, now);
         for event in std::mem::take(&mut self.history.alerts)
             .into_iter()
@@ -282,23 +285,14 @@ impl Drop for Desktop {
         }
         panel.finish_write();
         if panel.log.keep {
-            self.intersite.drain_history(panel);
+            self.intersite.drain_history(Some(panel));
             let now = seconds(SystemTime::now());
             panel.capture(&self.m, Instant::now(), now);
             panel.log.trim(now);
         }
-        if (panel.log.keep || panel.removal_pending || panel.flush)
-            && persist(panel.log.keep.then_some(&panel.log)).is_err()
-        {
+        if panel.persist_final().is_err() {
             eprintln!("Could not save the final Waypoint monitoring history change.");
         }
-    }
-}
-
-fn persist(data: Option<&Log>) -> Result<(), String> {
-    match data {
-        Some(data) => config::save_json(FILE, data),
-        None => config::remove_inventory(FILE),
     }
 }
 
@@ -345,11 +339,25 @@ impl Panel {
     }
     fn finish_write(&mut self) {
         if let Some(writer) = self.saving.take() {
-            self.storage_error = !matches!(writer.join(), Ok(Ok(())));
+            self.storage_error = match writer.join() {
+                Ok((version, success)) => {
+                    self.writer = Some(version);
+                    !success
+                }
+                Err(_) => true,
+            };
             if !self.storage_error {
                 self.removal_pending = false;
             }
         }
+    }
+    fn persist_final(&mut self) -> Result<(), String> {
+        if (self.log.keep || self.removal_pending || self.flush)
+            && let Some(writer) = &mut self.writer
+        {
+            writer.persist(self.log.keep.then_some(&self.log))?;
+        }
+        Ok(())
     }
     fn clear(&mut self, instant: Instant) {
         self.sampled = Some(instant);
@@ -386,8 +394,8 @@ impl Panel {
             Verdict::Online => Event::Online,
             Verdict::Offline(_) => Event::Offline,
             Verdict::Degraded(_) => match &record.checks.gateway {
-                Probe::Ok(p) if p.loss_pct >= 20. => Event::GatewayLoss,
-                Probe::Ok(p) if p.avg_ms > 100. => Event::GatewaySlow,
+                Probe::Ok(p) if p.significant_partial_loss() => Event::GatewayLoss,
+                Probe::Ok(p) if p.avg_ms.is_some_and(|ms| ms > 100.) => Event::GatewaySlow,
                 _ if matches!(record.checks.dns_ms, Probe::Failed(_)) => Event::DnsIssue,
                 _ => Event::Degraded,
             },
@@ -454,15 +462,25 @@ impl Panel {
             }
         }
     }
-    pub(super) fn benchmark(&mut self, rate: f32) {
-        self.event(seconds(SystemTime::now()), Event::Benchmark(rate));
+    pub(super) fn benchmark(&mut self, at: SystemTime, rate: f32) {
+        self.event(seconds(at), Event::Benchmark(rate));
     }
     fn storage(&mut self, ctx: &Context, now: u64) -> bool {
         if !self.ready {
             if let Some(result) = self.loading.poll() {
-                self.ready = true;
                 match result {
-                    Ok(mut data) if data.keep => {
+                    Ok(None) => {
+                        let delay = Duration::from_secs(1);
+                        self.retry_load = Some(Instant::now() + delay);
+                        ctx.request_repaint_after(delay);
+                        return false;
+                    }
+                    Ok(Some((mut data, writer))) => {
+                        self.ready = true;
+                        self.writer = Some(writer);
+                        if !data.keep {
+                            return true;
+                        }
                         // Older logs used insertion order for delayed measurements.
                         data.events
                             .make_contiguous()
@@ -475,12 +493,21 @@ impl Panel {
                         self.log = data;
                         self.saved = Some(Instant::now());
                     }
-                    Ok(_) => {}
-                    Err(_) => self.storage_error = true,
+                    Err(_) => {
+                        self.ready = true;
+                        self.storage_error = true;
+                    }
                 }
             } else {
+                if let Some(retry) = self.retry_load
+                    && let Some(delay) = retry.checked_duration_since(Instant::now())
+                {
+                    ctx.request_repaint_after(delay);
+                    return false;
+                }
                 if !self.loading.busy() {
-                    self.loading.start(|| config::load_inventory::<Log>(FILE));
+                    self.retry_load = None;
+                    self.loading.start(HistoryWriter::open);
                 }
                 ctx.request_repaint_after(Duration::from_millis(100));
                 return false;
@@ -499,13 +526,18 @@ impl Panel {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
         if self.saving.is_none() && (self.flush || due) {
             self.flush = false;
+            let Some(mut writer) = self.writer else {
+                return true;
+            };
             self.saved = Some(Instant::now());
             let data = self.log.keep.then(|| self.log.clone());
             self.removal_pending = data.is_none();
             match std::thread::Builder::new()
                 .name("waypoint-history".into())
-                .spawn(move || persist(data.as_ref()))
-            {
+                .spawn(move || {
+                    let success = writer.persist(data.as_ref()).is_ok();
+                    (writer, success)
+                }) {
                 Ok(writer) => {
                     self.saving = Some(writer);
                     self.log.dirty = false;
@@ -538,7 +570,7 @@ impl Panel {
                 self.more = 0;
             }
             ui.add_space(12.);
-            ui.add_enabled_ui(self.saving.is_none(), |ui| {
+            ui.add_enabled_ui(self.saving.is_none() && self.writer.is_some(), |ui| {
                 if widgets::toggle(ui, &mut self.log.keep, "Save history locally").changed() {
                     self.flush = true;
                     ui.ctx().request_repaint();
@@ -566,7 +598,7 @@ impl Panel {
             banner(
                 ui,
                 WARNING,
-                "History storage failed. Local changes may be unsaved or previous data may remain on disk.",
+                "History storage failed or changed in another window. Previous data may remain on disk. Restart Waypoint to reload.",
             );
         }
         let now = seconds(SystemTime::now());
@@ -816,6 +848,40 @@ fn clock(seconds: u64, pattern: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_gateway_loss_is_a_peak_even_with_working_internet() {
+        use crate::network::Ping;
+        let mut panel = Panel::default();
+        let mut record = CheckRecord {
+            revision: 0,
+            at: SystemTime::UNIX_EPOCH,
+            verdict: Verdict::Online,
+            checks: Checks {
+                gateway: Probe::Ok(Ping {
+                    avg_ms: Some(1.),
+                    jitter_ms: None,
+                    loss_pct: 0.,
+                }),
+                dns_ms: Probe::Ok(1.),
+                internet_ms: Probe::Ok(10.),
+                internet_target: None,
+                public_ip: None,
+                at: Instant::now(),
+            },
+        };
+        panel.check(&record);
+        record.checks.gateway = Probe::Ok(Ping::NO_REPLIES);
+        assert_eq!(ping_text(&record.checks.gateway), "100% loss");
+        panel.check(&record);
+        assert_eq!(panel.log.minutes[0].loss, Some(100.));
+        assert_eq!(panel.log.minutes[0].offline, 0);
+        record.checks.dns_ms = Probe::Failed("No answer".into());
+        record.verdict = Verdict::Degraded("DNS".into());
+        panel.check(&record);
+        assert_eq!(panel.log.events[0].1, Event::DnsIssue);
+    }
+
     #[test]
     fn check_errors_and_targets_do_not_enter_the_saved_log() {
         let mut panel = Panel::default();
@@ -975,15 +1041,117 @@ mod tests {
     fn shutdown_waits_for_earlier_writes_and_retries_failed_removal() {
         let mut panel = Panel {
             removal_pending: true,
-            saving: Some(std::thread::spawn(|| Err("busy".into()))),
+            saving: Some(std::thread::spawn(|| (HistoryWriter::default(), false))),
             ..Default::default()
         };
         panel.finish_write();
         assert!(panel.storage_error && panel.removal_pending);
         assert!(panel.saving.is_none());
-        panel.saving = Some(std::thread::spawn(|| Ok(())));
+        panel.saving = Some(std::thread::spawn(|| (HistoryWriter::default(), true)));
         panel.finish_write();
         assert!(!panel.storage_error && !panel.removal_pending);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn history_load_retries_a_busy_inventory_and_restores_saved_events() {
+        let Some(dir) = config::privacy::history_test_dir() else {
+            return;
+        };
+        let (_, mut writer) = HistoryWriter::open::<Log>().unwrap().unwrap();
+        let mut log = Log {
+            keep: true,
+            ..Default::default()
+        };
+        log.push(100, Event::Online);
+        writer.persist(Some(&log)).unwrap();
+        let guard = std::fs::File::open(dir.join(".inventory.lock")).unwrap();
+        guard.try_lock().unwrap();
+        let result = HistoryWriter::open::<Log>();
+        assert!(matches!(result, Ok(None)));
+        drop(guard);
+
+        let ctx = Context::default();
+        let mut panel = Panel::default();
+        panel.loading.start(move || result);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !panel.storage(&ctx, 110) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panel.log.keep && !panel.storage_error);
+        assert_eq!(panel.log.events[0], (100, Event::Online));
+        panel.log.keep = false;
+        panel.flush = true;
+        panel.persist_final().unwrap();
+        assert!(!dir.join("history-v1.json").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_invalidates_other_windows_and_survives_restart() {
+        let Some(dir) = config::privacy::history_test_dir() else {
+            return;
+        };
+        let path = dir.join("history-v1.json");
+        let open = || {
+            let (log, writer) = HistoryWriter::open().unwrap().unwrap();
+            Panel {
+                log,
+                writer: Some(writer),
+                ready: true,
+                ..Default::default()
+            }
+        };
+        let ctx = Context::default();
+        let flush = |panel: &mut Panel| {
+            panel.flush = true;
+            assert!(panel.storage(&ctx, 100));
+            panel.finish_write();
+        };
+        for deleting_exits_first in [true, false] {
+            let mut initially_empty = open();
+            assert!(!initially_empty.log.keep);
+            let mut a = open();
+            a.log.keep = true;
+            a.log.push(100, Event::Online);
+            flush(&mut a);
+            assert!(!a.storage_error && path.is_file());
+            let mut b = open();
+            assert!(b.log.keep);
+            a.log.push(110, Event::Offline);
+            flush(&mut a);
+            assert!(!a.storage_error);
+            assert!(b.persist_final().is_err());
+            assert_eq!(open().log.events.len(), 2);
+            b.log.keep = false;
+            flush(&mut b);
+            assert!(!b.storage_error && !path.exists());
+            if deleting_exits_first {
+                b.persist_final().unwrap();
+            }
+            flush(&mut a);
+            assert!(a.storage_error && !path.exists());
+            assert!(a.persist_final().is_err());
+            if !deleting_exits_first {
+                b.persist_final().unwrap();
+            }
+            initially_empty.log.keep = true;
+            assert!(initially_empty.persist_final().is_err());
+            assert!(!path.exists() && !open().log.keep);
+
+            // Even recreating identical bytes must not revive an old writer.
+            b.log = a.log.clone();
+            flush(&mut b);
+            assert!(!b.storage_error && path.is_file());
+            assert!(a.persist_final().is_err());
+            a.log.keep = false;
+            a.flush = true;
+            assert!(a.persist_final().is_err() && path.is_file());
+            b.log.keep = false;
+            flush(&mut b);
+            assert!(!b.storage_error && !path.exists());
+        }
     }
     #[test]
     fn unchanged_log_does_not_request_another_write() {

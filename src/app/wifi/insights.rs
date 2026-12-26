@@ -100,13 +100,11 @@ fn latency(r: &Radio, link: &Link, checks: Option<&Checks>) -> Option<String> {
     let Probe::Ok(ping) = &c.gateway else {
         return None;
     };
-    if ping.loss_pct >= 100. {
-        return Some("100% loss".into());
-    }
-    Some(format!(
-        "{:.1} ms · {:.0}% loss",
-        ping.avg_ms, ping.loss_pct
-    ))
+    let loss = format!("{:.0}% loss", ping.loss_pct);
+    Some(match ping.avg_ms {
+        Some(ms) => format!("{ms:.1} ms · {loss}"),
+        None => loss,
+    })
 }
 
 pub(super) fn overview(
@@ -207,7 +205,7 @@ mod tests {
         let mut c = Checks {
             gateway: Probe::Ok(crate::network::Ping {
                 jitter_ms: None,
-                avg_ms: 2.,
+                avg_ms: Some(2.),
                 loss_pct: 0.,
             }),
             dns_ms: Probe::Ok(1.),

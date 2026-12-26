@@ -145,32 +145,25 @@ pub(super) struct DestinationPage {
 }
 
 impl DestinationPage {
-    pub(super) fn new(m: &Monitor) -> Self {
-        let loaded = config::load_json::<Vec<Target>>(FILE).and_then(|targets| {
+    pub(super) fn load() -> Result<Vec<Target>, String> {
+        config::load_json::<Vec<Target>>(FILE).and_then(|targets| {
             if targets.len() > 32 || targets.iter().any(|t| t.validate().is_err()) {
                 return Err(format!(
                     "Check the saved targets in {FILE} before making changes."
                 ));
             }
             Ok(targets)
-        });
-        let (saved, load_error) = match loaded {
-            Ok(items) => (items, None),
-            Err(e) => (Vec::new(), Some(e)),
-        };
-        m.set_destinations(saved.clone());
-        Self {
-            host: String::new(),
-            port: "443".into(),
-            device: String::new(),
-            auto_device: false,
-            profile: None,
-            focus: false,
-            saved,
-            load_error,
-            problem: None,
-            job: Job::default(),
-            history: VecDeque::new(),
+        })
+    }
+
+    pub(super) fn set_saved(&mut self, m: &Monitor, targets: Result<Vec<Target>, String>) {
+        match targets {
+            Ok(saved) => {
+                self.load_error = None;
+                m.set_destinations(saved.clone());
+                self.saved = saved;
+            }
+            Err(e) => self.load_error = Some(e),
         }
     }
 
@@ -197,7 +190,7 @@ impl DestinationPage {
         self.device = TAILSCALE_DEVICE.into();
         self.auto_device = true;
         self.host.clear();
-        self.port = "443".into();
+        self.port.clear();
         self.focus = true;
         self.problem = None;
     }
@@ -330,8 +323,9 @@ impl DestinationPage {
         let mut enter = false;
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 110.).max(120.);
-            let host = widgets::field(
+            let host = widgets::field_with_id(
                 ui,
+                Id::new("destination-host"),
                 "Hostname or IP address",
                 &mut self.host,
                 "server.example.com",
@@ -341,14 +335,27 @@ impl DestinationPage {
                 host.request_focus();
                 self.focus = false;
             }
-            let port = widgets::field(ui, "TCP port", &mut self.port, "Optional", 96.);
+            let port = widgets::field_with_id(
+                ui,
+                Id::new("destination-port"),
+                "TCP port",
+                &mut self.port,
+                "Optional",
+                96.,
+            );
             enter = host.lost_focus() || port.lost_focus();
         });
         ui.horizontal_wrapped(|ui| {
             let width = (ui.available_width() - 185.).clamp(178., 420.);
             ui.vertical(|ui| self.account_picker(ui, v, width));
-            let device =
-                widgets::field(ui, "Required interface", &mut self.device, "Optional", 168.);
+            let device = widgets::field_with_id(
+                ui,
+                Id::new("destination-device"),
+                "Required interface",
+                &mut self.device,
+                "Optional",
+                168.,
+            );
             if device.changed() {
                 self.auto_device = false;
             }
@@ -464,7 +471,9 @@ impl Desktop {
                         .enabled(!v.changing)
                         .show(ui)
                         .clicked();
-                    d.save_button(ui, &self.m);
+                    if self.inventory_startup.is_none() {
+                        d.save_button(ui, &self.m);
+                    }
                 });
                 description(
                     ui,
@@ -643,6 +652,97 @@ fn render(ui: &mut Ui, item: &Observation, previous: Option<&Observation>, revis
 mod tests {
     use super::*;
     use crate::network::{Route, destination::Path};
+
+    #[test]
+    fn editing_survives_startup_completion_and_saved_picker_changes() {
+        use egui::{
+            Event,
+            accesskit::{Action, ActionRequest, Role},
+        };
+
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let monitor = Monitor::without_workers(ctx.clone());
+        let view = View::snapshot(&monitor.lock(), &Page::Destination);
+        let mut page = DestinationPage::default();
+        let draw = |page: &mut DestinationPage, loading: bool, events| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if loading {
+                        inventory::Startup::default().show(ui);
+                    }
+                    card(ui, |ui| page.fields(ui, &view));
+                });
+            })
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        for (caption, parts) in [
+            ("Hostname or IP address", ["app", ".", "exam", "ple"]),
+            ("TCP port", ["8", "4", "4", "3"]),
+            ("Required interface", ["e", "t", "h", "0"]),
+        ] {
+            let tree = draw(&mut page, true, vec![]);
+            let label = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Label && n.value() == Some(caption))
+                .unwrap()
+                .0;
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::TextInput && n.labelled_by().contains(&label))
+                .unwrap()
+                .0;
+            let focus = Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target,
+                data: None,
+            });
+            assert_eq!(draw(&mut page, true, vec![focus]).focus, target);
+            for (i, part) in parts.into_iter().enumerate() {
+                if i == 2 {
+                    let saved = Target::new("saved.example", "", "", None).unwrap();
+                    page.set_saved(&monitor, Ok(vec![saved]));
+                } else if i == 3 {
+                    page.set_saved(&monitor, Ok(vec![]));
+                }
+                let tree = draw(&mut page, i == 0, vec![Event::Text(part.into())]);
+                assert_eq!(tree.focus, target, "{caption}, edit {i}");
+            }
+        }
+        assert_eq!(page.host, "app.example");
+        assert_eq!(page.port, "8443");
+        assert_eq!(page.device, "eth0");
+    }
+
+    #[test]
+    fn copied_interface_address_runs_a_route_check_unless_a_port_is_selected() {
+        let mut page = DestinationPage {
+            host: local_ip("192.0.2.50/24").unwrap().into(),
+            ..Default::default()
+        };
+        let target = page.target().unwrap();
+        assert_eq!(target.host, "192.0.2.50");
+        assert_eq!(target.port, None);
+        assert_eq!(local_ip("192.0.2.50"), Some("192.0.2.50"));
+        assert_eq!(local_ip("unavailable"), None);
+        page.port = "443".into();
+        assert_eq!(page.target().unwrap().port, Some(443));
+        page.for_profile(Profile {
+            id: "test".into(),
+            account: "office".into(),
+            tailnet: "example".into(),
+        });
+        assert!(page.port.is_empty());
+    }
 
     #[test]
     fn saves_preserve_unrelated_entries_and_respect_scope() {

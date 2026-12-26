@@ -78,18 +78,25 @@ pub(super) fn manual_lans(value: &str) -> Option<Vec<String>> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
+    valid_lans(&networks).then_some(networks)
+}
+
+pub(super) fn valid_lans(networks: &[String]) -> bool {
     if networks.is_empty() || networks.len() > 128 {
-        return None;
+        return false;
     }
     let mut seen = Vec::new();
-    for network in &networks {
-        let (ip, end) = direct::route_range(network)?.into_inner();
+    for network in networks {
+        let Some(range) = direct::route_range(network) else {
+            return false;
+        };
+        let (ip, end) = range.into_inner();
         if seen.iter().any(|&(a, b)| ip <= b && a <= end) {
-            return None;
+            return false;
         }
         seen.push((ip, end));
     }
-    Some(networks)
+    true
 }
 
 fn identity(ui: &mut Ui, site: &Console) {
@@ -1011,13 +1018,7 @@ impl Direct {
             }
             ui.scroll_to_rect(top, Some(egui::Align::Min));
         } else if let Some(id) = clicked {
-            self.select(&id);
-            if self
-                .selected_site()
-                .is_some_and(|s| s.can_load_lans && s.routes.is_empty() && s.reviewable())
-            {
-                action = Some(Action::Networks);
-            }
+            action = self.review_site(&id).or(action);
         }
         description(
             ui,
@@ -1385,7 +1386,7 @@ impl Direct {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            !conflict && (checked || self.routes.len() < 128),
+                            allowed && !conflict && (checked || self.routes.len() < 128),
                             crate::widgets::check(&mut checked, route),
                         )
                         .changed()
@@ -1402,7 +1403,13 @@ impl Direct {
                 });
             }
             ui.add_space(6.);
-            if self.routes.is_empty() && !site.routes.is_empty() {
+            let can_connect = self.can_connect(site);
+            if !self.routes.is_empty() && !can_connect {
+                description(
+                    ui,
+                    "Select only available LANs that do not overlap one another.",
+                );
+            } else if self.routes.is_empty() && !site.routes.is_empty() {
                 description(
                     ui,
                     if site.conflicts.len() == site.routes.len() {
@@ -1427,7 +1434,7 @@ impl Direct {
                 if (site.manual() || !site.routes.is_empty())
                     && Button::primary("Connect")
                         .icon(Icon::Power)
-                        .enabled(allowed && !self.routes.is_empty() && site.reviewable())
+                        .enabled(allowed && can_connect)
                         .show(ui)
                         .clicked()
                 {
@@ -1449,12 +1456,7 @@ impl Direct {
             });
         });
         if back {
-            self.console_lans = None;
-            self.selected = None;
-            self.routes.clear();
-            self.private_lans.clear();
-            self.lan_import = Default::default();
-            self.problem = None;
+            self.leave_review();
         }
         action
     }

@@ -494,6 +494,7 @@ pub struct Kernel {
     pub up: Option<bool>,
     pub active: Option<String>,
     pub aggregator: Option<u32>,
+    min_links: Option<usize>,
     pub lacp_rate: Option<String>,
     pub partner_mac: Option<String>,
     pub hash: Option<String>,
@@ -570,6 +571,7 @@ pub fn parse_proc(text: &str) -> Kernel {
                 }
                 "Currently Active Slave" => k.active = present(value).filter(|v| v != "None"),
                 "Aggregator ID" => k.aggregator = value.parse().ok(),
+                "Min links" => k.min_links = value.parse().ok(),
                 "LACP rate" => k.lacp_rate = present(value),
                 "Partner Mac Address" => k.partner_mac = present(value),
                 "Transmit Hash Policy" => {
@@ -591,6 +593,7 @@ pub struct Member {
     pub port: Option<String>,
     pub by_uuid: bool,
     pub port_active: bool,
+    master: Option<String>,
     pub link: Option<bool>,
     pub speed: Option<u32>,
     pub failures: Option<u32>,
@@ -608,6 +611,7 @@ pub struct Team {
     pub active: bool,
     pub members: Vec<Member>,
     unbound_ports: Vec<(String, bool)>,
+    device_conflict: bool,
     pub kernel: Option<Kernel>,
 }
 
@@ -637,8 +641,15 @@ impl Team {
             .unwrap_or(self.options.mode)
     }
 
+    fn master_mismatch(&self, m: &Member) -> bool {
+        m.master
+            .as_ref()
+            .is_some_and(|name| name != &self.interface)
+    }
+
     pub fn carrying(&self, m: &Member) -> bool {
-        if m.link != Some(true) {
+        if self.device_conflict || !m.port_active || self.master_mismatch(m) || m.link != Some(true)
+        {
             return false;
         }
         if self.mode() != Mode::Lacp {
@@ -649,7 +660,7 @@ impl Team {
         };
         if !self.active
             || k.up != Some(true)
-            || k.aggregator.is_none()
+            || k.aggregator.is_none_or(|id| id == 0)
             || m.aggregator != k.aggregator
             || k.partner_mac.as_deref() == Some("00:00:00:00:00:00")
         {
@@ -664,11 +675,25 @@ impl Team {
         const COLLECT_DISTRIBUTE: u8 = 0x10 | 0x20;
         const DEFAULTED_EXPIRED: u8 = 0x40 | 0x80;
         let required = AGGREGATING_SYNCED | COLLECT_DISTRIBUTE;
-        link.actor_state
-            .is_some_and(|v| v & (required | DEFAULTED_EXPIRED) == required)
-            && link
-                .partner_state
-                .is_some_and(|v| v & (AGGREGATING_SYNCED | DEFAULTED_EXPIRED) == AGGREGATING_SYNCED)
+        [link.actor_state, link.partner_state]
+            .into_iter()
+            .all(|state| state.is_some_and(|v| v & (required | DEFAULTED_EXPIRED) == required))
+    }
+
+    pub fn adapter_count(&self) -> usize {
+        self.members
+            .iter()
+            .map(|m| &m.device)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    pub fn carrying_members(&self) -> impl Iterator<Item = &Member> {
+        // Multiple saved port profiles for one adapter share a single physical link.
+        let mut counted = HashSet::new();
+        self.members
+            .iter()
+            .filter(move |m| self.carrying(m) && counted.insert(m.device.as_str()))
     }
 
     pub fn health(&self) -> Health {
@@ -680,8 +705,8 @@ impl Team {
             None => return Health::Active,
             Some(true) => {}
         }
-        let total = self.members.len() + self.unbound_ports.len();
-        let up = self.members.iter().filter(|m| self.carrying(m)).count();
+        let total = self.adapter_count() + self.unbound_ports.len();
+        let up = self.carrying_members().count();
         match up {
             0 if self.mode() == Mode::Lacp && self.members.iter().any(|m| m.link == Some(true)) => {
                 Health::Waiting
@@ -699,7 +724,7 @@ impl Team {
         ) {
             return None;
         }
-        let mut carrying = self.members.iter().filter(|m| self.carrying(m));
+        let mut carrying = self.carrying_members();
         let speed = |m: &Member| m.speed.filter(|s| *s > 0);
         if self.mode() == Mode::ActiveBackup {
             return carrying.find(|m| m.current).and_then(speed);
@@ -801,7 +826,7 @@ pub struct Orphan {
 
 impl Snapshot {
     pub fn carries_internet(&self, t: &Team) -> bool {
-        self.default_devices.contains(&t.interface)
+        t.active && self.default_devices.contains(&t.interface)
     }
 
     fn restorable(&self, device: &str) -> bool {
@@ -960,6 +985,7 @@ pub fn assemble(raw: &Raw) -> Snapshot {
                 options: Options::parse(field(d, &["bond.options"]).unwrap_or("")),
                 ipv4: Ipv4::from_fields(d),
                 active: c.active,
+                device_conflict: c.active && c.device.as_ref() != Some(&interface),
                 kernel: c
                     .active
                     .then(|| raw.kernel.get(&interface).cloned())
@@ -1018,6 +1044,11 @@ pub fn assemble(raw: &Raw) -> Snapshot {
             });
             continue;
         };
+        if c.active && c.device != device {
+            // The saved binding and the active device can diverge after a profile edit.
+            // The kernel may list the very same port again under its current name.
+            teams[i].device_conflict = true;
+        }
         let Some(device) = device else {
             teams[i]
                 .unbound_ports
@@ -1025,6 +1056,7 @@ pub fn assemble(raw: &Raw) -> Snapshot {
             continue;
         };
         teams[i].members.push(Member {
+            master: raw.sys.get(&device).and_then(|s| s.master.clone()),
             device,
             port: Some(c.uuid.clone()),
             by_uuid: by_uuid.is_some(),
@@ -1052,6 +1084,7 @@ pub fn assemble(raw: &Raw) -> Snapshot {
             active: true,
             members: Vec::new(),
             unbound_ports: Vec::new(),
+            device_conflict: false,
             kernel: Some(k.clone()),
         });
     }
@@ -1066,6 +1099,7 @@ pub fn assemble(raw: &Raw) -> Snapshot {
             if !t.members.iter().any(|m| m.device == s.device) {
                 t.members.push(Member {
                     device: s.device.clone(),
+                    master: raw.sys.get(&s.device).and_then(|sys| sys.master.clone()),
                     port: None,
                     by_uuid: false,
                     port_active: true,
@@ -1077,10 +1111,12 @@ pub fn assemble(raw: &Raw) -> Snapshot {
                 });
             }
         }
-        for m in &mut t.members {
+        for m in t.members.iter_mut().filter(|m| m.port_active) {
             match k.slaves.iter().find(|s| s.device == m.device) {
                 Some(s) => {
-                    m.link = Some(s.up);
+                    m.link = Some(
+                        s.up && raw.sys.get(&m.device).and_then(|sys| sys.carrier) != Some(false),
+                    );
                     m.speed = s.speed;
                     m.failures = Some(s.failures);
                     m.aggregator = s.aggregator;
@@ -1140,6 +1176,33 @@ pub struct Spec {
     pub options: Options,
     pub ipv4: Ipv4,
     pub members: Vec<String>,
+}
+
+impl Spec {
+    fn arguments(&self) -> Vec<String> {
+        let mut args = strs(&[
+            "connection",
+            "add",
+            "type",
+            "bond",
+            "con-name",
+            self.name.trim(),
+            "ifname",
+            self.interface.trim(),
+            "bond.options",
+            &self.options.to_nm(),
+            "connection.autoconnect",
+            "yes",
+            "ipv6.method",
+            if self.ipv4 == Ipv4::Disabled {
+                "disabled"
+            } else {
+                "auto"
+            },
+        ]);
+        args.extend(self.ipv4.args());
+        args
+    }
 }
 
 pub fn validate(spec: &Spec, snap: &Snapshot) -> Result<(), String> {
@@ -1319,28 +1382,7 @@ pub fn create(spec: &Spec) -> Outcome {
         })
         .collect();
     let name = spec.name.trim();
-    let mut args = strs(&[
-        "connection",
-        "add",
-        "type",
-        "bond",
-        "con-name",
-        name,
-        "ifname",
-        spec.interface.trim(),
-        "bond.options",
-        &spec.options.to_nm(),
-        "connection.autoconnect",
-        "yes",
-        "ipv6.method",
-        if spec.ipv4 == Ipv4::Disabled {
-            "disabled"
-        } else {
-            "auto"
-        },
-    ]);
-    args.extend(spec.ipv4.args());
-    let team = match nm_owned(&args).and_then(|o| {
+    let team = match nm_owned(&spec.arguments()).and_then(|o| {
         parse_added(&o).ok_or_else(|| "NetworkManager didn't report the new team.".into())
     }) {
         Ok(u) => u,
@@ -1544,33 +1586,8 @@ pub fn add_member(uuid: &str, device: &str) -> Outcome {
     }
 }
 
-pub fn remove_member(uuid: &str, device: &str) -> Outcome {
-    let snap = match load() {
-        Ok(s) => s,
-        Err(o) => return o,
-    };
-    let team = match managed_team(&snap, uuid) {
-        Ok(t) => t,
-        Err(o) => return o,
-    };
-    let Some(port) = team
-        .members
-        .iter()
-        .find(|m| m.device == device)
-        .and_then(|m| m.port.clone())
-    else {
-        return Outcome::Failed(format!(
-            "{device} was added outside NetworkManager. Remove it with the tool that added it."
-        ));
-    };
-    if let Err(e) = delete(&port) {
-        return Outcome::Failed(format!("Could not remove {device}: {e}"));
-    }
-    match restore(&snap, device, None) {
-        Ok(()) => Outcome::Done(format!("Removed {device} from {}", team.name)),
-        Err(e) => Outcome::Failed(format!("Removed {device} from {}. {e}", team.name)),
-    }
-}
+mod removal;
+pub use removal::Removal;
 
 pub fn remove(uuid: &str) -> Outcome {
     let snap = match load_reassigning([uuid]) {

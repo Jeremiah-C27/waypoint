@@ -1,45 +1,102 @@
 //! Coordinate Windows launches before loading profiles or starting any workers.
-use crate::{config, monitor::Monitor, tray};
-use std::{fs::File, sync::Arc};
+use crate::config;
+use std::fs::File;
 use winsafe::{self as w, co, prelude::*};
 
-fn event(pid: u32) -> String {
-    format!(r"Local\Astra.Waypoint.QuitForUpdate.{pid}")
+fn event(pid: u32, kind: &str) -> String {
+    // Older copies do not support atomic withdrawal. Use manual quit for them.
+    format!(r"Local\Astra.Waypoint.QuitV2.{pid}.{kind}")
 }
 
 fn notice(message: &str) {
     let _ = w::HWND::NULL.MessageBox(message, "Waypoint update", co::MB::ICONWARNING);
 }
 
-// No polling or command execution. A request only takes the ordinary tray Quit path.
-pub fn listen(ctx: eframe::egui::Context, monitor: &Arc<Monitor>) {
-    let Ok(signal) = w::HEVENT::CreateEvent(None, false, false, Some(&event(std::process::id())))
-    else {
-        return;
-    };
-    let weak = Arc::downgrade(monitor);
-    let _ = std::thread::Builder::new()
-        .name("waypoint-handoff".into())
-        .spawn(move || {
-            if signal.WaitForSingleObject(None) == Ok(co::WAIT::OBJECT_0)
-                && let Some(monitor) = weak.upgrade()
-            {
-                loop {
-                    let mut state = monitor.lock();
-                    if state.quitting {
-                        return;
-                    }
-                    if !state.changing && state.busy.is_empty() {
-                        state.quitting = true;
-                        drop(state);
-                        tray::quit(&ctx, &monitor);
-                        return;
-                    }
-                    drop(state);
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-            }
-        });
+pub struct UpdateRequest {
+    pending: w::guard::CloseHandleGuard<w::HEVENT>,
+    permission: w::guard::CloseHandleGuard<w::HEVENT>,
+}
+
+impl UpdateRequest {
+    pub fn new() -> Option<Self> {
+        let create = |kind| {
+            w::HEVENT::CreateEvent(None, false, false, Some(&event(std::process::id(), kind))).ok()
+        };
+        Some(Self {
+            pending: create("pending")?,
+            permission: create("permission")?,
+        })
+    }
+
+    fn send(pid: u32) -> Option<Self> {
+        let open = |kind| {
+            w::HEVENT::NULL
+                .OpenEvent(
+                    co::EVENT_RIGHTS::MODIFY_STATE | co::EVENT_RIGHTS::SYNCHRONIZE,
+                    false,
+                    &event(pid, kind),
+                )
+                .ok()
+        };
+        let request = Self {
+            pending: open("pending")?,
+            permission: open("permission")?,
+        };
+        request.permission.SetEvent().ok()?;
+        if request.pending.SetEvent().is_err() {
+            request.withdraw();
+            return None;
+        }
+        Some(request)
+    }
+
+    // The launch lock serializes senders. Only one side can consume this
+    // auto-reset event, even if the timeout races the UI's decision.
+    fn claim(&self) -> bool {
+        self.permission.WaitForSingleObject(Some(0)) == Ok(co::WAIT::OBJECT_0)
+    }
+
+    // Called under the network change lock. A busy UI consumes only the
+    // notification, so becoming ready later cannot trigger an unwanted quit.
+    pub fn take(&self, ready: bool) -> bool {
+        self.pending.WaitForSingleObject(Some(0)) == Ok(co::WAIT::OBJECT_0)
+            && (!ready || self.claim())
+    }
+
+    fn withdraw(&self) -> bool {
+        if !self.claim() {
+            return false;
+        }
+        let _ = self.pending.WaitForSingleObject(Some(0));
+        true
+    }
+}
+
+#[test]
+fn only_an_unclaimed_quit_can_be_withdrawn() {
+    let request = UpdateRequest::new().unwrap();
+    let send = || UpdateRequest::send(std::process::id()).unwrap();
+    let sender = send();
+    assert!(sender.withdraw());
+    assert!(!request.take(true));
+
+    let sender = send();
+    assert!(request.take(false));
+    assert!(!request.take(true));
+    assert!(sender.withdraw());
+
+    let sender = send();
+    assert_eq!(
+        request.pending.WaitForSingleObject(Some(0)),
+        Ok(co::WAIT::OBJECT_0)
+    );
+    assert!(sender.withdraw());
+    assert!(!request.claim());
+
+    let sender = send();
+    assert!(request.take(true));
+    assert!(!sender.withdraw());
+    assert!(!request.take(true));
 }
 
 struct Running {
@@ -105,16 +162,6 @@ impl Running {
         }
     }
 
-    fn signal_quit(&self) -> bool {
-        if let Ok(request) =
-            w::HEVENT::NULL.OpenEvent(co::EVENT_RIGHTS::MODIFY_STATE, false, &event(self.pid))
-        {
-            request.SetEvent().is_ok()
-        } else {
-            false
-        }
-    }
-
     fn reveal(&self) {
         if !self.exited(0) {
             let _ = self.window.ShowWindowAsync(co::SW::RESTORE);
@@ -123,22 +170,33 @@ impl Running {
     }
 
     fn close(&self) -> bool {
-        if self.exited(0) {
-            return true;
-        }
-        self.reveal();
-        if self.signal_quit() && self.exited(15000) {
-            return true;
-        }
         loop {
             if self.exited(0) {
                 return true;
             }
+            let request = UpdateRequest::send(self.pid);
             self.reveal();
-            if w::HWND::NULL.MessageBox("This copy could not close automatically. In the old Waypoint window press Ctrl+Q or choose Quit Waypoint from the tray, then click Retry.","Waypoint update",co::MB::RETRYCANCEL | co::MB::ICONINFORMATION) != Ok(co::DLGID::RETRY) {return false}
-            let _ = self.signal_quit();
-            if self.exited(1500) {
-                return true;
+            if let Some(request) = request {
+                if self.exited(15000) {
+                    return true;
+                }
+                if !request.withdraw() {
+                    if self.exited(15000) {
+                        return true;
+                    }
+                    notice(
+                        "Waypoint is still closing. Wait for it to finish, then run the update again.",
+                    );
+                    return false;
+                }
+            }
+            if w::HWND::NULL.MessageBox(
+                "Waypoint is still open. Finish network changes and save any Teleport pairing. Quit the running copy with Ctrl+Q or the tray, then click Retry.",
+                "Waypoint update",
+                co::MB::RETRYCANCEL | co::MB::ICONINFORMATION,
+            ) != Ok(co::DLGID::RETRY)
+            {
+                return false;
             }
         }
     }

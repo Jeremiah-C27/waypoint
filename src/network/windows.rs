@@ -223,41 +223,6 @@ pub(super) fn resolver() -> Probe<f32> {
     }
 }
 
-fn ping_result(stdout: &str) -> Probe<Ping> {
-    // Extract individual times instead of the localized summary. A reply
-    // carries one duration. The min/avg/max summary carries three.
-    let mut replies = Vec::new();
-    for line in stdout.lines() {
-        if line.matches("ms").count() != 1 {
-            continue;
-        }
-        let Some((left, _)) = line.split_once("ms") else {
-            continue;
-        };
-        let Some((_, n)) = left.rsplit_once(['<', '=']) else {
-            continue;
-        };
-        if let Ok(ms) = n.trim().parse::<u32>() {
-            replies.push(if left.ends_with("<1") || left.ends_with("<1 ") {
-                0.5
-            } else {
-                ms as f32
-            });
-        }
-    }
-    if replies.is_empty() {
-        return Probe::Failed("No reply".into());
-    }
-    if replies.len() > 4 {
-        return Probe::Failed("Unrecognized ping result".into());
-    }
-    Probe::Ok(Ping {
-        jitter_ms: super::reply_jitter(&replies),
-        avg_ms: replies.iter().sum::<f32>() / replies.len() as f32,
-        loss_pct: (4 - replies.len()) as f32 * 25.,
-    })
-}
-
 pub(super) fn ping_gateway(link: &Link) -> Probe<Ping> {
     let target = match (link.gateway4, link.route6.as_ref()) {
         (Some(gateway), _) => gateway.to_string(),
@@ -283,7 +248,7 @@ pub(super) fn ping_gateway(link: &Link) -> Probe<Ping> {
         },
     };
     match exec(9, "ping", &["-n", "4", "-w", "1000", &target]) {
-        Ok(out) => ping_result(&out.stdout),
+        Ok(out) => super::parse_windows_ping(&out.stdout),
         Err(e) => Probe::Failed(e.text("ping")),
     }
 }
@@ -341,17 +306,5 @@ mod tests {
         assert_eq!(start_at_login(), Login::Current);
         set_start_at_login(false).unwrap();
         assert_eq!(start_at_login(), Login::Off);
-    }
-
-    #[test]
-    fn does_not_count_unreachable_or_summary_as_echo_replies() {
-        let Probe::Ok(p) = ping_result(
-            "Reply from 192.0.2.1: bytes=32 time<1ms TTL=128\r\nAntwort von 192.0.2.1: Bytes=32 Zeit=3ms TTL=128\r\nRequest timed out.\r\nReply from 192.0.2.2: Destination host unreachable.\r\nMinimum = 0ms, Maximum = 3ms, Average = 1ms",
-        ) else {
-            panic!()
-        };
-        assert_eq!(p.loss_pct, 50.);
-        assert_eq!(p.avg_ms, 1.75);
-        assert!(matches!(ping_result("No answer."), Probe::Failed(_)));
     }
 }

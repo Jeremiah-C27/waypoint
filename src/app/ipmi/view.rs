@@ -13,7 +13,23 @@ impl Panel {
             self.refresh(m)
         }
     }
-    pub(in crate::app) fn show(&mut self, ui: &mut Ui, m: &Arc<Monitor>, allowed: bool) {
+    pub(in crate::app) fn show(
+        &mut self,
+        ui: &mut Ui,
+        m: &Arc<Monitor>,
+        allowed: bool,
+        profiles_ready: bool,
+    ) {
+        if let Some(warning) = &self.uncertain {
+            banner(ui, WARNING, warning);
+            if Button::new("Acknowledge")
+                .size(Size::Small)
+                .show(ui)
+                .clicked()
+            {
+                self.uncertain = None;
+            }
+        }
         if let Some(e) = &self.storage_error {
             banner(ui, WARNING, e)
         }
@@ -29,7 +45,9 @@ impl Panel {
                 self.progress(ui);
                 return;
             }
-            self.form_view(ui, m, allowed);
+            if self.form_view(ui, allowed, profiles_ready, ipmi::helper().is_some()) {
+                self.connect(m);
+            }
             return;
         }
         self.connected(ui, m, allowed)
@@ -50,8 +68,13 @@ impl Panel {
         });
     }
 
-    fn form_view(&mut self, ui: &mut Ui, m: &Arc<Monitor>, allowed: bool) {
-        let available = ipmi::helper().is_some();
+    fn form_view(
+        &mut self,
+        ui: &mut Ui,
+        allowed: bool,
+        profiles_ready: bool,
+        available: bool,
+    ) -> bool {
         if !available {
             banner(ui, WARNING, Problem::Missing.message())
         }
@@ -76,29 +99,41 @@ impl Panel {
                 self.select(&p)
             }
         }
+        // Even a manually entered address may have a saved controller ID.
+        let can_connect = allowed && available && (profiles_ready || self.form.shortcut.is_some());
         let mut submit = false;
         card(ui, |ui| {
             let f = &mut self.form;
             let full = ui.available_width();
             let half = ((full - 16.) / 2.).max(140.);
             let mut changed = false;
+            if let Some(link) = &f.shortcut {
+                ui.add(egui::Label::new(text(link.label(), 14., Weight::Semibold, TEXT)).wrap());
+                description(ui, "Keep this temporary shortcut open during the session.");
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let host = widgets::field(
+                        ui,
+                        "Management address",
+                        &mut f.host,
+                        "BMC hostname or IP",
+                        (full - 110.).max(150.),
+                    );
+                    if self.focus {
+                        host.request_focus();
+                        self.focus = false;
+                    }
+                    changed |= host.changed();
+                    changed |= widgets::field(ui, "UDP port", &mut f.port, "623", 85.).changed();
+                });
+            }
             ui.horizontal_wrapped(|ui| {
-                let host = widgets::field(
-                    ui,
-                    "Management address",
-                    &mut f.host,
-                    "BMC hostname or IP",
-                    (full - 110.).max(150.),
-                );
+                let user = widgets::field(ui, "Username", &mut f.user, "IPMI user", half);
                 if self.focus {
-                    host.request_focus();
+                    user.request_focus();
                     self.focus = false;
                 }
-                changed |= host.changed();
-                changed |= widgets::field(ui, "UDP port", &mut f.port, "623", 85.).changed();
-            });
-            ui.horizontal_wrapped(|ui| {
-                changed |= widgets::field(ui, "Username", &mut f.user, "IPMI user", half).changed();
+                changed |= user.changed();
                 if changed && !f.password.is_empty() {
                     f.clear_secret();
                 }
@@ -108,13 +143,15 @@ impl Panel {
             });
             ui.add_space(3.);
             ui.horizontal_wrapped(|ui| {
-                widgets::field(
-                    ui,
-                    "Server name (optional)",
-                    &mut f.name,
-                    "e.g. Storage 02",
-                    half,
-                );
+                if f.shortcut.is_none() {
+                    widgets::field(
+                        ui,
+                        "Server name (optional)",
+                        &mut f.name,
+                        "e.g. Storage 02",
+                        half,
+                    );
+                }
                 ui.vertical(|ui| {
                     label(ui, text("Encrypted IPMI 2.0", 12., Weight::Medium, TEXT_2));
                     changed |=
@@ -134,7 +171,7 @@ impl Panel {
                 )
             }
             ui.add_space(5.);
-            if self.storage_error.is_none() {
+            if profiles_ready && self.storage_error.is_none() && f.shortcut.is_none() {
                 ui.horizontal_wrapped(|ui| {
                     widgets::toggle(ui, &mut f.save, "Save server");
                     label(ui, text("Save this server", 13., Weight::Medium, TEXT_2));
@@ -159,7 +196,7 @@ impl Panel {
             ui.horizontal_wrapped(|ui| {
                 submit = Button::primary("Connect")
                     .shortcut("Ctrl ↵")
-                    .enabled(allowed && available)
+                    .enabled(can_connect)
                     .show(ui)
                     .clicked();
                 if let Some(p) = self.saved().cloned() {
@@ -187,13 +224,9 @@ impl Panel {
             ui,
             "Connect reads status. Power changes require operator access and confirmation. Server details save only after connection.",
         );
-        if available
-            && allowed
+        can_connect
             && !self.overlay()
             && (submit || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)))
-        {
-            self.connect(m);
-        }
     }
 
     fn connected(&mut self, ui: &mut Ui, m: &Arc<Monitor>, allowed: bool) {
@@ -201,9 +234,11 @@ impl Panel {
         let busy = self.job.busy();
         let mut disconnect = false;
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::Label::new(text(&s.login.profile.name, 20., Weight::Semibold, TEXT)).wrap(),
-            );
+            let title = s
+                .shortcut
+                .as_ref()
+                .map_or_else(|| s.target.name.clone(), Shortcut::label);
+            ui.add(egui::Label::new(text(title, 20., Weight::Semibold, TEXT)).wrap());
             let (state, color) = if s.stale {
                 ("Last known", WARNING)
             } else if s.summary.on {
@@ -223,12 +258,12 @@ impl Panel {
             );
             disconnect = Button::new("Disconnect")
                 .size(Size::Small)
-                .enabled(!matches!(self.task, Some(Task::Control | Task::Save)))
+                .enabled(!matches!(self.task, Some(Task::Control(_) | Task::Save)))
                 .show(ui)
                 .clicked();
         });
-        let profile = &s.login.profile;
-        let resolved = if profile.host.parse::<IpAddr>().is_ok() {
+        let profile = &s.target;
+        let resolved = if s.shortcut.is_some() || profile.host.parse::<IpAddr>().is_ok() {
             String::new()
         } else {
             format!(" · {}", s.address)
@@ -326,6 +361,7 @@ impl Panel {
 
     fn overview(&mut self, ui: &mut Ui, allowed: bool) {
         let Some(s) = &self.session else { return };
+        let controls_enabled = allowed && self.controls_enabled();
         let info = &s.summary;
         if s.stale {
             banner(
@@ -374,15 +410,12 @@ impl Panel {
                     } else {
                         Button::new(action.title())
                     };
-                    if b.enabled(allowed && !s.stale)
+                    if b.enabled(controls_enabled)
                         .tooltip(action.detail())
                         .show(ui)
                         .clicked()
                     {
-                        self.dialog = Some(Dialog::Control(
-                            Confirmation::new(action, &s.login.profile, info),
-                            String::new(),
-                        ));
+                        self.dialog = Some(Dialog::Control(s.confirmation(action), String::new()));
                     }
                 }
             });
@@ -448,7 +481,7 @@ impl Panel {
                 };
                 (
                     c.action.title(),
-                    s.login.profile.label(),
+                    s.label(),
                     c.action.detail(),
                     c.action.disruptive(),
                 )
@@ -473,7 +506,11 @@ impl Panel {
             && let Some(s) = &self.session
         {
             let power = if s.summary.on { "on" } else { "off" };
-            description(ui, &format!("{} · Last power state {power}", s.address));
+            let address = s
+                .shortcut
+                .as_ref()
+                .map_or(s.address, |link| link.remote.ip());
+            description(ui, &format!("{address} · Last power state {power}"));
         }
         ui.add_space(6.);
         description(ui, body);
@@ -485,9 +522,13 @@ impl Panel {
                 ui.add_space(9.);
                 widgets::field(
                     ui,
-                    "Type the management address to confirm",
+                    if s.shortcut.is_some() {
+                        "Type the remote IP address to confirm"
+                    } else {
+                        "Type the management address to confirm"
+                    },
                     typed,
-                    &s.login.profile.host,
+                    &s.target.host,
                     390.,
                 );
             }
@@ -497,7 +538,8 @@ impl Panel {
                     "Confirmation expired. Cancel and review the server again.",
                 )
             }
-            enabled &= allowed && !s.stale && c.matches(&s.login.profile, &s.summary, typed);
+            enabled &=
+                allowed && self.controls_enabled() && c.matches(&s.target, &s.summary, typed);
         }
         ui.add_space(14.);
         ui.horizontal(|ui| {
@@ -631,5 +673,72 @@ fn events(ui: &mut Ui, data: &Reply, search: &mut String) {
     }
     if count == 0 {
         description(ui, "No event records match this filter.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_connect_waits_for_saved_identity_by_button_and_keyboard() {
+        let mut panel = Panel::default();
+        panel.form.host = "192.0.2.10".into();
+        panel.form.user = "tech".into();
+        let mut saved = panel.form.profile().unwrap();
+        saved.id = "00112233445566778899aabbccddeeff".into();
+        for ready in [false, true] {
+            let ctx = Context::default();
+            crate::theme::install(&ctx);
+            if ready {
+                panel.set_saved(Ok(vec![saved.clone()]));
+                assert_eq!(panel.connection_profile().unwrap().id, saved.id);
+            }
+            let mut render = |events| {
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 720.))),
+                    ..Default::default()
+                };
+                let mut submit = false;
+                let frame = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        submit |= panel.form_view(ui, true, ready, true);
+                    });
+                });
+                (submit, frame)
+            };
+            let (_, frame) = render(vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Connect" => {
+                        Some(t.pos + t.galley.size() / 2.)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                let (submit, _) = render(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+                assert_eq!(submit, ready && !pressed);
+            }
+            let (submit, _) = render(vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }]);
+            assert_eq!(submit, ready);
+        }
     }
 }

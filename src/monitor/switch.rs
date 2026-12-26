@@ -230,6 +230,17 @@ pub struct Watch {
 }
 
 impl Watch {
+    #[cfg(test)]
+    pub(crate) fn without_worker(address: SocketAddr, revision: u64) -> Self {
+        Self {
+            profile: Profile::UniFi,
+            address,
+            revision,
+            status: Arc::new(Mutex::new(Arc::new(Status::new(&[])))),
+            requests: mpsc::sync_channel(1).0,
+        }
+    }
+
     pub fn can_refresh(&self) -> bool {
         let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         !s.stopped
@@ -289,8 +300,8 @@ impl Watch {
 impl Monitor {
     pub fn watch_switch(
         self: &Arc<Self>,
-        form: Login,
-        remember: Option<credentials::Slot>,
+        mut form: Login,
+        remember: Option<credentials::Save>,
     ) -> Result<Watch, Problem> {
         let address = form.endpoint()?;
         let indices = form.selection()?;
@@ -352,9 +363,9 @@ impl Monitor {
                 }
                 if verified
                     && current()
-                    && let Some(slot) = save.take()
+                    && let Some(request) = save.take()
                 {
-                    let saved = slot.save(&form);
+                    let saved = request.run(&mut form);
                     let Some(shared) = status.upgrade() else {
                         return;
                     };

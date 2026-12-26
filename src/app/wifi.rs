@@ -86,6 +86,8 @@ pub(super) struct Panel {
     next: Option<Instant>,
     paused: bool,
     latest: Option<Radio>,
+    #[cfg(windows)]
+    fresh_radio: bool,
     error: Option<&'static str>,
     points: VecDeque<Point>,
     busy: Option<f32>,
@@ -152,6 +154,17 @@ impl Panel {
         monitor: &Monitor,
         notify: bool,
     ) {
+        #[cfg(windows)]
+        let checks = if std::mem::take(&mut self.fresh_radio)
+            && self
+                .latest
+                .as_ref()
+                .is_some_and(|r| monitor.observe_wifi(&r.adapter, &r.ssid))
+        {
+            None
+        } else {
+            checks
+        };
         let matching = self
             .latest
             .as_ref()
@@ -183,6 +196,10 @@ impl Panel {
         let mut value = None;
         self.error = reading.as_ref().err().copied();
         if let Ok(r) = reading {
+            #[cfg(windows)]
+            {
+                self.fresh_radio = true;
+            }
             if let Some(old) = &self.latest {
                 if old.ssid != r.ssid
                     || old.adapter != r.adapter

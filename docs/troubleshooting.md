@@ -11,7 +11,7 @@ Quit with **Ctrl+Q**. Closing the window can leave a copy running in the tray. E
 1. In **Tailscale → Simultaneous accounts**, check the selected account and subnet. **Ping host** checks the destination. A peer ping only checks the path to the Tailscale peer.
 2. Press **Ctrl+8**. Check the same IP with the port blank. Compare the selected interface and gateway with the expected route. Overlapping office and home subnets can send traffic to different machines.
 3. Test the actual service port. ICMP can be blocked even when TCP works. For Proxmox, try the account's HTTPS shortcut on port 8006. If the certificate name differs, use the trusted hostname that matches the certificate.
-4. If another Windows program needs the original address, review the [experimental single-host route limits](../GUIDE.md#proxmox-and-routed-hosts) first. A route applies to one node. Remove it when finished.
+4. If another Windows program needs the original address, review the [Windows host route limits](../GUIDE.md#windows-host-routes) first. For UDP, remove the route and use an isolated SNMP or IPMI shortcut.
 
 **Settings → Repair Waypoint networking** closes temporary links across accounts. This can interrupt other work. Use it only after checking which links are active.
 

@@ -11,6 +11,7 @@ default = ["dev-vault"]
 dev-vault = ["dep:astra-kms-core", "dep:astra-kms-streaming", "dep:rusqlite"]
 
 [dependencies]
+ab_glyph = "0.2.33"
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 astra-kms-core = { optional = true, path = "vendor/crates/astra-kms-core" }
 astra-kms-streaming = { optional = true, path = "vendor/crates/astra-kms-streaming" }
@@ -39,6 +40,7 @@ trayicon = "0.4.1"
 raw-window-handle = "0.6.2"
 winsafe = { version = "0.0.29", features = ["user", "shell", "version"] }
 windows-registry = "0.6.1"
+winit = { version = "0.30.13", default-features = false }
 
 [build-dependencies]
 ico = "0.6.0"

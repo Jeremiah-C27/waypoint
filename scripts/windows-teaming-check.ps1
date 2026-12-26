@@ -69,9 +69,9 @@ function Remove-NetLbfoTeamMember($InputObject){
     $script:writes++
     $script:teams[0].Members=@($script:teams[0].Members|Where-Object{$_.Name -ne $InputObject.Name})
 }
-function Assert-Blocked($request) {
+function Assert-Blocked($request,$snapshot=(Get-Inventory)) {
     $before = $script:writes
-    try { $null = Set-ReviewedTeam $request (Get-Inventory); throw 'Should have refused.' }
+    try { $null = Set-ReviewedTeam $request $snapshot; throw 'Should have refused.' }
     catch { if ($_.Exception.Message -eq 'Should have refused.') { throw } }
     Assert-True ($script:writes -eq $before) 'Windows changed a stale team.'
 }
@@ -115,6 +115,21 @@ try {
     $edit=@{action='edit';name='Lab';mode='LACP';balance='TransportPorts';previous=$made.teams[0]}
     $changed=Set-ReviewedTeam (ConvertFrom-Json (ConvertTo-Json -Depth 12 -InputObject $edit)) (Get-Inventory)
     Assert-True ($changed.teams[0].mode -eq 'LACP') 'Team mode did not change'
+    foreach ($action in @('detach','standby')) {
+        $risk=@{action=$action;id='id-1';name='Lab';mode='LACP';balance='TransportPorts';previous=$changed.teams[0]}
+        Assert-Blocked $risk
+        $nics[1].Status='Up'
+        $healthy=Get-Inventory
+        $risk.previous=$healthy.teams[0]
+        $teams[0].Members[1].OperationalStatus='Failed'
+        Assert-Blocked $risk $healthy
+        $risk.previous=(Get-Inventory).teams[0]
+        Assert-Blocked $risk
+        $teams[0].Members[1].OperationalStatus='Active'
+        $nics[1].Status='Disconnected'
+        $risk.previous=$healthy.teams[0]
+        Assert-Blocked $risk $healthy
+    }
     $nics+=@{Name='Ethernet 3';ifType=6;InterfaceGuid='id-4';Status='Up';TransmitLinkSpeed=1000000000}
     $fresh=Get-Inventory
     $member=@{action='add';name='Lab';mode='SwitchIndependent';balance='Dynamic';previous=$fresh.teams[0];members=@($fresh.ethernet[2])}

@@ -12,6 +12,8 @@ pub mod vpn;
 pub mod windows;
 #[cfg(any(windows, test))]
 pub mod windows_teaming;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_wifi;
 #[cfg(windows)]
 pub(crate) use windows::counters;
 #[cfg(windows)]
@@ -710,13 +712,23 @@ impl<T: Send + 'static> Job<T> {
     }
 
     pub fn start(&mut self, f: impl FnOnce() -> T + Send + 'static) -> bool {
+        self.start_with_wake(f, || {})
+    }
+
+    pub fn start_with_wake(
+        &mut self,
+        f: impl FnOnce() -> T + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> bool {
         if self.busy() {
             return false;
         }
         let (tx, rx) = mpsc::channel();
         self.0 = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(f());
+            if tx.send(f()).is_ok() {
+                wake();
+            }
         });
         true
     }
@@ -932,8 +944,21 @@ pub enum Probe<T> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ping {
     pub jitter_ms: Option<f32>,
-    pub avg_ms: f32,
+    pub avg_ms: Option<f32>,
     pub loss_pct: f32,
+}
+
+impl Ping {
+    pub const NO_REPLIES: Self = Self {
+        avg_ms: None,
+        jitter_ms: None,
+        loss_pct: 100.,
+    };
+
+    // Many routers ignore ICMP entirely, even on healthy connections.
+    pub fn significant_partial_loss(&self) -> bool {
+        (20.0..100.).contains(&self.loss_pct)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -963,37 +988,45 @@ fn reply_jitter(replies: &[f32]) -> Option<f32> {
 
 #[cfg(any(test, not(windows)))]
 fn parse_ping(stdout: &str, stderr: &str) -> Probe<Ping> {
+    // Some ping implementations count attempts the kernel rejected as sent.
+    // A summary's "+N errors" alone can also mean an ICMP unreachable reply.
+    for line in stderr.lines().chain(stdout.lines()).map(str::trim) {
+        let detail = line
+            .strip_prefix("ping:")
+            .or_else(|| line.strip_prefix("ping6:"))
+            .unwrap_or(line)
+            .trim_start();
+        if ["sendmsg", "sendto", "socket:", "connect:", "local error:"]
+            .into_iter()
+            .any(|prefix| detail.starts_with(prefix))
+        {
+            return Probe::Failed(line.to_owned());
+        }
+    }
     let Some(summary) = stdout.lines().find(|l| l.contains("transmitted")) else {
         return Probe::Failed(first_line(stderr).unwrap_or("Ping unavailable").to_owned());
     };
     let mut sent = None;
     let mut received = None;
-    let mut loss = None;
     for part in summary.split(',').map(str::trim) {
         let number = part.split_whitespace().next();
         if part.ends_with("transmitted") {
             sent = number.and_then(|n| n.parse::<u32>().ok());
         } else if part.contains("received") {
             received = number.and_then(|n| n.parse::<u32>().ok());
-        } else if part.contains("packet loss") {
-            loss = number.and_then(|n| n.trim_end_matches('%').parse::<f32>().ok());
         }
     }
-    let loss = loss.or_else(|| {
-        let (sent, received) = (sent?, received?);
-        (sent > 0).then(|| (sent - received.min(sent)) as f32 * 100. / sent as f32)
-    });
-    let Some(loss) = loss.map(|l| (l * 10.).round() / 10.) else {
+    let Some((sent, received)) = sent.zip(received).filter(|&(s, r)| s > 0 && r <= s) else {
         return Probe::Failed(
             first_line(stderr)
                 .unwrap_or("Unrecognised ping output")
                 .to_owned(),
         );
     };
-    if received == Some(0) || loss >= 100. {
-        return Probe::Failed("No reply".into());
+    if received == 0 {
+        return Probe::Ok(Ping::NO_REPLIES);
     }
-    let avg = stdout
+    let avg_ms = stdout
         .lines()
         .find(|l| l.contains("min/avg/max"))
         .and_then(|l| {
@@ -1004,26 +1037,85 @@ fn parse_ping(stdout: &str, stderr: &str) -> Probe<Ping> {
                 .nth(1)?
                 .parse::<f32>()
                 .ok()
+                .filter(|ms| ms.is_finite() && *ms >= 0.)
         });
-    match avg {
-        Some(avg_ms) => Probe::Ok(Ping {
-            jitter_ms: reply_jitter(
-                &stdout
-                    .lines()
-                    .filter_map(|line| {
-                        let token = line
-                            .split_ascii_whitespace()
-                            .find_map(|part| part.strip_prefix("time="))?;
-                        token.parse::<f32>().ok()
-                    })
-                    .take(4)
-                    .collect::<Vec<_>>(),
-            ),
-            avg_ms,
-            loss_pct: loss,
-        }),
-        None => Probe::Failed("No round-trip time reported".into()),
+    let replies = stdout
+        .lines()
+        .filter_map(|line| {
+            let token = line
+                .split_ascii_whitespace()
+                .find_map(|part| part.strip_prefix("time="))?;
+            token.parse::<f32>().ok()
+        })
+        .take(4)
+        .collect::<Vec<_>>();
+    Probe::Ok(Ping {
+        jitter_ms: reply_jitter(&replies),
+        avg_ms,
+        loss_pct: ((sent - received) as f32 * 1000. / sent as f32).round() / 10.,
+    })
+}
+
+#[cfg(any(test, windows))]
+fn parse_windows_ping(stdout: &str) -> Probe<Ping> {
+    // Extract individual times instead of the localized summary. A reply
+    // carries one duration. The min/avg/max summary carries three.
+    let mut replies = Vec::new();
+    for line in stdout.lines().map(str::trim) {
+        // ping.exe prints a packet summary even when transmission failed.
+        // The diagnostic following the PING prefix can be localized.
+        if line
+            .split_once(':')
+            .is_some_and(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("PING"))
+            || line.eq_ignore_ascii_case("General failure.")
+        {
+            return Probe::Failed(line.to_owned());
+        }
+        if line.matches("ms").count() != 1 {
+            continue;
+        }
+        let Some((left, _)) = line.split_once("ms") else {
+            continue;
+        };
+        let Some((_, n)) = left.rsplit_once(['<', '=']) else {
+            continue;
+        };
+        if let Ok(ms) = n.trim().parse::<u32>() {
+            replies.push(if left.ends_with("<1") || left.ends_with("<1 ") {
+                0.5
+            } else {
+                ms as f32
+            });
+        }
     }
+    if replies.is_empty() {
+        // Only a completed summary reporting four sent, zero received and
+        // four lost confirms total loss after excluding local failures.
+        let lost_all = stdout.lines().any(|line| {
+            line.split('=')
+                .skip(1)
+                .map(|field| {
+                    field
+                        .trim_start()
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                })
+                .eq([Some("4"), Some("0"), Some("4")])
+        });
+        return if lost_all {
+            Probe::Ok(Ping::NO_REPLIES)
+        } else {
+            Probe::Failed("Ping unavailable".into())
+        };
+    }
+    if replies.len() > 4 {
+        return Probe::Failed("Unrecognized ping result".into());
+    }
+    Probe::Ok(Ping {
+        jitter_ms: reply_jitter(&replies),
+        avg_ms: Some(replies.iter().sum::<f32>() / replies.len() as f32),
+        loss_pct: (4 - replies.len()) as f32 * 25.,
+    })
 }
 
 impl Link {
@@ -1184,14 +1276,14 @@ pub fn verdict(link: &Link, c: &Checks) -> Verdict {
         }
     };
     if let Probe::Ok(p) = c.gateway {
-        if p.loss_pct >= 20. {
+        if p.significant_partial_loss() {
             return Verdict::Degraded(format!(
                 "{} packet loss to the router",
                 format_pct(p.loss_pct)
             ));
         }
-        if p.avg_ms > 100. {
-            return Verdict::Degraded(format!("Slow router response ({:.0} ms)", p.avg_ms));
+        if let Some(ms) = p.avg_ms.filter(|&ms| ms > 100.) {
+            return Verdict::Degraded(format!("Slow router response ({ms:.0} ms)"));
         }
     }
     if let Probe::Failed(e) = &c.dns_ms {

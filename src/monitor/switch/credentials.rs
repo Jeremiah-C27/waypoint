@@ -10,6 +10,34 @@ const INVALID: &str =
     "The saved switch login is invalid. Forget it and enter the credentials again.";
 
 pub const MISSING: &str = "No login saved for this switch and profile.";
+
+pub struct Save {
+    pub slot: Slot,
+    pub cable: bool,
+}
+
+impl Save {
+    pub fn run(self, login: &mut Login) -> Result<(), &'static str> {
+        self.save_with(login, Slot::save)
+    }
+
+    pub(crate) fn save_with(
+        self,
+        login: &mut Login,
+        save: impl FnOnce(&Slot, &Login) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        // Cable matches expire. Keep the live selection and never persist it
+        // as an explicit choice, even when saving before monitoring starts.
+        if !self.cable {
+            return save(&self.slot, login);
+        }
+        let indices = std::mem::take(&mut login.indices);
+        let result = save(&self.slot, login);
+        login.indices = indices;
+        result
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum Slot {
     Manual,
@@ -48,7 +76,7 @@ impl Slot {
         }
         Ok(())
     }
-    pub fn save(&self, login: &Login) -> Result<(), &'static str> {
+    fn save(&self, login: &Login) -> Result<(), &'static str> {
         self.check(login)?;
         let entry = self.entry()?;
         if matches!(self, Self::Site { .. }) {

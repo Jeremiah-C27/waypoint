@@ -109,7 +109,7 @@ impl Default for Settings {
             notifications: true,
             review_day: 0,
             interval: Interval::Min1,
-            public_ip: true,
+            public_ip: false,
             onboarded: false,
         }
     }
@@ -144,26 +144,29 @@ fn bool_of(v: &str) -> Option<bool> {
 }
 
 impl Settings {
-    pub fn parse(text: &str) -> Self {
+    fn parse(text: &str) -> Option<Self> {
         let mut s = Self::default();
-        for line in text.lines() {
-            let Some((k, v)) = line.split_once('=') else {
+        let mut found = false;
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
                 continue;
-            };
+            }
+            let (k, v) = line.split_once('=')?;
             let (k, v) = (k.trim(), v.trim());
             match k {
-                "review_day" => s.review_day = v.parse().unwrap_or(0),
-                "sample_ms" => s.sample_rate = SampleRate::parse(v).unwrap_or(s.sample_rate),
-                "graph_seconds" => s.graph_history = History::parse(v).unwrap_or(s.graph_history),
-                "close_to_tray" => s.close_to_tray = bool_of(v).unwrap_or(s.close_to_tray),
-                "notifications" => s.notifications = bool_of(v).unwrap_or(s.notifications),
-                "public_ip" => s.public_ip = bool_of(v).unwrap_or(s.public_ip),
-                "onboarded" => s.onboarded = bool_of(v).unwrap_or(s.onboarded),
-                "check_interval" => s.interval = Interval::parse(v).unwrap_or(s.interval),
-                _ => {}
+                "review_day" => s.review_day = v.parse().ok()?,
+                "sample_ms" => s.sample_rate = SampleRate::parse(v)?,
+                "graph_seconds" => s.graph_history = History::parse(v)?,
+                "close_to_tray" => s.close_to_tray = bool_of(v)?,
+                "notifications" => s.notifications = bool_of(v)?,
+                "public_ip" => s.public_ip = bool_of(v)?,
+                "onboarded" => s.onboarded = bool_of(v)?,
+                "check_interval" => s.interval = Interval::parse(v)?,
+                _ => continue,
             }
+            found = true;
         }
-        s
+        found.then_some(s)
     }
 
     pub fn render(&self) -> String {
@@ -180,21 +183,59 @@ impl Settings {
         )
     }
 
-    pub fn load() -> Self {
-        config_dir()
-            .and_then(|d| fs::read_to_string(d.join("settings.conf")).ok())
-            .map(|t| Self::parse(&t))
-            .unwrap_or_default()
+    pub fn load() -> Result<Self, String> {
+        Self::load_in(&config_dir().ok_or("No configuration directory")?)
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub(crate) fn load_in(dir: &std::path::Path) -> Result<Self, String> {
+        let path = dir.join("settings.conf");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
+            Ok(meta) if !meta.is_file() => return Err("Expected a settings.conf file.".into()),
+            Ok(_) => {}
+        }
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::parse(&text).ok_or_else(|| "Check the format of settings.conf.".into())
+    }
+
+    pub fn save(&self, baseline: &Self) -> Result<Self, String> {
         let dir = config_dir().ok_or("No configuration directory")?;
-        self.save_in(&dir)
+        self.save_in(&dir, baseline)
     }
 
-    fn save_in(&self, dir: &std::path::Path) -> Result<(), String> {
-        create_private_dir(dir).map_err(|e| e.to_string())?;
-        privacy::write(dir, "settings.conf", self.render().as_bytes())
+    pub(crate) fn save_in(&self, dir: &std::path::Path, baseline: &Self) -> Result<Self, String> {
+        // A retry can come long after another window changed its preferences.
+        // Carry forward only this window's edits since the last successful save.
+        let _guard = privacy::lock(dir, ".settings.lock")?;
+        let mut current = Self::load_in(dir)?;
+        if self.sample_rate != baseline.sample_rate {
+            current.sample_rate = self.sample_rate;
+        }
+        if self.graph_history != baseline.graph_history {
+            current.graph_history = self.graph_history;
+        }
+        if self.close_to_tray != baseline.close_to_tray {
+            current.close_to_tray = self.close_to_tray;
+        }
+        if self.notifications != baseline.notifications {
+            current.notifications = self.notifications;
+        }
+        if self.review_day != baseline.review_day {
+            current.review_day = self.review_day;
+        }
+        if self.interval != baseline.interval {
+            current.interval = self.interval;
+        }
+        if self.public_ip != baseline.public_ip || self.onboarded != baseline.onboarded {
+            current.public_ip = self.public_ip;
+        } else if self.onboarded && !current.onboarded {
+            // A reset or replacement file has no confirmed public IP choice.
+            current.public_ip = false;
+        }
+        current.onboarded |= self.onboarded;
+        privacy::write(dir, "settings.conf", current.render().as_bytes())?;
+        Ok(current)
     }
 }
 
@@ -366,14 +407,63 @@ mod tests {
             notifications: false,
             review_day: 20400,
             interval: Interval::Min5,
-            public_ip: false,
+            public_ip: true,
             onboarded: true,
         };
-        assert_eq!(Settings::parse(&s.render()), s);
-        let p = Settings::parse(
-            "sample_ms=0\ngraph_seconds=100000\ncheck_interval=bogus\nfuture=1\nnotifications=maybe\n",
+        assert_eq!(
+            Settings::parse(&format!("future=1\n{}", s.render())),
+            Some(s)
         );
-        assert_eq!(p, Settings::default());
+    }
+
+    #[test]
+    fn only_a_missing_settings_file_starts_fresh() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.conf");
+        let first = Settings::load_in(root.path()).unwrap();
+        assert!(!first.public_ip && !first.onboarded);
+        for invalid in [
+            b"public_ip=false\ncheck_interval=manual\n\xff".as_slice(),
+            b"public_ip=true\ncheck_interval=bogus\n",
+            b"onboarded",
+            b"",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(Settings::load_in(root.path()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(Settings::load_in(root.path()).is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "public_ip=false\ncheck_interval=manual\n").unwrap();
+        assert_eq!(
+            Settings::load_in(root.path()).unwrap().interval,
+            Interval::Manual
+        );
+    }
+
+    #[test]
+    fn saving_a_graph_edit_rechecks_a_replaced_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let baseline = Settings {
+            onboarded: true,
+            public_ip: true,
+            ..Settings::default()
+        };
+        let edited = Settings {
+            graph_history: History::Long,
+            ..baseline.clone()
+        };
+        fs::write(&path, "public_ip=invalid").unwrap();
+        assert!(edited.save_in(dir.path(), &baseline).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "public_ip=invalid");
+        fs::write(&path, "onboarded=false\npublic_ip=true").unwrap();
+        let actual = edited.save_in(dir.path(), &baseline).unwrap();
+        assert!(actual.onboarded && !actual.public_ip);
+        assert_eq!(actual.graph_history, History::Long);
+        assert_eq!(Settings::load_in(dir.path()).unwrap(), actual);
     }
 
     #[test]
@@ -381,16 +471,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("Waypoint");
         let mut settings = Settings::default();
-        settings.save_in(&dir).unwrap();
+        let saved = settings.save_in(&dir, &settings).unwrap();
         let path = dir.join("settings.conf");
         let other = dir.join("settings.conf.tmp");
         fs::write(&other, b"in progress").unwrap();
-        settings.public_ip = false;
-        settings.save_in(&dir).unwrap();
+        settings.public_ip = true;
+        settings.save_in(&dir, &saved).unwrap();
         assert_eq!(fs::read(other).unwrap(), b"in progress");
         assert_eq!(
             Settings::parse(&fs::read_to_string(&path).unwrap()),
-            settings
+            Some(settings)
         );
         #[cfg(unix)]
         {

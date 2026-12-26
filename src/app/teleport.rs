@@ -13,6 +13,13 @@ pub(super) struct Directory<'a> {
     pub problem: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairingExit {
+    Clear,
+    Saving,
+    Unsaved,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     direct: direct::Direct,
@@ -35,8 +42,22 @@ impl Panel {
         self.direct.open_switches.take()
     }
 
-    pub(super) fn search_sites(&mut self, name: String) {
-        self.direct.search_sites(name);
+    pub(super) fn active_routes(&self) -> Option<(&str, &[String])> {
+        self.direct.active_routes()
+    }
+
+    pub(super) fn pairing_exit(&self) -> PairingExit {
+        self.direct.pairing_exit()
+    }
+
+    pub(super) fn show_pairing(&mut self) {
+        self.direct.show_pairing();
+    }
+
+    pub(super) fn open_site(&mut self, id: &str, m: &Monitor) {
+        if let Err(message) = self.direct.open_site(id) {
+            m.info(message, Tone::Info);
+        }
     }
 
     pub(super) fn open_directory(&mut self) {
@@ -53,10 +74,21 @@ impl Panel {
     pub(super) fn enter(&mut self) {
         self.direct.enter()
     }
-    pub(super) fn refresh(&mut self) {
-        self.direct.refresh()
+    // A status send can fail synchronously. Receiving a reply or losing the
+    // helper can also remove a split tunnel without changing the default route.
+    fn track_tunnel(&mut self, m: &Monitor, update: impl FnOnce(&mut direct::Direct)) {
+        let watching = self.direct.connected() && !self.direct.disconnecting();
+        update(&mut self.direct);
+        if watching && !self.direct.connected() {
+            m.lock().invalidate_checks();
+            m.publish();
+            m.refresh();
+        }
     }
-    pub(super) fn refresh_button(&mut self, ui: &mut Ui) {
+    pub(super) fn refresh(&mut self, m: &Monitor) {
+        self.track_tunnel(m, direct::Direct::refresh)
+    }
+    pub(super) fn refresh_button(&mut self, ui: &mut Ui, m: &Monitor) {
         if self.direct.refreshable()
             && Button::new("Refresh")
                 .icon(Icon::Refresh)
@@ -65,11 +97,11 @@ impl Panel {
                 .show(ui)
                 .clicked()
         {
-            self.refresh()
+            self.refresh(m)
         }
     }
     pub(super) fn poll_actions(&mut self, ctx: &Context, m: &Monitor) {
-        self.direct.poll(ctx, m)
+        self.track_tunnel(m, |d| d.poll(ctx, m))
     }
     pub(super) fn leave(&mut self) {
         self.direct.clear_inputs()

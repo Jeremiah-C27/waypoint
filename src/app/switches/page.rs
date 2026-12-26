@@ -189,8 +189,13 @@ fn same_site(a: &Switch, b: &Switch) -> bool {
 }
 
 fn assign(row: &mut Switch, device: &Switch) {
+    // Keep only the imported address. Host, site and device kind already
+    // match. Reuse the row's strings during per-frame reconciliation.
     row.id.clone_from(&device.id);
     row.name.clone_from(&device.name);
+    row.model.clone_from(&device.model);
+    row.console.clone_from(&device.console);
+    row.console_read = device.console_read;
     row.mac.clone_from(&device.mac);
     row.version.clone_from(&device.version);
     row.status = device.status;
@@ -249,12 +254,21 @@ impl Devices {
                 live.insert((&d.host, &d.site, d.address));
                 records.insert((&d.host, &d.site, &d.id), d);
             }
-            self.rows.retain(|r| {
-                !live.contains(&(&r.host, &r.site, r.address))
-                    && (r.id.starts_with("table-")
-                        || records.get(&(&r.host, &r.site, &r.id)).is_some_and(|d| {
-                            d.address.is_none() && d.kind == r.kind && d.mac == r.mac
-                        }))
+            self.rows.retain_mut(|r| {
+                if live.contains(&(&r.host, &r.site, r.address)) {
+                    return false;
+                }
+                if r.id.starts_with("table-") {
+                    return true;
+                }
+                let Some(d) = records.get(&(&r.host, &r.site, &r.id)) else {
+                    return false;
+                };
+                if d.address.is_some() || d.kind != r.kind || d.mac != r.mac {
+                    return false;
+                }
+                assign(r, d);
+                true
             });
         }
         if self.active.as_deref() != dir.active
@@ -594,6 +608,49 @@ mod tests {
 
     fn device(mac: &str, name: &str) -> Switch {
         serde_json::from_value(serde_json::json!({"id":mac,"mac":mac,"site":"a","host":"a","name":name,"model":"US48P500","console":"Branch","status":"online"})).unwrap()
+    }
+
+    #[test]
+    fn matched_ip_tracks_inventory_changes_until_unifi_supplies_an_address() {
+        use crate::network::teleport::direct::inventory::Inventory;
+        let mut data = Inventory::default();
+        let sites = [site()];
+        let mut panel = Devices::default();
+        let mut switch = device("001122334401", "North");
+        panel.import(&sites[0], &[], "USW Pro 48 PoE 10.1.1.7");
+        panel.link(&switch, Ipv4Addr::new(10, 1, 1, 7));
+        assert!(panel.rows[0].status == Status::Online);
+
+        switch.status = Status::Offline;
+        switch.name = "South".into();
+        switch.model = "USW-48".into();
+        switch.version = Some("7.0".into());
+        data.switches.push(switch);
+        let refresh = |panel: &mut Devices, data: &Inventory| {
+            panel.reconcile(&teleport::Directory {
+                data,
+                sites: &sites,
+                active: None,
+                routes: &[],
+                loaded: None,
+                busy: false,
+                problem: None,
+            });
+        };
+        refresh(&mut panel, &data);
+        let visible = panel.visible(&data.switches);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].address, Some(Ipv4Addr::new(10, 1, 1, 7)));
+        assert_eq!(visible[0].name, "South");
+        assert_eq!(visible[0].model, "USW-48");
+        assert_eq!(visible[0].version.as_deref(), Some("7.0"));
+        assert!(visible[0].status == Status::Offline);
+        assert!(!visible.iter().any(|d| d.status == Status::Online));
+        assert!(data.switches[0].address.is_none());
+
+        data.switches[0].address = Some(Ipv4Addr::new(10, 1, 1, 8));
+        refresh(&mut panel, &data);
+        assert!(panel.rows.is_empty());
     }
 
     #[test]

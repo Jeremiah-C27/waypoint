@@ -130,6 +130,11 @@ fn frequency(mhz: u32) -> (String, Option<u32>) {
 
 impl Sensor {
     pub(super) fn tick(&mut self, ctx: &Context, visible: bool) {
+        self.tick_at(ctx, visible, Instant::now());
+    }
+
+    fn tick_at(&mut self, ctx: &Context, visible: bool, now: Instant) {
+        self.reports.prune(now);
         #[cfg(windows)]
         if !visible && !self.password.is_empty() {
             self.password = Default::default();
@@ -164,7 +169,6 @@ impl Sensor {
         }
         let focused = ctx.input(|i| i.focused);
         self.returned(focused);
-        let now = Instant::now();
         if let Some((at, result)) = self.job.poll() {
             if self.enabled == Some(true) && now.saturating_duration_since(at) <= INTERVAL {
                 self.record(at, result);
@@ -229,7 +233,7 @@ impl Sensor {
             self.identity = r.identity;
             self.analytics = Default::default();
             self.traces.clear();
-            self.reports = Default::default();
+            self.reports.reset_device();
             self.notifications.clear();
             self.alerts
                 .select(&self.identity.map(|id| id.label()).unwrap_or_default());

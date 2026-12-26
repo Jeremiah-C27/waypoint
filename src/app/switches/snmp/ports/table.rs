@@ -41,6 +41,83 @@ fn vlan(r: &Reading) -> Option<u16> {
     live(r)?.details.pvid
 }
 
+fn vlan_options(state: &Status) -> (std::collections::BTreeSet<u16>, Option<&'static str>) {
+    let mut ids = std::collections::BTreeSet::from_iter(state.device.vlans.keys().copied());
+    // A directory row establishes the VLAN ID even when the switch omitted
+    // or truncated the bitmap needed to classify its ports.
+    let mut membership = false;
+    for port in state.ports.iter().filter_map(live) {
+        let vlans = &port.details.vlans;
+        ids.extend(port.details.pvid);
+        membership |= vlans.complete || !vlans.tagged.is_empty() || !vlans.untagged.is_empty();
+        if state.device.vlans.is_empty() {
+            ids.extend(&vlans.tagged);
+            ids.extend(&vlans.untagged);
+        }
+    }
+    let hint = if membership {
+        None
+    } else if state.device.incomplete || !state.device.vlans.is_empty() {
+        Some("VLAN membership is unavailable in this partial reading.")
+    } else {
+        Some(
+            "The switch did not return VLAN membership. Check read access to Q-BRIDGE-MIB and BRIDGE-MIB.",
+        )
+    };
+    (ids, hint)
+}
+
+#[derive(Default)]
+struct VlanCounts {
+    tagged: usize,
+    untagged: usize,
+    ingress: usize,
+    partial: bool,
+}
+
+fn membership_count(count: usize, title: &str, partial: bool) -> String {
+    match (partial, count) {
+        (true, 0) => format!("— {title}"),
+        (true, _) => format!("{count}+ {title}"),
+        (false, _) => format!("{count} {title}"),
+    }
+}
+
+impl VlanCounts {
+    fn for_vlan(state: &Status, id: u16) -> Self {
+        let mut counts = Self::default();
+        let mut seen = false;
+        for reading in &state.ports {
+            let Some(port) = live(reading) else {
+                counts.partial = true;
+                continue;
+            };
+            if !physical(port) {
+                continue;
+            }
+            seen = true;
+            match mark(port, id) {
+                Some(Mark::Tagged) => counts.tagged += 1,
+                Some(Mark::Untagged) => counts.untagged += 1,
+                other => {
+                    counts.ingress += usize::from(other == Some(Mark::Ingress));
+                    counts.partial |= !port.details.vlans.complete;
+                }
+            }
+        }
+        counts.partial |= !seen || state.capped;
+        counts
+    }
+
+    fn caption(&self, mark: Mark) -> String {
+        match mark {
+            Mark::Tagged => membership_count(self.tagged, "tagged", self.partial),
+            Mark::Untagged => membership_count(self.untagged, "untagged", self.partial),
+            Mark::Ingress => format!("{} PVID only", self.ingress),
+        }
+    }
+}
+
 fn totals(r: &Reading, sort: Sort) -> Option<u64> {
     let p = live(r)?;
     let values = if sort == Errors { p.errors } else { p.discards };
@@ -346,9 +423,7 @@ impl View {
     }
 
     fn vlan_picker(&mut self, ui: &mut Ui, state: &Status) {
-        let mut vlans = std::collections::BTreeSet::new();
-        vlans.extend(state.device.vlans.keys().copied());
-        vlans.extend(state.ports.iter().filter_map(vlan));
+        let (vlans, mut hint) = vlan_options(state);
         let caption = |id: u16| {
             let name = state.device.vlans.get(&id).filter(|s| !s.is_empty());
             name.map_or_else(
@@ -367,47 +442,38 @@ impl View {
                         ui.selectable_value(&mut self.vlan_choice, Some(*id), caption(*id));
                     }
                 });
-            let mut trunks = 0;
-            let mut forwarding = 0;
-            let mut waiting = 0;
-            let mut tagged = 0;
-            let mut untagged = 0;
-            let mut ingress = 0;
-            for p in state.ports.iter().filter_map(live).filter(|p| physical(p)) {
-                trunks += usize::from(p.details.mode() == Some("Trunk"));
-                if p.lacp_forwarding() {
-                    forwarding += 1;
-                } else if p.details.lag.lacp() {
-                    waiting += 1;
+            if let Some(id) = self.vlan_choice {
+                let counts = VlanCounts::for_vlan(state, id);
+                if counts.partial {
+                    hint.get_or_insert("VLAN membership is incomplete. A dash means unknown, and + marks a minimum count.");
                 }
-                match self.vlan_choice.and_then(|id| mark(p, id)) {
-                    Some(Mark::Tagged) => tagged += 1,
-                    Some(Mark::Untagged) => untagged += 1,
-                    Some(Mark::Ingress) => ingress += 1,
-                    None => {}
-                }
-            }
-            if self.vlan_choice.is_some() {
-                for (marker, count, title) in [
-                    (Mark::Tagged, tagged, "tagged"),
-                    (Mark::Untagged, untagged, "untagged"),
-                    (Mark::Ingress, ingress, "PVID only"),
-                ] {
-                    if marker == Mark::Ingress && count == 0 {
+                for marker in [Mark::Tagged, Mark::Untagged, Mark::Ingress] {
+                    if marker == Mark::Ingress && counts.ingress == 0 {
                         continue;
                     }
                     faceplate::legend(ui, marker);
                     label(
                         ui,
-                        text(
-                            format!("{count} {title}"),
-                            12.,
-                            Weight::Medium,
-                            marker.color(),
-                        ),
+                        text(counts.caption(marker), 12., Weight::Medium, marker.color()),
                     );
                 }
             } else {
+                let mut trunks = 0;
+                let mut partial = state.capped || hint.is_some();
+                let mut forwarding = 0;
+                let mut waiting = 0;
+                for p in state.ports.iter().filter_map(live).filter(|p| physical(p)) {
+                    if p.details.mode() == Some("Trunk") {
+                        trunks += 1;
+                    } else if !p.details.vlans.complete {
+                        partial = true;
+                    }
+                    if p.lacp_forwarding() {
+                        forwarding += 1;
+                    } else if p.details.lag.lacp() {
+                        waiting += 1;
+                    }
+                }
                 let (mark, _) = ui.allocate_exact_size(vec2(13., 13.), Sense::hover());
                 ui.painter().hline(
                     mark.x_range(),
@@ -416,7 +482,12 @@ impl View {
                 );
                 label(
                     ui,
-                    text(format!("{trunks} trunks"), 12., Weight::Medium, ACCENT_TEXT),
+                    text(
+                        membership_count(trunks, "trunks", partial),
+                        12.,
+                        Weight::Medium,
+                        ACCENT_TEXT,
+                    ),
                 );
                 if forwarding > 0 {
                     pill(ui, &format!("{forwarding} LACP forwarding"), SUCCESS, true);
@@ -432,11 +503,8 @@ impl View {
                 description(ui, &format!("{} VLANs reported", vlans.len()));
             }
         });
-        if state.device.vlans.is_empty() {
-            description(
-                ui,
-                "The switch did not return VLAN membership. Check read access to Q-BRIDGE-MIB and BRIDGE-MIB.",
-            );
+        if let Some(hint) = hint {
+            description(ui, hint);
         }
     }
 
@@ -607,6 +675,71 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_numeric_vlan_with_missing_port_bits_is_unknown_until_confirmed() {
+        let mut port = crate::network::snmp::tests::baseline();
+        port.details.kind = Some(6);
+        port.details.vlans.reported = 1;
+        let mut state = Status::snapshot(crate::network::snmp::Poll {
+            device: crate::network::snmp::Device {
+                incomplete: true,
+                vlans: [(42, String::new())].into(),
+                ..Default::default()
+            },
+            ports: vec![(port.index, Ok(port))],
+            capped: false,
+        })
+        .unwrap();
+        let (ids, hint) = vlan_options(&state);
+        assert!(ids.contains(&42) && hint.is_some());
+        let counts = VlanCounts::for_vlan(&state, 42);
+        assert_eq!(counts.caption(Mark::Tagged), "— tagged");
+        assert_eq!(counts.caption(Mark::Untagged), "— untagged");
+
+        // A name timeout alone does not invalidate a complete port bitmap.
+        state.ports[0].last.as_mut().unwrap().details.vlans.complete = true;
+        assert!(vlan_options(&state).1.is_none());
+        let counts = VlanCounts::for_vlan(&state, 42);
+        assert_eq!(counts.caption(Mark::Tagged), "0 tagged");
+        assert_eq!(counts.caption(Mark::Untagged), "0 untagged");
+    }
+
+    #[test]
+    fn partial_picker_includes_tagged_only_ids_without_a_missing_membership_warning() {
+        let mut port = crate::network::snmp::tests::baseline();
+        port.details.kind = Some(6);
+        port.details.vlans.tagged.push(42);
+        let mut state = Status::snapshot(crate::network::snmp::Poll {
+            device: crate::network::snmp::Device {
+                incomplete: true,
+                ..Default::default()
+            },
+            ports: vec![(port.index, Ok(port))],
+            capped: false,
+        })
+        .unwrap();
+        for directory in [None, Some((42, String::new()))] {
+            state.device.vlans.extend(directory);
+            let (ids, hint) = vlan_options(&state);
+            assert_eq!(ids.into_iter().collect::<Vec<_>>(), [42]);
+            assert!(hint.is_none());
+            let counts = VlanCounts::for_vlan(&state, 42);
+            assert_eq!(counts.caption(Mark::Tagged), "1 tagged");
+            assert_eq!(counts.caption(Mark::Untagged), "0 untagged");
+        }
+        let mut other = state.ports[0].clone();
+        other.index += 1;
+        let port = other.last.as_mut().unwrap();
+        port.index = other.index;
+        port.details.vlans.tagged.clear();
+        port.details.pvid = Some(42);
+        state.ports.push(other);
+        let counts = VlanCounts::for_vlan(&state, 42);
+        assert_eq!(counts.caption(Mark::Tagged), "1+ tagged");
+        assert_eq!(counts.caption(Mark::Untagged), "— untagged");
+        assert_eq!(counts.caption(Mark::Ingress), "1 PVID only");
+    }
 
     #[test]
     fn every_measurement_fits_in_the_header_and_all_compact_rows() {

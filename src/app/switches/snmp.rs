@@ -27,6 +27,7 @@ pub(super) struct Panel {
 
 enum Notice {
     Text(&'static str, Color32),
+    Paused { subject: String, reason: String },
     Problem(Problem),
 }
 
@@ -156,17 +157,44 @@ impl Panel {
         dir: Option<&teleport::Directory<'_>>,
         extra: &[crate::network::teleport::direct::inventory::Switch],
     ) {
-        if self.can_prepare()
-            && self
-                .target
-                .as_ref()
-                .is_some_and(|t| dir.is_none_or(|d| !t.current(d, extra)))
+        use inventory::TargetState;
+        // The pause notice can contain site names and private addresses.
+        if let Some(Notice::Paused { subject, .. }) = &self.message
+            && dir.is_none_or(|d| *subject != d.data.subject)
         {
-            *self = Self::default();
-            self.message = Some(Notice::Text(
+            self.message = None;
+        }
+        let Some(target) = &self.target else { return };
+        if self.work.busy() {
+            return;
+        }
+        let state = dir.map_or(TargetState::Unconfirmed, |d| target.check(d, extra));
+        let message = match state {
+            TargetState::Current => return,
+            TargetState::Unconfirmed if self.watch.is_some() => return,
+            TargetState::Changed(reason) if self.watch.is_some() => Notice::Paused {
+                subject: dir.map(|d| d.data.subject.clone()).unwrap_or_default(),
+                reason: format!(
+                    "Monitoring paused. {reason} Select the switch again in UniFi devices before restarting."
+                ),
+            },
+            _ => Notice::Text(
                 "The UniFi site, switch or tunnel changed. Select the switch again before reading it.",
                 WARNING,
-            ));
+            ),
+        };
+        // Dropping the watch disconnects the worker and invalidates its
+        // in-flight poll. Never reuse this login or port selection at a new IP.
+        *self = Self {
+            message: Some(message),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn paused(&self) -> Option<&str> {
+        match &self.message {
+            Some(Notice::Paused { reason, .. }) => Some(reason),
+            _ => None,
         }
     }
 
@@ -204,6 +232,13 @@ impl Panel {
         })
     }
 
+    fn save_request(&self) -> credentials::Save {
+        credentials::Save {
+            slot: self.slot(),
+            cable: self.cable.is_some(),
+        }
+    }
+
     pub(super) fn set_target(&mut self, target: inventory::Target, m: &Monitor) {
         let restore = target.can_restore();
         self.target = Some(target);
@@ -228,10 +263,10 @@ impl Panel {
             return;
         }
         let revision = m.lock().revision;
-        let slot = self.slot();
-        let form = std::mem::take(&mut self.form);
+        let save = self.save_request();
+        let mut form = std::mem::take(&mut self.form);
         self.work.start(move || {
-            let result = slot.save(&form);
+            let result = save.run(&mut form);
             Action::Save(form, result, revision)
         });
     }
@@ -458,6 +493,8 @@ impl Panel {
         }
         if self.work.busy() {
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else {
+            self.check_cable_match(ctx, Instant::now());
         }
         if self
             .watch
@@ -481,9 +518,12 @@ impl Panel {
         }
         self.message = None;
         self.discovered = None;
-        if find {
+        if find || self.cable.is_some() {
+            // A preview exits cable mode. Do not turn a temporary match into
+            // a permanent manual selection when its expiry is discarded.
             self.form.indices.clear();
-        } else {
+        }
+        if !find {
             self.cable = None;
         }
         let vlan = if find && !self.cable_vlan.trim().is_empty() {
@@ -495,10 +535,10 @@ impl Panel {
         } else {
             None
         };
-        let save = self.remember.then(|| self.slot());
+        let save = self.remember.then(|| self.save_request());
         let cable = self.cable.clone();
         let revision = m.lock().revision;
-        let form = std::mem::take(&mut self.form);
+        let mut form = std::mem::take(&mut self.form);
         let m = m.clone();
         self.work.start(move || {
             let current = || m.current_network(revision);
@@ -514,19 +554,37 @@ impl Panel {
             };
             let saved = save
                 .filter(|_| result.is_ok() && current())
-                .map(|slot| slot.save(&form));
+                .map(|request| request.run(&mut form));
             Action::List(form, result, revision, saved)
         });
+    }
+
+    fn check_cable_match(&mut self, ctx: &Context, now: Instant) {
+        if let Some((Discovery::Names(list, _), _)) = &self.discovered
+            && let Some(port) = &list.learned
+        {
+            let remaining = finder::remaining(port, now);
+            if remaining.is_zero() {
+                self.discovered = None;
+                self.form.indices.clear();
+                self.message = Some(Notice::Text(finder::EXPIRED, WARNING));
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
     }
 
     fn cable_selected(&self) -> bool {
         let Some((Discovery::Names(interfaces, _), _)) = &self.discovered else {
             return false;
         };
-        interfaces.learned.is_some()
+        let Some(port) = &interfaces.learned else {
+            return false;
+        };
+        !finder::remaining(port, Instant::now()).is_zero()
             && matches!(
                 (interfaces.ports.as_slice(), self.form.indices()),
-                ([(index, _)], Ok(indices)) if indices == [*index]
+                ([(index, _)], Ok(indices)) if *index == port.index && indices == [*index]
             )
     }
 
@@ -557,7 +615,7 @@ impl Panel {
         };
         self.discovered = None;
         self.message = None;
-        match m.watch_switch(login, self.remember.then(|| self.slot())) {
+        match m.watch_switch(login, self.remember.then(|| self.save_request())) {
             Ok(watch) => {
                 self.ports.new_session();
                 self.watch = Some(watch);
@@ -646,6 +704,7 @@ impl Panel {
         // Keep the form's widget IDs stable when typing dismisses a notice.
         ui.scope(|ui| match &self.message {
             Some(Notice::Text(msg, color)) => banner(ui, *color, msg),
+            Some(Notice::Paused { reason, .. }) => banner(ui, WARNING, reason),
             Some(Notice::Problem(issue))
                 if !self.work.busy() && show_problem(ui, *issue, self.form.profile) =>
             {
@@ -822,7 +881,7 @@ impl Panel {
                 } else {
                     "Start monitoring"
                 })
-                .enabled(allowed)
+                .enabled(allowed && (self.cable.is_none() || self.cable_selected()))
                 .icon(Icon::Pulse)
                 .shortcut("Ctrl ↵")
                 .show(ui)
@@ -1318,6 +1377,99 @@ fn port_card(ui: &mut Ui, reading: &Reading) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::teleport::direct::inventory::Inventory;
+
+    fn directory(data: &Inventory) -> teleport::Directory<'_> {
+        teleport::Directory {
+            data,
+            sites: &[],
+            active: None,
+            routes: &[],
+            loaded: None,
+            busy: false,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn imported_watch_follows_the_same_mac_and_pauses_on_replacement() {
+        let mut data = Inventory::default();
+        let mut imported: crate::network::teleport::direct::inventory::Switch =
+            serde_json::from_str(r#"{"host":"h","site":"west","id":"table-10.8.1.2","mac":"001122AABBCC","console":"West","name":"Core","model":"USW","status":"online","address":"10.8.1.2"}"#).unwrap();
+        let mut panel = Panel {
+            target: inventory::Target::new(&imported, &directory(&data), false),
+            watch: Some(Watch::without_worker("10.8.1.2:161".parse().unwrap(), 1)),
+            ..Default::default()
+        };
+        let mut synced = imported.clone();
+        synced.id = "controller-id".into();
+        synced.mac = Some("001122aabbcc".into());
+        data.switches.push(synced);
+        panel.check_target(Some(&directory(&data)), &[]);
+        assert!(panel.watch.is_some() && panel.paused().is_none());
+
+        data.switches.clear();
+        imported.mac = Some("001122AABBDD".into());
+        panel.check_target(Some(&directory(&data)), &[imported]);
+        assert!(panel.watch.is_none());
+        let reason = panel.paused().unwrap();
+        assert!(reason.contains("00:11:22:AA:BB:CC") && reason.contains("00:11:22:AA:BB:DD"));
+    }
+
+    #[test]
+    fn watch_pauses_on_confirmed_move_or_reassignment_without_a_route_change() {
+        let ctx = Context::default();
+        let monitor = Monitor::without_workers(ctx.clone());
+        let revision = monitor.lock().revision;
+        for moved in [true, false] {
+            let mut data = Inventory::default();
+            data.switches.push(serde_json::from_str(r#"{"host":"h","site":"west","id":"core","console":"West","name":"Core","model":"USW","status":"online","address":"10.8.1.2"}"#).unwrap());
+            let target =
+                inventory::Target::new(&data.switches[0], &directory(&data), false).unwrap();
+            let mut switches = Switches::default();
+            let panel = &mut switches.panel;
+            assert!(panel.prepare(target.ip, false));
+            panel.target = Some(target);
+            panel.form.indices = "7".into();
+            panel.saved_revision = Some(revision);
+            panel.watch = Some(Watch::without_worker(
+                "10.8.1.2:161".parse().unwrap(),
+                revision,
+            ));
+            switches.signed_in(Some(directory(&data)));
+            assert!(switches.panel.watch.is_some());
+
+            data.switches[0].address = None;
+            switches.signed_in(Some(directory(&data)));
+            assert!(switches.panel.watch.is_some(), "sparse inventory");
+
+            let current = &mut data.switches[0];
+            current.name = "Closet".into();
+            let ip = if moved {
+                "10.8.1.3"
+            } else {
+                current.id = "replacement".into();
+                "10.8.1.2"
+            };
+            current.address = Some(ip.parse().unwrap());
+            switches.signed_in(Some(directory(&data)));
+            assert!(monitor.current_network(revision));
+            assert_eq!(switches.summary(), Some(("Paused", WARNING)));
+            let panel = &mut switches.panel;
+            assert!(panel.watch.is_none() && panel.target.is_none());
+            assert!(panel.form.address.is_empty() && panel.form.indices.is_empty());
+            assert!(panel.saved_revision.is_none() && !panel.work.busy());
+            let reason = panel.paused().unwrap();
+            for fact in ["Core", "10.8.1.2", "Closet", ip] {
+                assert!(reason.contains(fact), "{reason}");
+            }
+            panel.tick(&ctx, &monitor);
+            assert!(panel.watch.is_none() && panel.paused().is_some());
+            data.subject = "other".into();
+            switches.signed_in(Some(directory(&data)));
+            assert!(switches.panel.paused().is_none());
+        }
+    }
 
     #[test]
     fn locking_drops_form_secrets_and_pending_login_without_losing_selection() {
@@ -1436,6 +1588,61 @@ mod tests {
         assert!(!panel.cable_selected());
         panel.form.indices = "18".into();
         assert!(panel.cable_selected());
+        for outcome in [Ok(()), Err("Keyring unavailable")] {
+            let request = panel.save_request();
+            let result = request.save_with(&mut panel.form, |slot, saved| {
+                assert!(matches!(slot, credentials::Slot::Manual));
+                assert!(saved.indices.is_empty());
+                outcome
+            });
+            assert_eq!(result, outcome);
+            assert!(panel.cable_selected());
+        }
+        panel.cable = None;
+        panel
+            .save_request()
+            .save_with(&mut panel.form, |_, saved| {
+                assert_eq!(saved.indices, "18");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn cable_match_expires_even_on_the_same_network() {
+        let ctx = Context::default();
+        let monitor = Monitor::without_workers(ctx.clone());
+        let revision = monitor.lock().revision;
+        let mut panel = Panel::default();
+        panel.find(Cable::new("Ethernet", [2, 0, 0, 0, 0, 1]).unwrap());
+        let port = crate::network::snmp::tests::baseline();
+        let expiry = port.at + INTERVAL * 2;
+        panel.form.indices = port.index.to_string();
+        panel.discovered = Some((
+            Discovery::Names(
+                Interfaces {
+                    ports: vec![(port.index, port.name.clone())],
+                    learned: Some(Box::new(port)),
+                    capped: false,
+                },
+                None,
+            ),
+            revision,
+        ));
+        panel.check_cable_match(&ctx, expiry - Duration::from_millis(1));
+        assert!(panel.cable_selected());
+        panel.check_cable_match(&ctx, expiry);
+        assert!(monitor.current_network(revision));
+        assert!(panel.form.indices.is_empty() && panel.discovered.is_none());
+        assert!(matches!(
+            panel.message,
+            Some(Notice::Text(finder::EXPIRED, _))
+        ));
+        panel.form.indices = "19".into();
+        assert!(!panel.cable_selected());
+        panel.start(&monitor);
+        assert!(panel.watch.is_none() && panel.cable.is_some());
+        assert!(matches!(panel.message, Some(Notice::Text(_, WARNING))));
     }
 }
 
