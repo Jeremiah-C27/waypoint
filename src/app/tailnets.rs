@@ -26,6 +26,16 @@ pub(super) struct Profile {
     hosts: Vec<std::net::Ipv4Addr>,
 }
 
+fn filter_text(value: &str) -> String {
+    // A prefix can end in a Greek sigma that is medial in the full name.
+    let lower = value.to_lowercase();
+    if lower.contains('ς') {
+        lower.replace('ς', "σ")
+    } else {
+        lower
+    }
+}
+
 impl Profile {
     fn matches(&self, node: &Node, filter: &str) -> bool {
         filter.is_empty()
@@ -36,7 +46,7 @@ impl Profile {
                 &node.status.ip,
             ]
             .iter()
-            .any(|field| field.to_lowercase().contains(filter))
+            .any(|field| filter_text(field).contains(filter))
     }
 }
 
@@ -50,6 +60,7 @@ struct Node {
     status: Status,
     links: Vec<Link>,
     interrupted: Vec<recovery::Interrupted>,
+    reopen_id: u64,
     problem: String,
     watch_id: u64,
     speeds: VecDeque<(f32, f32)>,
@@ -170,6 +181,7 @@ impl Node {
                     let recover = self.can_restart(profile.auto);
                     if s.writer.is_some() {
                         self.interrupt_links();
+                        self.reset_reopens();
                     }
                     self.session = None;
                     self.status = Status::default();
@@ -188,8 +200,10 @@ impl Node {
                     self.crashed = true;
                     self.problem = "The Tailscale helper stopped. Reconnect this account.".into();
                 }
-                Ok(Event::Error { error }) => {
-                    self.reset_reopens();
+                Ok(Event::Error { request_id, error }) => {
+                    if let Some(id) = request_id {
+                        self.reopen_failed(id);
+                    }
                     if !self.crashed {
                         self.problem = error
                     }
@@ -217,7 +231,10 @@ impl Node {
                     self.status = st;
                 }
                 Ok(Event::Link(f)) => self.link_opened(f),
-                Ok(Event::Closed { closed }) => self.links.retain(|l| l.local != closed),
+                Ok(Event::Closed {
+                    closed,
+                    interrupted,
+                }) => self.link_closed(closed, interrupted),
                 Ok(Event::Inventory {
                     request_id,
                     router_id,
@@ -265,6 +282,13 @@ impl Node {
     }
 }
 
+struct RouteReview {
+    router: String,
+    ip: std::net::Ipv4Addr,
+    subnet: String,
+    recovered: bool,
+}
+
 struct Editor {
     book: HostBook,
     mode: ViewMode,
@@ -274,7 +298,7 @@ struct Editor {
     service: usize,
     port: u16,
     confirm: bool,
-    route_confirm: Option<(String, std::net::Ipv4Addr, String)>,
+    route_confirm: Option<RouteReview>,
 }
 
 impl Editor {
@@ -473,7 +497,7 @@ impl Panel {
         if let Some(node) = self.nodes.get_mut(id) {
             if !self.query.is_empty()
                 && let Some(profile) = self.profiles.iter().find(|p| p.id == id)
-                && !profile.matches(node, &self.query.trim().to_lowercase())
+                && !profile.matches(node, &filter_text(self.query.trim()))
             {
                 self.query.clear();
             }
@@ -781,6 +805,14 @@ impl Panel {
         let running = n.running();
         let mut edit = n.editor.take().unwrap_or_default();
         let profile_name = p.name.clone();
+        // A recovered route has its own target. Keep any in-progress import
+        // and its subnet selection independent of the confirmation.
+        if let Some(review) = &edit.route_confirm
+            && review.recovered
+            && n.confirm_route(ui, &profile_name, review)
+        {
+            edit.route_confirm = None;
+        }
         let prev_auto = p.auto;
         let mut auto = prev_auto;
         let user = n.status.user.clone();
@@ -1005,7 +1037,7 @@ impl Panel {
             });
             ui.add_space(6.);
         }
-        let filter = self.query.trim().to_lowercase();
+        let filter = filter_text(self.query.trim());
         let mut shown = 0usize;
         for index in 0..self.profiles.len() {
             let p = &self.profiles[index];
@@ -1130,18 +1162,6 @@ impl Panel {
                     });
                 let can_open = hosts::can_open(&n.status, edit.target.trim(), &edit.book.filter);
 
-                if edit
-                    .route_confirm
-                    .as_ref()
-                    .is_some_and(|(router, a, subnet)| {
-                        Some(*a) != host
-                            || hosts::binding(&n.status, *a).is_none_or(|(route, peer)| {
-                                route != subnet || &peer.router_id != router
-                            })
-                    })
-                {
-                    edit.route_confirm = None;
-                }
                 ui.horizontal_wrapped(|ui| {
                     let input = egui::TextEdit::singleline(&mut edit.target)
                         .hint_text("Private IP or peer name");
@@ -1211,8 +1231,12 @@ impl Panel {
                         && let Some(ip) = host
                         && let Some((subnet, peer)) = hosts::binding(&n.status, ip)
                     {
-                        edit.route_confirm =
-                            Some((peer.router_id.clone(), ip, subnet.to_owned()));
+                        edit.route_confirm = Some(RouteReview {
+                            router: peer.router_id.clone(),
+                            ip,
+                            subnet: subnet.to_owned(),
+                            recovered: false,
+                        });
                     }
                 });
                 if let Some(ip) = host {
@@ -1224,21 +1248,13 @@ impl Panel {
                 } else if !can_open && !edit.target.trim().is_empty() {
                     description(ui, "No available route or online peer matches this target.");
                 }
-                if let Some((router, ip, subnet)) = edit.route_confirm.clone() {
-                    let warning = format!(
-                        "Route {ip}/32 through {} for all programs on this PC? Requires administrator access. TCP and ping only. Other protocols to this IP will be unavailable until you remove the route.",
-                        p.name
-                    );
-                    banner(ui, WARNING, &warning);
-                    ui.horizontal(|ui| {
-                        if Button::primary("Add host route").show(ui).clicked() {
-                            n.send(json!({"op":"open","service":"Windows","target":ip,"subnet":subnet,"routerID":router}));
-                            edit.route_confirm = None;
-                        }
-                        if Button::ghost("Cancel").show(ui).clicked() {
-                            edit.route_confirm = None;
-                        }
-                    });
+                if let Some(review) = &edit.route_confirm
+                    && !review.recovered
+                    && (host != Some(review.ip)
+                        || edit.target.trim().parse::<std::net::Ipv4Addr>().ok() != Some(review.ip)
+                        || n.confirm_route(ui, &p.name, review))
+                {
+                    edit.route_confirm = None;
                 }
                 let active_shortcuts = n.links.iter().filter(|f| f.service != "Windows").count();
                 if active_shortcuts > 0 {
@@ -1502,6 +1518,35 @@ mod tests {
     }
 
     #[test]
+    fn greek_prefixes_match_account_and_device_names() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = with_peers(2);
+        panel.profiles[0].name = "ΚΟΣΜΟΣ".into();
+        panel.query = "ΚΟΣ".into();
+        panel.open_profile("id");
+        assert_eq!(panel.query, "ΚΟΣ");
+        row_pos(&draw(&ctx, &mut panel, vec![]), "Disconnect", 0);
+
+        panel.query.clear();
+        panel.profiles[0].name = "Office".into();
+        let node = panel.nodes.get_mut("id").unwrap();
+        node.status.peers[0].name = "ΚΟΣΜΟΣ".into();
+        node.editor.as_mut().unwrap().mode = ViewMode::Peers;
+        for query in ["ΚΟΣ", "κος", "κοσ"] {
+            panel
+                .nodes
+                .get_mut("id")
+                .unwrap()
+                .editor
+                .as_mut()
+                .unwrap()
+                .search = query.into();
+            row_pos(&draw(&ctx, &mut panel, vec![]), "100.64.0.0", 0);
+        }
+    }
+
+    #[test]
     fn device_pages_filter_the_whole_snapshot_and_clamp_after_an_update() {
         let ctx = Context::default();
         crate::theme::install(&ctx);
@@ -1529,6 +1574,102 @@ mod tests {
     }
 
     #[test]
+    fn only_interrupted_links_can_be_reopened_and_each_waits_for_its_own_reply() {
+        let ctx = Context::default();
+        let mut panel = with_peers(1);
+        let (events, queue) = std::sync::mpsc::sync_channel(8);
+        let (commands, rx) = std::sync::mpsc::sync_channel(8);
+        let node = panel.nodes.get_mut("id").unwrap();
+        let session = node.session.as_mut().unwrap();
+        session.events = queue;
+        session.writer = Some(commands);
+        let send = |message| {
+            events
+                .send(serde_json::from_value(message).unwrap())
+                .unwrap()
+        };
+        let next_request = || {
+            let cmd: serde_json::Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+            cmd["RequestID"].as_u64().unwrap()
+        };
+        for local in 32000..32003 {
+            send(json!({"Local":local, "Target":"100.64.0.0", "Service":"SSH", "Port":22}));
+        }
+        send(json!({"Closed":32000}));
+        send(json!({"Closed":32001, "Interrupted":true}));
+        send(json!({"Closed":32002, "Interrupted":true}));
+        let mut offline = peer_status(1);
+        offline.peers[0].online = false;
+        events.send(Event::Status(offline)).unwrap();
+        node.tick(&panel.profiles[0], &ctx);
+        assert!(node.running() && node.links.is_empty());
+        assert_eq!(node.interrupted.len(), 2);
+        node.reopen(0);
+        assert!(rx.try_recv().is_err());
+        events.send(Event::Status(peer_status(1))).unwrap();
+        node.tick(&panel.profiles[0], &ctx);
+        node.reopen(0);
+        node.reopen(1);
+        let first = next_request();
+        let second = next_request();
+        assert_ne!(first, second);
+        send(json!({"Error":"The selected ping route is no longer available."}));
+        send(json!({"Error":"Open failed.", "RequestID":first}));
+        node.tick(&panel.profiles[0], &ctx);
+        node.reopen(1);
+        assert!(rx.try_recv().is_err());
+        node.reopen(0);
+        let retry = next_request();
+        send(
+            json!({"Local":32003, "Target":"100.64.0.0", "Service":"SSH", "Port":22, "RequestID":second}),
+        );
+        node.tick(&panel.profiles[0], &ctx);
+        assert_eq!(node.interrupted.len(), 1);
+        node.reopen(0);
+        assert!(rx.try_recv().is_err());
+        send(
+            json!({"Local":32004, "Target":"100.64.0.0", "Service":"SSH", "Port":22, "RequestID":retry}),
+        );
+        node.tick(&panel.profiles[0], &ctx);
+        assert!(node.interrupted.is_empty());
+        assert_eq!(node.links.len(), 2);
+    }
+
+    #[test]
+    fn reviewing_an_interrupted_route_preserves_an_import_on_another_subnet() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut panel = with_peers(2);
+        panel.select("id");
+        let node = panel.nodes.get_mut("id").unwrap();
+        node.links.push(Link {
+            local: 1,
+            target: "10.0.0.8".parse().unwrap(),
+            service: "Windows".into(),
+            port: 8006,
+            request_id: None,
+        });
+        node.link_closed(1, true);
+        let edit = node.editor.as_mut().unwrap();
+        edit.book.open = true;
+        edit.book.filter = "10.0.1.0/24".into();
+        edit.book.paste = "10.0.1.8".into();
+        edit.target = "10.0.1.9".into();
+        let out = draw(&ctx, &mut panel, vec![]);
+        let out = click(&ctx, &mut panel, row_pos(&out, "Select all", 0));
+        row_pos(&out, "Save selected (1)", 0);
+        panel.nodes.get_mut("id").unwrap().reopen(0);
+        let out = draw(&ctx, &mut panel, vec![]);
+        let out = click(&ctx, &mut panel, row_pos(&out, "Cancel", 0));
+        row_pos(&out, "Save selected (1)", 0);
+        let edit = panel.nodes["id"].editor.as_ref().unwrap();
+        assert!(edit.route_confirm.is_none() && edit.book.open);
+        assert_eq!(edit.book.paste, "10.0.1.8");
+        assert_eq!(edit.book.filter, "10.0.1.0/24");
+        assert_eq!(edit.target, "10.0.1.9");
+    }
+
+    #[test]
     fn interrupted_shortcut_and_route_need_individual_reopening() {
         let ctx = Context::default();
         crate::theme::install(&ctx);
@@ -1540,12 +1681,14 @@ mod tests {
         session.events = queue;
         session.writer = Some(commands);
         let shortcut = |local| Link {
+            request_id: None,
             local,
             target: "100.64.0.0".parse().unwrap(),
             service: "SSH".into(),
             port: 2222,
         };
         let route = || Link {
+            request_id: None,
             local: 1,
             target: "10.0.0.8".parse().unwrap(),
             service: "Windows".into(),
@@ -1575,14 +1718,19 @@ mod tests {
             cmd,
             json!({
                 "op":"open", "target":"100.64.0.0", "service":"SSH", "port":2222,
-                "subnet":null, "routerID":null
+                "subnet":null, "routerID":null, "RequestID":1
             })
         );
         let node = panel.nodes.get_mut("id").unwrap();
         assert_eq!(node.interrupted.len(), 2);
         node.reopen(0);
         assert!(rx.try_recv().is_err());
-        events.send(Event::Link(shortcut(32001))).unwrap();
+        events
+            .send(Event::Link(Link {
+                request_id: Some(1),
+                ..shortcut(32001)
+            }))
+            .unwrap();
         node.tick(&panel.profiles[0], &ctx);
         assert_eq!(node.interrupted.len(), 1);
         assert_eq!(node.links[0].local, 32001);
@@ -1836,6 +1984,7 @@ mod tests {
                     ..Default::default()
                 },
                 links: vec![Link {
+                    request_id: None,
                     service: "Windows".into(),
                     local: 1,
                     target: ip,
@@ -1860,11 +2009,12 @@ mod tests {
         let mut edit = Editor {
             target: "10.2.3.4".into(),
             confirm: true,
-            route_confirm: Some((
-                "id".into(),
-                "10.2.3.4".parse().unwrap(),
-                "10.2.3.0/24".into(),
-            )),
+            route_confirm: Some(RouteReview {
+                router: "id".into(),
+                ip: "10.2.3.4".parse().unwrap(),
+                subnet: "10.2.3.0/24".into(),
+                recovered: false,
+            }),
             ..Default::default()
         };
         edit.book.filter = "10.2.3.0/24".into();
@@ -1887,11 +2037,12 @@ mod tests {
             editor: Some(Editor {
                 confirm: true,
                 target: "10.7.0.1".into(),
-                route_confirm: Some((
-                    "router".into(),
-                    "10.7.0.1".parse().unwrap(),
-                    "10.7.0.0/16".into(),
-                )),
+                route_confirm: Some(RouteReview {
+                    router: "router".into(),
+                    ip: "10.7.0.1".parse().unwrap(),
+                    subnet: "10.7.0.0/16".into(),
+                    recovered: false,
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1967,6 +2118,7 @@ mod tests {
         for error in ["older", "latest"] {
             events
                 .send(Event::Error {
+                    request_id: None,
                     error: error.into(),
                 })
                 .unwrap();

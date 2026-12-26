@@ -46,6 +46,8 @@ pub struct Status {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Link {
+    #[serde(rename = "RequestID")]
+    pub request_id: Option<u64>,
     pub service: String,
     pub local: u16,
     pub target: std::net::IpAddr,
@@ -70,6 +72,8 @@ pub enum Event {
     Link(Link),
     Closed {
         closed: u16,
+        #[serde(default)]
+        interrupted: bool,
     },
     Stopped {
         watch_stopped: bool,
@@ -84,6 +88,8 @@ pub enum Event {
         ms: f64,
     },
     Error {
+        #[serde(rename = "RequestID")]
+        request_id: Option<u64>,
         error: String,
     },
 }
@@ -256,6 +262,7 @@ impl Session {
         thread::spawn(move || {
             if let Err(error) = run(&id, rx, &tx, &ctx, &signal) {
                 let _ = tx.send(Event::Error {
+                    request_id: None,
                     error: error.into(),
                 });
             }

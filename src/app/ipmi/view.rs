@@ -45,7 +45,9 @@ impl Panel {
                 self.progress(ui);
                 return;
             }
-            self.form_view(ui, m, allowed, profiles_ready);
+            if self.form_view(ui, allowed, profiles_ready, ipmi::helper().is_some()) {
+                self.connect(m);
+            }
             return;
         }
         self.connected(ui, m, allowed)
@@ -66,8 +68,13 @@ impl Panel {
         });
     }
 
-    fn form_view(&mut self, ui: &mut Ui, m: &Arc<Monitor>, allowed: bool, profiles_ready: bool) {
-        let available = ipmi::helper().is_some();
+    fn form_view(
+        &mut self,
+        ui: &mut Ui,
+        allowed: bool,
+        profiles_ready: bool,
+        available: bool,
+    ) -> bool {
         if !available {
             banner(ui, WARNING, Problem::Missing.message())
         }
@@ -92,6 +99,8 @@ impl Panel {
                 self.select(&p)
             }
         }
+        // Even a manually entered address may have a saved controller ID.
+        let can_connect = allowed && available && (profiles_ready || self.form.shortcut.is_some());
         let mut submit = false;
         card(ui, |ui| {
             let f = &mut self.form;
@@ -187,7 +196,7 @@ impl Panel {
             ui.horizontal_wrapped(|ui| {
                 submit = Button::primary("Connect")
                     .shortcut("Ctrl ↵")
-                    .enabled(allowed && available)
+                    .enabled(can_connect)
                     .show(ui)
                     .clicked();
                 if let Some(p) = self.saved().cloned() {
@@ -215,13 +224,9 @@ impl Panel {
             ui,
             "Connect reads status. Power changes require operator access and confirmation. Server details save only after connection.",
         );
-        if available
-            && allowed
+        can_connect
             && !self.overlay()
             && (submit || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)))
-        {
-            self.connect(m);
-        }
     }
 
     fn connected(&mut self, ui: &mut Ui, m: &Arc<Monitor>, allowed: bool) {
@@ -668,5 +673,72 @@ fn events(ui: &mut Ui, data: &Reply, search: &mut String) {
     }
     if count == 0 {
         description(ui, "No event records match this filter.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_connect_waits_for_saved_identity_by_button_and_keyboard() {
+        let mut panel = Panel::default();
+        panel.form.host = "192.0.2.10".into();
+        panel.form.user = "tech".into();
+        let mut saved = panel.form.profile().unwrap();
+        saved.id = "00112233445566778899aabbccddeeff".into();
+        for ready in [false, true] {
+            let ctx = Context::default();
+            crate::theme::install(&ctx);
+            if ready {
+                panel.set_saved(Ok(vec![saved.clone()]));
+                assert_eq!(panel.connection_profile().unwrap().id, saved.id);
+            }
+            let mut render = |events| {
+                let input = egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 720.))),
+                    ..Default::default()
+                };
+                let mut submit = false;
+                let frame = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        submit |= panel.form_view(ui, true, ready, true);
+                    });
+                });
+                (submit, frame)
+            };
+            let (_, frame) = render(vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Connect" => {
+                        Some(t.pos + t.galley.size() / 2.)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                let (submit, _) = render(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+                assert_eq!(submit, ready && !pressed);
+            }
+            let (submit, _) = render(vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }]);
+            assert_eq!(submit, ready);
+        }
     }
 }

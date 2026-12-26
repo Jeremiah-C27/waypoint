@@ -22,7 +22,7 @@ impl DeviceIndex {
                 .map(|p| {
                     let routes = p.routes.join(", ");
                     DeviceText {
-                        search: format!("{}\n{}\n{routes}", p.name, p.ip).to_lowercase(),
+                        search: filter_text(&format!("{}\n{}\n{routes}", p.name, p.ip)),
                         routes: if routes.is_empty() {
                             routes
                         } else {
@@ -41,10 +41,10 @@ impl DeviceIndex {
         if search != self.query {
             self.query.clear();
             self.query.push_str(search);
-            let query = search.to_lowercase();
+            let query = filter_text(search);
             let all = query.is_empty()
-                || account.to_lowercase().contains(&query)
-                || network.to_lowercase().contains(&query);
+                || filter_text(account).contains(&query)
+                || filter_text(network).contains(&query);
             self.matches.clear();
             self.matches.extend(
                 self.fields

@@ -40,6 +40,17 @@ type command struct {
 	Port                                  uint16
 }
 
+type linkClosed struct {
+	Closed      uint16
+	Interrupted bool `json:"Interrupted,omitempty"`
+}
+
+type openResult struct {
+	*forward
+	RequestID uint64 `json:"RequestID,omitempty"`
+	Error     string `json:"Error,omitempty"`
+}
+
 func peerName(p *ipnstate.PeerStatus) string {
 	if name := strings.TrimSuffix(p.DNSName, "."); name != "" {
 		return name
@@ -316,7 +327,7 @@ func main() {
 			}
 			f.stop()
 			delete(links, key)
-			out.Encode(map[string]uint16{"Closed": key})
+			out.Encode(linkClosed{Closed: key, Interrupted: true})
 			fail("Closed access to " + f.Target + " because the peer, routing or account status changed.")
 		}
 		if watch.addr.IsValid() {
@@ -384,7 +395,7 @@ func main() {
 					return
 				}
 				if c.Op == "close_all" {
-					closeLinks(links, func(port uint16) { out.Encode(map[string]uint16{"Closed": port}) })
+					closeLinks(links, func(port uint16) { out.Encode(linkClosed{Closed: port}) })
 					continue
 				}
 				if c.Op == "close" {
@@ -392,7 +403,7 @@ func main() {
 						f.stop()
 						delete(links, c.Port)
 					}
-					out.Encode(map[string]uint16{"Closed": c.Port})
+					out.Encode(linkClosed{Closed: c.Port})
 					continue
 				}
 				if c.Op == "unwatch" || c.Op == "watch" || c.Op == "icmp" {
@@ -407,8 +418,15 @@ func main() {
 					watch = binding{}
 					continue
 				}
+				reject := func(message string) {
+					if c.Op == "open" {
+						out.Encode(openResult{RequestID: c.RequestID, Error: message})
+					} else {
+						fail(message)
+					}
+				}
 				if st.BackendState != "Running" {
-					fail("Wait for this account to connect.")
+					reject("Wait for this account to connect.")
 					continue
 				}
 				if c.Op == "inventory" {
@@ -436,7 +454,7 @@ func main() {
 					if c.Op == "watch" || c.Op == "icmp" {
 						out.Encode(map[string]any{"WatchStopped": true, "WatchID": watchID})
 					}
-					fail(e.Error())
+					reject(e.Error())
 					continue
 				}
 				if c.Op == "icmp" || c.Op == "watch" {
@@ -448,11 +466,11 @@ func main() {
 					break wait
 				}
 				if c.Op != "open" || len(links) >= 32 {
-					fail("Close an unused shortcut first.")
+					reject("Close an unused shortcut first.")
 					continue
 				}
 				if latest := current(); !path.valid(latest) {
-					fail("The selected route changed. Review the route and retry.")
+					reject("The selected route changed. Review the route and retry.")
 					break wait
 				}
 				addr := path.addr
@@ -473,23 +491,23 @@ func main() {
 				}
 				if e != nil {
 					guard.revoke()
-					fail(e.Error())
+					reject(e.Error())
 					continue
 				}
 				f.path = path
 				f.supervise(guard, linkTTL)
 				if !f.available(current()) {
 					f.stop()
-					fail("The route changed during setup. Review the route and retry.")
+					reject("The route changed during setup. Review the route and retry.")
 					break wait
 				}
 				if links[f.Local] != nil {
 					f.stop()
-					fail("Local port already used by another shortcut. Try again.")
+					reject("Local port already used by another shortcut. Try again.")
 					continue
 				}
 				links[f.Local] = f
-				out.Encode(f)
+				out.Encode(openResult{forward: f, RequestID: c.RequestID})
 			}
 		}
 	}

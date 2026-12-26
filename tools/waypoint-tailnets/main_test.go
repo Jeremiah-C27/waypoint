@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,24 @@ import (
 	"testing"
 	"time"
 )
+
+func TestLinkEvents(t *testing.T) {
+	f := &forward{Local: 32000, Port: 22, Service: "SSH", Target: "100.64.0.1"}
+	for _, tc := range []struct {
+		event any
+		want  string
+	}{
+		{linkClosed{Closed: 32000}, `{"Closed":32000}`},
+		{linkClosed{Closed: 32000, Interrupted: true}, `{"Closed":32000,"Interrupted":true}`},
+		{openResult{RequestID: 1, Error: "Open failed."}, `{"RequestID":1,"Error":"Open failed."}`},
+		{openResult{forward: f, RequestID: 2}, `{"Local":32000,"Port":22,"Service":"SSH","Target":"100.64.0.1","RequestID":2}`},
+	} {
+		data, err := json.Marshal(tc.event)
+		if err != nil || string(data) != tc.want {
+			t.Fatalf("got %s (%v), want %s", data, err, tc.want)
+		}
+	}
+}
 
 func TestScope(t *testing.T) {
 	a := netip.MustParseAddr("100.64.0.1")

@@ -36,40 +36,61 @@ impl Binding {
 pub(super) struct Interrupted {
     link: Link,
     binding: Option<Binding>,
-    pending: bool,
+    pending: Option<u64>,
+}
+
+impl Interrupted {
+    fn new(status: &Status, link: Link) -> Self {
+        Self {
+            binding: Binding::resolve(status, link.target),
+            link,
+            pending: None,
+        }
+    }
 }
 
 impl Node {
     pub(super) fn reset_reopens(&mut self) {
         for entry in &mut self.interrupted {
-            entry.pending = false;
+            entry.pending = None;
+        }
+    }
+
+    pub(super) fn reopen_failed(&mut self, request_id: u64) {
+        if let Some(entry) = self
+            .interrupted
+            .iter_mut()
+            .find(|e| e.pending == Some(request_id))
+        {
+            entry.pending = None;
+        }
+    }
+
+    pub(super) fn link_closed(&mut self, local: u16, interrupted: bool) {
+        if let Some(index) = self.links.iter().position(|link| link.local == local) {
+            let link = self.links.remove(index);
+            if interrupted {
+                self.interrupted.push(Interrupted::new(&self.status, link));
+            }
         }
     }
 
     pub(super) fn interrupt_links(&mut self) {
-        self.reset_reopens();
         for link in self.links.drain(..) {
-            self.interrupted.push(Interrupted {
-                binding: Binding::resolve(&self.status, link.target),
-                link,
-                pending: false,
-            });
+            self.interrupted.push(Interrupted::new(&self.status, link));
         }
     }
 
     pub(super) fn link_opened(&mut self, link: Link) {
         // Local ports are assigned afresh. A single acknowledgement restores
         // at most one shortcut, even when several had the same destination.
-        if let Some((index, _)) = self
-            .interrupted
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                let old = &entry.link;
-                old.target == link.target && old.service == link.service && old.port == link.port
-            })
-            .max_by_key(|(_, entry)| entry.pending)
-        {
+        if let Some(index) = self.interrupted.iter().position(|entry| {
+            let old = &entry.link;
+            entry.pending == link.request_id
+                && old.target == link.target
+                && old.service == link.service
+                && old.port == link.port
+        }) {
             self.interrupted.remove(index);
         }
         self.links.push(link);
@@ -77,7 +98,7 @@ impl Node {
 
     pub(super) fn reopen(&mut self, index: usize) {
         let entry = &self.interrupted[index];
-        if !self.running() || entry.pending {
+        if !self.running() || entry.pending.is_some() {
             return;
         }
         let link = &entry.link;
@@ -94,23 +115,56 @@ impl Node {
             // Reuse the ordinary system-wide route confirmation and its
             // router/subnet checks. Reconnecting never grants approval.
             let edit = self.editor.get_or_insert_default();
-            edit.book.dismiss();
-            edit.book.filter.clone_from(&subnet);
-            edit.target = ip.to_string();
-            edit.route_confirm = Some((path.peer, ip, subnet));
+            edit.route_confirm = Some(RouteReview {
+                router: path.peer,
+                ip,
+                subnet,
+                recovered: true,
+            });
             self.problem.clear();
         } else {
+            let request_id = self.reopen_id.wrapping_add(1).max(1);
             let command = json!({
                 "op":"open", "target":link.target, "service":link.service, "port":link.port,
+                "RequestID":request_id,
                 "subnet":path.subnet, "routerID":path.subnet.as_ref().map(|_| &path.peer),
             });
             if !self.send(command) {
                 return;
             }
-            self.interrupted[index].pending = true;
+            self.reopen_id = request_id;
+            self.interrupted[index].pending = Some(request_id);
         }
         self.expanded = true;
         self.editor.get_or_insert_default().mode = ViewMode::Routes;
+    }
+
+    pub(super) fn confirm_route(
+        &mut self,
+        ui: &mut Ui,
+        account: &str,
+        review: &RouteReview,
+    ) -> bool {
+        let RouteReview {
+            router, ip, subnet, ..
+        } = review;
+        if !self.running()
+            || hosts::binding(&self.status, *ip)
+                .is_none_or(|(route, peer)| route != subnet || &peer.router_id != router)
+        {
+            return true;
+        }
+        let warning = format!(
+            "Route {ip}/32 through {account} ({subnet}) for all programs on this PC? Requires administrator access. TCP and ping only. Other protocols to this IP will be unavailable until you remove the route."
+        );
+        banner(ui, WARNING, &warning);
+        ui.horizontal(|ui| {
+            if Button::primary("Add host route").show(ui).clicked() {
+                self.send(json!({"op":"open","service":"Windows","target":ip,"subnet":subnet,"routerID":router}));
+                return true;
+            }
+            Button::ghost("Cancel").show(ui).clicked()
+        }).inner
     }
 
     pub(super) fn recovery(&mut self, ui: &mut Ui) {
@@ -146,7 +200,7 @@ impl Node {
                     if Button::new(caption)
                         .size(Size::Small)
                         .enabled(running && (!route || cfg!(windows)))
-                        .busy(entry.pending)
+                        .busy(entry.pending.is_some())
                         .tooltip(if route {
                             "Review this host route before adding it back to Windows."
                         } else {
@@ -159,6 +213,7 @@ impl Node {
                     }
                     if Button::ghost("Dismiss")
                         .size(Size::Small)
+                        .enabled(entry.pending.is_none())
                         .show(ui)
                         .clicked()
                     {
@@ -170,7 +225,15 @@ impl Node {
         if let Some(index) = reopen {
             self.reopen(index);
         } else if let Some(index) = dismiss {
-            self.interrupted.remove(index);
+            let entry = self.interrupted.remove(index);
+            if entry.link.service == "Windows"
+                && let Some(edit) = &mut self.editor
+                && edit.route_confirm.as_ref().is_some_and(|review| {
+                    review.recovered && IpAddr::V4(review.ip) == entry.link.target
+                })
+            {
+                edit.route_confirm = None;
+            }
         }
     }
 }

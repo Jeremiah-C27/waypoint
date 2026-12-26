@@ -14,6 +14,7 @@ const FILE: &str = "ipmi-servers.json";
 const LIMIT: usize = 64;
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Shortcut {
     pub account_id: String,
     pub account: String,
@@ -32,6 +33,7 @@ impl Shortcut {
 
 struct Form {
     shortcut: Option<Shortcut>,
+    shortcut_controller_id: String,
     name: String,
     host: String,
     port: String,
@@ -46,6 +48,7 @@ impl Default for Form {
     fn default() -> Self {
         Self {
             shortcut: None,
+            shortcut_controller_id: String::new(),
             name: String::new(),
             host: String::new(),
             port: "623".into(),
@@ -235,10 +238,14 @@ impl Panel {
         if self.job.busy() || self.session.is_some() || self.dialog.is_some() {
             return false;
         }
-        self.form = Form {
-            shortcut: Some(shortcut),
-            ..Default::default()
-        };
+        if self.form.shortcut.as_ref() == Some(&shortcut) {
+            self.form.clear_secret();
+        } else {
+            self.form = Form {
+                shortcut: Some(shortcut),
+                ..Default::default()
+            };
+        }
         self.message = None;
         true
     }
@@ -332,7 +339,13 @@ impl Panel {
     }
     fn disconnect(&mut self) {
         self.cancelled.store(true, Ordering::Release);
-        self.session = None;
+        if let Some(session) = self.session.take()
+            && let Some(link) = session.shortcut
+        {
+            // Reconnect only to the controller already seen through this shortcut.
+            self.form.shortcut = Some(link);
+            self.form.shortcut_controller_id = session.summary.id;
+        }
         self.dialog = None;
         self.detail = None;
         self.message = None;
@@ -343,19 +356,25 @@ impl Panel {
         self.search.clear();
         self.attention_only = false;
     }
+    fn connection_profile(&self) -> Result<Profile, &'static str> {
+        let mut profile = self.form.profile()?;
+        if self.form.shortcut.is_some() {
+            profile.id.clone_from(&self.form.shortcut_controller_id);
+        } else if let Some(saved) = self.saved() {
+            profile.id.clone_from(&saved.id);
+        } else if self.form.save && self.servers.len() >= LIMIT {
+            return Err("Remove a saved server before adding another. The limit is 64.");
+        }
+        Ok(profile)
+    }
     fn connect(&mut self, m: &Arc<Monitor>) {
         if self.job.busy() || self.session.is_some() {
             return;
         }
-        let mut profile = match self.form.profile() {
+        let profile = match self.connection_profile() {
             Ok(p) => p,
             Err(e) => return self.warn(e),
         };
-        if let Some(saved) = self.saved() {
-            profile.id = saved.id.clone()
-        } else if self.form.save && self.servers.len() >= LIMIT {
-            return self.warn("Remove a saved server before adding another. The limit is 64.");
-        }
         let password = std::mem::take(&mut self.form.password);
         self.form.loaded = false;
         let login = match Login::new(profile, password) {
@@ -675,14 +694,18 @@ mod tests {
         reply
     }
 
-    fn connected(account: &str, remote: &str) -> Panel {
-        let mut panel = Panel::default();
-        assert!(panel.shortcut(Shortcut {
+    fn link(account: &str, remote: &str) -> Shortcut {
+        Shortcut {
             account_id: if account == "North" { "a" } else { "b" }.repeat(32),
             account: account.into(),
             remote: remote.parse().unwrap(),
             local: 41234,
-        }));
+        }
+    }
+
+    fn connected(account: &str, remote: &str) -> Panel {
+        let mut panel = Panel::default();
+        assert!(panel.shortcut(link(account, remote)));
         panel.form.user = "tech".into();
         let transport = panel.form.profile().unwrap();
         assert_eq!(transport.endpoint(), "tech@127.0.0.1:41234");
@@ -720,6 +743,32 @@ mod tests {
             let other = panel.session.as_ref().unwrap();
             assert!(!first.matches(&other.target, &other.summary, "192.0.2.10"));
         }
+    }
+
+    #[test]
+    fn disconnect_keeps_the_shortcut_and_controller_id_only_while_the_link_exists() {
+        let mut panel = connected("North", "192.0.2.10:1623");
+        let session = panel.session.as_ref().unwrap();
+        let controller = session.summary.id.clone();
+        let label = session.label();
+        panel.disconnect();
+        assert_eq!(panel.form.shortcut.as_ref().unwrap().label(), label);
+        assert!(panel.form.password.is_empty());
+        assert!(panel.saved().is_none());
+        let profile = panel.connection_profile().unwrap();
+        assert_eq!(profile.endpoint(), "tech@127.0.0.1:41234");
+        assert_eq!(profile.id, controller);
+        assert!(panel.shortcut(link("North", "192.0.2.10:1623")));
+        assert_eq!(panel.connection_profile().unwrap().id, controller);
+
+        let ctx = Context::default();
+        let m = Monitor::without_workers(ctx.clone());
+        panel.tick(&ctx, &m, &tailnets::Panel::default(), true);
+        assert!(panel.form.shortcut.is_none());
+        assert!(panel.connection_profile().is_err());
+        assert!(panel.shortcut(link("South", "192.0.2.10:1623")));
+        panel.form.user = "tech".into();
+        assert!(panel.connection_profile().unwrap().id.is_empty());
     }
 
     #[test]
