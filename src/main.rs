@@ -31,9 +31,13 @@ fn main() -> eframe::Result<()> {
     let Some(launch) = handoff::begin(hidden, flag("--prepare-update")) else {
         return Ok(());
     };
+    #[cfg(windows)]
+    let events = app::NativeEvents::default();
     eframe::run_native(
         "Waypoint",
         eframe::NativeOptions {
+            #[cfg(windows)]
+            event_loop_builder: Some(events.clone().hook()),
             viewport: ViewportBuilder::default()
                 .with_title("Waypoint")
                 .with_app_id("waypoint")
@@ -51,6 +55,8 @@ fn main() -> eframe::Result<()> {
             let app = app::Desktop::new(cc, dev_vault, hidden);
             #[cfg(windows)]
             drop(launch);
+            #[cfg(windows)]
+            let app = events.attach(app, cc.egui_ctx.clone());
             Ok(Box::new(app))
         }),
     )

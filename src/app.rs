@@ -6,6 +6,10 @@ mod history;
 mod input;
 mod intersite;
 mod inventory;
+#[cfg(windows)]
+mod native_events;
+#[cfg(windows)]
+pub(crate) use native_events::NativeEvents;
 mod ipmi;
 pub(crate) mod lock;
 mod routes;
@@ -589,14 +593,13 @@ impl Desktop {
                 Cmd::DisconnectAll,
             );
         }
-        if can_change_vpns && v.last_undo.is_some() {
-            action(
-                Icon::Undo,
-                "Undo last VPN change",
-                "",
-                Some("Ctrl Z"),
-                Cmd::Undo,
-            );
+        if can_change_vpns && let Some(undo) = &v.last_undo {
+            let (title, subtitle) = if undo.recovery {
+                ("Retry recovery", "Finish undoing the last VPN change")
+            } else {
+                ("Undo last VPN change", "")
+            };
+            action(Icon::Undo, title, subtitle, Some("Ctrl Z"), Cmd::Undo);
         }
         if let Some(Probe::Ok(ip)) = v.checks.as_ref().and_then(|c| c.public_ip.clone()) {
             action(
@@ -3319,13 +3322,17 @@ impl Desktop {
                                         .selectable(false),
                                 );
                                 if let Some(u) = &t.undo
-                                    && Button::ghost("Undo")
-                                        .icon(Icon::Undo)
-                                        .size(Size::Small)
-                                        .enabled(v.vpn_ready())
-                                        .shortcut("Ctrl Z")
-                                        .show(ui)
-                                        .clicked()
+                                    && Button::ghost(if u.recovery {
+                                        "Retry recovery"
+                                    } else {
+                                        "Undo"
+                                    })
+                                    .icon(Icon::Undo)
+                                    .size(Size::Small)
+                                    .enabled(v.vpn_ready())
+                                    .shortcut("Ctrl Z")
+                                    .show(ui)
+                                    .clicked()
                                 {
                                     self.m.op(Op::Undo(u.clone()));
                                     self.m.dismiss(t.id);

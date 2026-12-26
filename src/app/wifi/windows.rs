@@ -1,57 +1,17 @@
 use super::{Radio, rate};
+use crate::network::windows_wifi;
 
 #[cfg(windows)]
 pub(super) fn read() -> Result<Radio, &'static str> {
-    use std::{
-        os::windows::process::CommandExt,
-        path::PathBuf,
-        process::{Command, Stdio},
-    };
-    let path =
-        PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows system folder unavailable.")?)
-            .join(r"System32\netsh.exe");
-    let out = Command::new(path)
-        .args(["wlan", "show", "interfaces"])
-        .creation_flags(0x08000000)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .and_then(|child| crate::network::windows::output(child, 3))
-        .map_err(|_| "Windows wireless status is unavailable.")?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    if text.contains("location permission") || text.contains("Access is denied") {
-        return Err(
-            "Windows denied wireless details. Check Privacy & security → Location in Windows Settings.",
-        );
-    }
-    if !out.status.success() {
-        return Err(
-            "Windows could not read wireless status. Check WLAN AutoConfig and location access.",
-        );
-    }
+    let text = windows_wifi::interfaces()?;
     parse(&text).ok_or("No connected adapter could be read. Check Wi-Fi and location access. Localized netsh output may be unsupported.")
 }
 
 fn parse(text: &str) -> Option<Radio> {
     let mut r = Radio::default();
-    let mut connected = false;
-    for line in text.lines() {
-        let Some((k, v)) = line.trim().split_once(':') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim() {
-            "Name" => {
-                if connected {
-                    break;
-                }
-                r = Radio {
-                    adapter: v.into(),
-                    ..Radio::default()
-                };
-            }
-            "State" => connected = v.eq_ignore_ascii_case("connected"),
+    for (k, v) in windows_wifi::connected(text, None)? {
+        match k {
+            "Name" => r.adapter = v.into(),
             "SSID" => r.ssid = v.into(),
             "AP BSSID" | "BSSID" => r.bssid = v.into(),
             "Band" => r.band = v.into(),
@@ -71,7 +31,7 @@ fn parse(text: &str) -> Option<Radio> {
             _ => {}
         }
     }
-    (connected && (r.dbm.is_some() || r.quality.is_some())).then_some(r)
+    (r.dbm.is_some() || r.quality.is_some()).then_some(r)
 }
 
 #[cfg(test)]

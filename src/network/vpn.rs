@@ -69,6 +69,10 @@ impl Undo {
                 .iter()
                 .all(|id| sites.iter().any(|row| &row.uuid == id))
     }
+
+    pub(crate) fn expects_inactive(&self, uuid: &str) -> bool {
+        !self.expected.contains(uuid)
+    }
 }
 
 trait Backend {
@@ -173,28 +177,35 @@ fn run(backend: &mut impl Backend, op: Op) -> (Outcome, Option<Undo>) {
         Err(Failure::Unknown(e)) => fail(e),
         Err(Failure::Confirmed(mut e)) => {
             let restore = if matches!(op, Op::Undo(_)) {
+                // A late command error can follow a verified restoration.
+                if current == desired {
+                    return (Outcome::Done(message), None);
+                }
                 desired
             } else {
+                if current == before {
+                    return fail(e);
+                }
                 before
             };
-            if current == restore {
-                return fail(e);
-            }
             if matches!(op, Op::Switch(_)) {
                 match apply(backend, &sites, &mut current, &restore) {
-                    Ok(()) => return fail(format!("{e} Previous VPNs restored.")),
                     Err(Failure::Unknown(why)) => {
                         return fail(format!("{e} Recovery stopped. {why}"));
                     }
-                    Err(Failure::Confirmed(why)) => e = format!("{e} Recovery failed. {why}"),
+                    Err(Failure::Confirmed(why)) if current != restore => {
+                        e = format!("{e} Recovery failed. {why}");
+                    }
+                    _ => return fail(format!("{e} Previous VPNs restored.")),
                 }
             }
-            let undo = (current != restore).then_some(Undo {
+            e.push_str(" Some changes remain.");
+            let undo = Undo {
                 expected: current,
                 restore,
                 recovery: true,
-            });
-            (Outcome::Failed(e), undo)
+            };
+            (Outcome::Failed(e), Some(undo))
         }
     }
 }

@@ -401,6 +401,48 @@ fn ping_without_replies_or_output() {
 }
 
 #[test]
+fn local_send_errors_override_ping_packet_counts() {
+    let summary = "4 packets transmitted, 0 received, +4 errors, 100% packet loss\n";
+    for error in [
+        "ping: sendmsg: Operation not permitted",
+        "ping: sendto: Network is unreachable",
+        "ping6: sendto failed: Permission denied",
+        "ping: local error: message too long, mtu=1280",
+    ] {
+        let errors = format!("{error}\n").repeat(4);
+        assert_eq!(parse_ping(summary, &errors), Probe::Failed(error.into()));
+        assert_eq!(
+            parse_ping(&format!("{errors}{summary}"), ""),
+            Probe::Failed(error.into())
+        );
+    }
+    let unreachable = format!("From 192.0.2.1 icmp_seq=1 Destination Host Unreachable\n{summary}");
+    assert_eq!(parse_ping(&unreachable, ""), Probe::Ok(Ping::NO_REPLIES));
+}
+
+#[test]
+fn windows_local_errors_and_timeouts_have_the_same_packet_counts() {
+    let summary = "Packets: Sent = 4, Received = 0, Lost = 4 (100% loss),";
+    for error in [
+        "PING: transmit failed. General failure.",
+        "PING: transmit failed. Error code 1231.",
+        "PING: Fehler bei der Übertragung. Allgemeiner Fehler.",
+        "General failure.",
+    ] {
+        let errors = format!("{error}\r\n").repeat(4);
+        assert_eq!(
+            parse_windows_ping(&format!("{errors}{summary}")),
+            Probe::Failed(error.into())
+        );
+    }
+    let timeouts = "Request timed out.\r\n".repeat(4);
+    assert_eq!(
+        parse_windows_ping(&format!("{timeouts}{summary}")),
+        Probe::Ok(Ping::NO_REPLIES)
+    );
+}
+
+#[test]
 fn does_not_count_unreachable_or_summary_as_echo_replies() {
     let Probe::Ok(p) = parse_windows_ping(
         "Reply from 192.0.2.1: bytes=32 time<1ms TTL=128\r\nAntwort von 192.0.2.1: Bytes=32 Zeit=3ms TTL=128\r\nRequest timed out.\r\nReply from 192.0.2.2: Destination host unreachable.\r\nMinimum = 0ms, Maximum = 3ms, Average = 1ms",

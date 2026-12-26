@@ -1,5 +1,7 @@
 pub mod switch;
 mod tailscale;
+#[cfg(any(windows, test))]
+mod windows_wifi;
 use crate::{
     config::Settings,
     network::{
@@ -70,6 +72,8 @@ pub enum SettingsError {
 pub struct State {
     pub link: Link,
     last_ssid: Option<String>,
+    #[cfg(any(windows, test))]
+    wifi_poll: windows_wifi::Poll,
     loss_notified: bool,
     pub traffic: Traffic,
     pub dashboard_visible: bool,
@@ -106,7 +110,8 @@ pub struct State {
     pub vpn_outcome: Option<String>,
     pub quitting: bool,
     next_toast: u64,
-    expected: HashSet<String>,
+    requested_down: HashSet<String>,
+    confirmed_down: HashSet<String>,
 }
 
 impl State {
@@ -157,9 +162,20 @@ impl State {
         }
     }
 
+    // A partial recovery may have brought some requested disconnects back up.
+    // Only carry verified removals into the next successful inventory read.
+    fn confirm_disconnects(&mut self, tone: Tone, undo: Option<&Undo>) {
+        self.confirmed_down = std::mem::take(&mut self.requested_down);
+        if tone == Tone::Error {
+            self.confirmed_down
+                .retain(|id| undo.is_some_and(|u| u.expects_inactive(id)));
+        }
+    }
+
     // Reconcile the two active sets, including profiles removed entirely
     // between refreshes. Inactive profiles never need a per-row lookup.
     fn reconcile_active(&mut self, rows: &[Site], dropped: &mut Vec<String>) -> bool {
+        let confirmed_down = std::mem::take(&mut self.confirmed_down);
         let previous = network::vpn::active(&self.sites);
         let current = network::vpn::active(rows);
         if previous == current {
@@ -171,7 +187,10 @@ impl State {
             self.since.insert(uuid.clone(), now);
         }
         for site in self.sites.iter().filter(|site| site.active) {
-            if !current.contains(&site.uuid) && !self.expected.remove(&site.uuid) {
+            if !current.contains(&site.uuid)
+                && !self.requested_down.remove(&site.uuid)
+                && !confirmed_down.contains(&site.uuid)
+            {
                 dropped.push(site.name.clone());
             }
         }
@@ -184,8 +203,7 @@ impl State {
         if ssid.is_empty() || self.last_ssid.as_deref() == Some(ssid) {
             return false;
         }
-        self.last_ssid = Some(ssid.to_owned());
-        true
+        self.last_ssid.replace(ssid.to_owned()).is_some()
     }
 
     fn update_link(&mut self, link: Link) -> bool {
@@ -195,6 +213,8 @@ impl State {
         if changed_adapter {
             self.traffic = Traffic::dashboard();
             self.last_ssid = None;
+            #[cfg(any(windows, test))]
+            self.wifi_poll.reset();
         }
         let ssid_changed = link
             .wifi
@@ -291,7 +311,7 @@ impl Drop for NetworkChange {
     fn drop(&mut self) {
         let mut s = self.monitor.lock();
         s.busy.clear();
-        s.expected.clear();
+        s.requested_down.clear();
         s.changing = false;
         s.routes_changing = false;
         if self.routes {
@@ -356,6 +376,16 @@ impl Monitor {
             if routes {
                 s.clear_undo(false);
             }
+            if let Op::Connect(u) | Op::Disconnect(u) | Op::Switch(u) = op {
+                s.failures.remove(u);
+            }
+            s.busy = match op {
+                Op::Connect(u) | Op::Disconnect(u) | Op::Autoconnect(u, _) => {
+                    HashSet::from([u.clone()])
+                }
+                Op::Import(_) => HashSet::from(["import".into()]),
+                _ => s.sites.iter().map(|s| s.uuid.clone()).collect(),
+            };
         }
         s.vpn_outcome = None;
         s.changing = true;
@@ -363,10 +393,14 @@ impl Monitor {
         if routes {
             s.invalidate_checks();
         }
-        Some(NetworkChange {
+        drop(s);
+        let permit = NetworkChange {
             monitor: self.clone(),
             routes,
-        })
+        };
+        self.changed();
+        self.publish();
+        Some(permit)
     }
 
     #[cfg(test)]
@@ -379,6 +413,8 @@ impl Monitor {
             state: Mutex::new(State {
                 link: Link::default(),
                 last_ssid: None,
+                #[cfg(any(windows, test))]
+                wifi_poll: windows_wifi::Poll::default(),
                 loss_notified: false,
                 traffic: Traffic::dashboard(),
                 dashboard_visible: true,
@@ -414,7 +450,8 @@ impl Monitor {
                 vpn_outcome: None,
                 quitting: false,
                 next_toast: 0,
-                expected: HashSet::new(),
+                requested_down: HashSet::new(),
+                confirmed_down: HashSet::new(),
             }),
             wake: Mutex::new(Wake {
                 profiles: true,
@@ -481,18 +518,16 @@ impl Monitor {
         self.poke(false, true);
     }
 
-    // Windows route snapshots omit the SSID. Use a fresh reading from the
-    // Wi-Fi screen for the active adapter without starting extra radio jobs.
+    // Fresh readings on the Wi-Fi screen also defer the next background read.
     #[cfg(any(windows, test))]
     pub fn observe_wifi(&self, adapter: &str, ssid: &str) -> bool {
         let mut s = self.lock();
         if s.link.kind != network::LinkKind::Wifi
             || s.link.device != adapter
-            || !s.observe_ssid(ssid)
+            || !s.record_wifi(ssid, Instant::now())
         {
             return false;
         }
-        s.invalidate_checks();
         drop(s);
         self.changed();
         self.publish();
@@ -681,6 +716,14 @@ impl Monitor {
                         last_checks = None;
                     }
                 }
+            }
+            #[cfg(windows)]
+            if self
+                .lock()
+                .poll_wifi(now, network::windows_wifi::current_ssid)
+            {
+                link_changed = true;
+                last_checks = None;
             }
             if !cfg!(windows)
                 && (want_profiles
@@ -890,20 +933,6 @@ impl Monitor {
         let Some(permit) = self.begin_checked_change(routes, Some(&op)) else {
             return false;
         };
-        {
-            let mut s = self.lock();
-            if let Op::Connect(u) | Op::Disconnect(u) | Op::Switch(u) = &op {
-                s.failures.remove(u);
-            }
-            s.busy = match &op {
-                Op::Connect(u) | Op::Disconnect(u) | Op::Autoconnect(u, _) => {
-                    HashSet::from([u.clone()])
-                }
-                Op::Import(_) => HashSet::from(["import".into()]),
-                _ => s.sites.iter().map(|s| s.uuid.clone()).collect(),
-            };
-        }
-        self.changed();
         let me = self.clone();
         let attempted = match &op {
             Op::Connect(u) | Op::Switch(u) => Some(u.clone()),
@@ -913,6 +942,9 @@ impl Monitor {
         std::thread::spawn(move || {
             let (text, tone, undo) = me.execute(op);
             let _serial = me.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+            if routes {
+                me.lock().confirm_disconnects(tone, undo.as_ref());
+            }
             me.refresh_profiles_serialized();
             {
                 let mut s = me.lock();
@@ -935,7 +967,7 @@ impl Monitor {
 
     fn execute(&self, op: Op) -> (String, Tone, Option<Undo>) {
         let (outcome, undo) = network::vpn::execute(op, |uuid| {
-            self.lock().expected.insert(uuid.to_owned());
+            self.lock().requested_down.insert(uuid.to_owned());
         });
         let tone = match outcome {
             Outcome::Done(_) => Tone::Success,

@@ -143,11 +143,12 @@ fn wifi_switch_invalidates_checks_even_with_identical_addresses() {
     };
     let mut s = m.lock();
     s.settings.interval = Interval::Manual;
-    assert!(s.update_link(wifi("Office", -54)));
+    assert!(s.update_link(wifi("", -54)));
     let revision = s.revision;
     s.verdict = Some(Verdict::Online);
     s.checks = Some(successful_checks());
     s.checking = true;
+    assert!(!s.update_link(wifi("Office", -54)));
     assert!(!s.update_link(wifi("Office", -62)));
     assert!(!s.update_link(wifi("", -54)));
     assert_eq!(s.revision, revision);
@@ -172,14 +173,17 @@ fn separate_radio_readings_only_refresh_the_active_wifi_adapter() {
         device: "Wi-Fi".into(),
         ..Link::default()
     });
-    assert!(!m.observe_wifi("USB Wi-Fi", "Other"));
-    assert!(m.observe_wifi("Wi-Fi", "Office"));
     let revision = m.lock().revision;
+    m.wake.lock().unwrap().checks = false;
+    assert!(!m.observe_wifi("USB Wi-Fi", "Other"));
+    assert!(!m.observe_wifi("Wi-Fi", "Office"));
     assert!(!m.observe_wifi("Wi-Fi", ""));
     assert!(!m.observe_wifi("Wi-Fi", "Office"));
     assert_eq!(m.lock().revision, revision);
+    assert!(!m.wake.lock().unwrap().checks);
     assert!(m.observe_wifi("Wi-Fi", "Guest"));
     assert_ne!(m.lock().revision, revision);
+    assert!(m.wake.lock().unwrap().checks);
 }
 
 #[test]
@@ -573,28 +577,72 @@ fn background_sampler_keeps_high_resolution_on_loopback() {
     assert!(m.lock().traffic.series().len() >= 5);
 }
 
-#[test]
-fn removed_profiles_clear_timers_and_only_notify_unexpected_losses() {
-    let monitor = Monitor::new(Context::default(), Settings::default());
-    let mut s = monitor.lock();
-    let site = |uuid: &str| Site {
+fn active_site(uuid: &str) -> Site {
+    Site {
         uuid: uuid.into(),
         name: uuid.into(),
         kind: network::VpnKind::Vpn,
         active: true,
         autoconnect: false,
         device: None,
-    };
-    s.sites = vec![site(A), site(B)];
-    s.expected.insert(B.into());
+    }
+}
+
+#[test]
+fn removed_profiles_clear_timers_and_only_notify_unexpected_losses() {
+    let monitor = Monitor::new(Context::default(), Settings::default());
+    let mut s = monitor.lock();
+    s.sites = vec![active_site(A), active_site(B)];
+    s.requested_down.insert(B.into());
     s.since.insert(A.into(), Instant::now());
     s.since.insert(B.into(), Instant::now());
     let mut dropped = Vec::new();
-    assert!(s.reconcile_active(&[site(C)], &mut dropped));
+    assert!(s.reconcile_active(&[active_site(C)], &mut dropped));
     assert_eq!(dropped, [A]);
-    assert!(s.expected.is_empty());
+    assert!(s.requested_down.is_empty());
     assert_eq!(s.since.len(), 1);
     assert!(s.since.contains_key(C));
+}
+
+#[test]
+fn confirmed_disconnect_survives_a_failed_refresh_for_one_good_read_only() {
+    for reconnected in [false, true] {
+        let monitor = Monitor::without_workers(Context::default());
+        {
+            let mut s = monitor.lock();
+            s.inventory = Inventory::Ready;
+            s.sites = vec![active_site(A), active_site(B)];
+        }
+        let permit = monitor
+            .begin_checked_change(true, Some(&Op::Disconnect(A.into())))
+            .unwrap();
+        {
+            let mut s = monitor.lock();
+            s.requested_down.insert(A.into());
+            s.confirm_disconnects(Tone::Success, None);
+            s.inventory = Inventory::Stale(NmError::NotInstalled);
+        }
+        drop(permit);
+        let mut s = monitor.lock();
+        let mut dropped = Vec::new();
+        if reconnected {
+            assert!(!s.reconcile_active(&[active_site(A), active_site(B)], &mut dropped));
+        }
+        assert!(s.reconcile_active(&[], &mut dropped));
+        assert_eq!(dropped, if reconnected { vec![A, B] } else { vec![B] });
+    }
+}
+
+#[test]
+fn failed_disconnect_does_not_mask_a_later_loss() {
+    let monitor = Monitor::without_workers(Context::default());
+    let mut s = monitor.lock();
+    s.sites = vec![active_site(A)];
+    s.requested_down.insert(A.into());
+    s.confirm_disconnects(Tone::Error, None);
+    let mut dropped = Vec::new();
+    assert!(s.reconcile_active(&[], &mut dropped));
+    assert_eq!(dropped, [A]);
 }
 
 #[test]

@@ -93,13 +93,69 @@ fn failed_recovery_can_be_retried_without_replaying_a_completed_step() {
     nm.fail(B, true);
     let (result, undo) = run(&mut nm, Op::Switch(C.into()));
     assert!(result.message().contains("Recovery failed"));
-    assert!(undo.as_ref().unwrap().recovery);
+    let undo = undo.unwrap();
+    assert!(undo.recovery);
+    assert!(!undo.expects_inactive(A));
+    assert!(undo.expects_inactive(B));
     assert_eq!(nm.active, Fake::with(&[A]).active);
     nm.actions.clear();
-    let (result, again) = run(&mut nm, Op::Undo(undo.unwrap()));
+    let (result, again) = run(&mut nm, Op::Undo(undo));
     assert!(matches!(result, Outcome::Done(_)));
     assert!(again.is_none());
     assert_eq!(nm.actions, [(B.into(), true)]);
+}
+
+#[test]
+fn partial_undo_warns_and_retries_only_the_missing_vpn() {
+    let mut nm = Fake::with(&[A, B]);
+    let (_, undo) = run(&mut nm, Op::Switch(C.into()));
+    nm.fail(B, true);
+    let (result, retry) = run(&mut nm, Op::Undo(undo.unwrap()));
+    assert!(matches!(result, Outcome::Failed(_)));
+    assert!(result.message().contains("Some changes remain"));
+    let retry = retry.unwrap();
+    assert!(retry.recovery);
+    assert_eq!(nm.active, Fake::with(&[A]).active);
+    nm.actions.clear();
+    let (result, again) = run(&mut nm, Op::Undo(retry));
+    assert!(matches!(result, Outcome::Done(_)));
+    assert!(again.is_none());
+    assert_eq!(nm.actions, [(B.into(), true)]);
+    assert_eq!(nm.active, Fake::with(&[A, B]).active);
+}
+
+#[test]
+fn verified_undo_succeeds_despite_a_late_command_error() {
+    for reconnect in [false, true] {
+        let mut nm = Fake::default();
+        let change = if reconnect {
+            nm.active.insert(A.into());
+            Op::Disconnect(A.into())
+        } else {
+            Op::Connect(A.into())
+        };
+        let before = nm.active.clone();
+        let (_, undo) = run(&mut nm, change);
+        nm.fail(A, reconnect);
+        nm.change_on_error = true;
+        let (result, retry) = run(&mut nm, Op::Undo(undo.unwrap()));
+        assert_eq!(nm.active, before);
+        assert_eq!(result, Outcome::Done("Restored previous VPNs".into()));
+        assert!(retry.is_none());
+    }
+}
+
+#[test]
+fn failed_switch_reports_verified_recovery_after_a_late_reconnect_error() {
+    let mut nm = Fake::with(&[A]);
+    nm.fail(C, true);
+    nm.fail(A, true);
+    nm.change_on_error = true;
+    let (result, retry) = run(&mut nm, Op::Switch(C.into()));
+    assert!(matches!(result, Outcome::Failed(_)));
+    assert!(result.message().contains("Previous VPNs restored"));
+    assert_eq!(nm.active, Fake::with(&[A]).active);
+    assert!(retry.is_none());
 }
 
 #[test]

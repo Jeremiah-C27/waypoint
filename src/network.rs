@@ -12,6 +12,8 @@ pub mod vpn;
 pub mod windows;
 #[cfg(any(windows, test))]
 pub mod windows_teaming;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_wifi;
 #[cfg(windows)]
 pub(crate) use windows::counters;
 #[cfg(windows)]
@@ -986,6 +988,21 @@ fn reply_jitter(replies: &[f32]) -> Option<f32> {
 
 #[cfg(any(test, not(windows)))]
 fn parse_ping(stdout: &str, stderr: &str) -> Probe<Ping> {
+    // Some ping implementations count attempts the kernel rejected as sent.
+    // A summary's "+N errors" alone can also mean an ICMP unreachable reply.
+    for line in stderr.lines().chain(stdout.lines()).map(str::trim) {
+        let detail = line
+            .strip_prefix("ping:")
+            .or_else(|| line.strip_prefix("ping6:"))
+            .unwrap_or(line)
+            .trim_start();
+        if ["sendmsg", "sendto", "socket:", "connect:", "local error:"]
+            .into_iter()
+            .any(|prefix| detail.starts_with(prefix))
+        {
+            return Probe::Failed(line.to_owned());
+        }
+    }
     let Some(summary) = stdout.lines().find(|l| l.contains("transmitted")) else {
         return Probe::Failed(first_line(stderr).unwrap_or("Ping unavailable").to_owned());
     };
@@ -1044,7 +1061,16 @@ fn parse_windows_ping(stdout: &str) -> Probe<Ping> {
     // Extract individual times instead of the localized summary. A reply
     // carries one duration. The min/avg/max summary carries three.
     let mut replies = Vec::new();
-    for line in stdout.lines() {
+    for line in stdout.lines().map(str::trim) {
+        // ping.exe prints a packet summary even when transmission failed.
+        // The diagnostic following the PING prefix can be localized.
+        if line
+            .split_once(':')
+            .is_some_and(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("PING"))
+            || line.eq_ignore_ascii_case("General failure.")
+        {
+            return Probe::Failed(line.to_owned());
+        }
         if line.matches("ms").count() != 1 {
             continue;
         }
@@ -1064,7 +1090,7 @@ fn parse_windows_ping(stdout: &str) -> Probe<Ping> {
     }
     if replies.is_empty() {
         // Only a completed summary reporting four sent, zero received and
-        // four lost confirms total loss. An unavailable ping has no summary.
+        // four lost confirms total loss after excluding local failures.
         let lost_all = stdout.lines().any(|line| {
             line.split('=')
                 .skip(1)

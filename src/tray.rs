@@ -394,3 +394,32 @@ pub fn start(ctx: Context, monitor: &Arc<Monitor>) -> bool {
     monitor.publish();
     true
 }
+
+#[test]
+fn route_changes_publish_disabled_vpn_actions_and_clear_the_old_verdict_immediately() {
+    let monitor = Monitor::without_workers(Context::default());
+    {
+        let mut s = monitor.lock();
+        s.inventory = Inventory::Ready;
+        s.verdict = Some(Verdict::Online);
+        s.sites.push(crate::network::Site {
+            uuid: "a".into(),
+            name: "Office".into(),
+            kind: crate::network::VpnKind::Vpn,
+            active: true,
+            autoconnect: false,
+            device: None,
+        });
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    *monitor.on_change.lock().unwrap() = Some(Box::new(move |m| {
+        tx.send(Snapshot::of(&m.lock())).unwrap();
+    }));
+    let change = monitor.begin_change(true).unwrap();
+    let busy = rx.try_recv().unwrap();
+    assert!(busy.changing && busy.sites[0].3);
+    assert!(busy.status.starts_with("Checking"));
+    drop(change);
+    let ready = rx.try_recv().unwrap();
+    assert!(!ready.changing && !ready.sites[0].3);
+}
