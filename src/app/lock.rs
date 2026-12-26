@@ -226,50 +226,47 @@ impl Panel {
     }
 
     pub(super) fn settings(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.set_min_height(44.);
-            crate::widgets::row_text(ui, |ui| {
-                crate::widgets::label(
-                    ui,
-                    crate::widgets::text("App lock", 13., Weight::Medium, TEXT),
-                );
-                crate::widgets::label(
-                    ui,
-                    crate::widgets::text(
-                        "Locks at startup and after inactivity. Tunnels stay active.",
-                        12.,
-                        Weight::Regular,
-                        TEXT_3,
-                    ),
-                )
-                .on_hover_text(
-                    "The tray only offers Open and Quit. Requires the Waypoint polkit policy and a desktop authentication agent.",
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let options: Vec<_> = CHOICES.iter().map(|&m| (m, interval(m))).collect();
+        let picker_width = options
+            .iter()
+            .map(|(_, name)| widgets::select_width(ui, name))
+            .fold(0.0_f32, f32::max);
+        let verify = Button::new("Verify and save")
+            .size(Size::Small)
+            .busy(self.verification.busy());
+        let lock = Button::new("Lock now").size(Size::Small);
+        let gap = ui.spacing().item_spacing.x;
+        let mut width = picker_width + gap + verify.width(ui);
+        if self.enabled() {
+            width += gap + lock.width(ui);
+        }
+        widgets::setting_controls(
+            ui,
+            width,
+            |ui| {
+                label(ui, text("App lock", 13., Weight::Medium, TEXT));
+                let detail = "Locks at startup and after inactivity. Tunnels stay active.";
+                ui.add(egui::Label::new(text(detail, 12., Weight::Regular, TEXT_3)).wrap())
+                    .on_hover_text(if cfg!(windows) {
+                        "The tray only offers Open and Quit. Requires Windows Hello."
+                    } else {
+                        "The tray only offers Open and Quit. Requires the Waypoint polkit policy and a desktop authentication agent."
+                    });
+            },
+            |ui| {
                 ui.add_enabled_ui(!self.verification.busy(), |ui| {
-                    let options: Vec<(u8, String)> =
-                        CHOICES.iter().map(|&m| (m, interval(m).to_owned())).collect();
-                    crate::widgets::select(ui, "lock-minutes", &mut self.choice, &options);
+                    widgets::select(ui, "lock-minutes", &mut self.choice, &options);
                 });
-                if self.choice != self.minutes
-                    && Button::new("Verify and save")
-                        .size(Size::Small)
-                        .busy(self.verification.busy())
-                        .show(ui)
-                        .clicked()
-                {
+                if self.choice != self.minutes && verify.show(ui).clicked() {
                     self.verify(Action::Set(self.choice));
                     ui.ctx().request_repaint();
-            }
-                if self.enabled()
-                    && Button::new("Lock now").size(Size::Small).show(ui).clicked()
-                {
+                }
+                if self.enabled() && lock.show(ui).clicked() {
                     self.lock();
                     ui.ctx().request_repaint();
                 }
-            });
-        });
+            },
+        );
         if let Some(error) = self.error {
             banner(ui, WARNING, error);
         }
@@ -287,6 +284,33 @@ fn interval(minutes: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_lock_settings_fit_before_and_after_a_change() {
+        let mut panel = Panel {
+            file: None,
+            minutes: 0,
+            choice: 0,
+            locked: false,
+            activity: Activity::now(),
+            verification: Job::default(),
+            error: None,
+        };
+        let hint = "Locks at startup";
+        widgets::check_setting_layout(|ui| panel.settings(ui), hint, &["Off"]);
+        panel.choice = 15;
+        widgets::check_setting_layout(
+            |ui| panel.settings(ui),
+            hint,
+            &["15 minutes", "Verify and save"],
+        );
+        panel.minutes = 5;
+        widgets::check_setting_layout(
+            |ui| panel.settings(ui),
+            hint,
+            &["15 minutes", "Verify and save", "Lock now"],
+        );
+    }
 
     #[test]
     fn lock_policy_round_trip_and_malformed_input() {

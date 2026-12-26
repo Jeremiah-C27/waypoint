@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow,
     Stroke, Visuals, style::WidgetVisuals,
 };
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
@@ -37,11 +37,12 @@ pub const TEXT_3: Color32 = rgb(138, 138, 148);
 pub const TEXT_DISABLED: Color32 = rgb(88, 88, 98);
 
 pub const ACCENT: Color32 = from_rgb(crate::icon::ACCENT);
-pub const ACCENT_HOVER: Color32 = rgb(124, 120, 234);
-pub const ACCENT_PRESSED: Color32 = rgb(97, 93, 208);
+pub const PRIMARY: Color32 = rgb(97, 93, 208);
+pub const PRIMARY_HOVER: Color32 = rgb(105, 101, 220);
+pub const PRIMARY_PRESSED: Color32 = rgb(93, 88, 201);
 pub const ACCENT_TEXT: Color32 = rgb(176, 173, 255);
 pub const ACCENT_SUBTLE: Color32 = Color32::from_rgba_premultiplied(15, 15, 31, 36);
-pub const FOCUS: Color32 = Color32::from_rgba_premultiplied(60, 58, 123, 140);
+pub const FOCUS: Color32 = rgb(138, 135, 242);
 
 pub const SUCCESS: Color32 = from_rgb(crate::icon::ONLINE);
 pub const WARNING: Color32 = from_rgb(crate::icon::DEGRADED);
@@ -101,6 +102,17 @@ mod tests {
         for surface in [APP, SURFACE, RAISED, ELEVATED, INPUT] {
             assert!(contrast(TEXT_3, surface) >= 4.5);
             assert!(contrast(BORDER_STRONG, surface) >= 3.);
+            assert!(contrast(FOCUS, surface) >= 3.);
+        }
+    }
+
+    #[test]
+    fn primary_buttons_stay_readable_in_every_state() {
+        for fill in [PRIMARY, PRIMARY_HOVER, PRIMARY_PRESSED] {
+            assert!(contrast(Color32::WHITE, fill) >= 4.5);
+            for surface in [APP, SURFACE, RAISED, ELEVATED, INPUT] {
+                assert!(contrast(fill, surface) >= 3.);
+            }
         }
     }
 }
@@ -132,6 +144,85 @@ pub fn tint(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_premultiplied(m(c.r()), m(c.g()), m(c.b()), alpha)
 }
 
+#[cfg(windows)]
+fn cjk_paths() -> impl Iterator<Item = PathBuf> {
+    let system = std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join("Fonts"));
+    let local = directories::BaseDirs::new()
+        .map(|dirs| dirs.data_local_dir().join("Microsoft/Windows/Fonts"));
+    [system, local].into_iter().flatten().flat_map(|root| {
+        [
+            "YuGothM.ttc",
+            "meiryo.ttc",
+            "msgothic.ttc",
+            "malgun.ttf",
+            "msyh.ttc",
+            "msjh.ttc",
+            "simsun.ttc",
+        ]
+        .into_iter()
+        .map(move |name| root.join(name))
+    })
+}
+
+#[cfg(not(windows))]
+fn cjk_paths() -> impl Iterator<Item = PathBuf> {
+    let mut roots = vec![
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+    ];
+    if let Some(dirs) = directories::BaseDirs::new() {
+        roots.push(dirs.data_dir().join("fonts"));
+        roots.push(dirs.home_dir().join(".fonts"));
+    }
+    roots.into_iter().flat_map(|root| {
+        [
+            "opentype/noto/NotoSansCJK-Regular.ttc",
+            "noto-cjk/NotoSansCJK-Regular.ttc",
+            "google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "noto/NotoSansCJK-Regular.ttc",
+            "NotoSansCJK-Regular.ttc",
+            "truetype/droid/DroidSansFallbackFull.ttf",
+            "truetype/wqy/wqy-microhei.ttc",
+            "wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "truetype/nanum/NanumGothic.ttf",
+        ]
+        .into_iter()
+        .map(move |name| root.join(name))
+    })
+}
+
+fn add_cjk_fonts(defs: &mut FontDefinitions, paths: impl Iterator<Item = PathBuf>) -> Vec<String> {
+    use ab_glyph::{Font, FontRef};
+    let mut names = Vec::new();
+    // A single Noto collection can cover all three languages. Windows often
+    // installs separate fonts, so keep looking until each script is covered.
+    let mut missing = vec!['東', 'あ', '한', '简'];
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        // egui panics when asked to load a malformed font.
+        let Ok(font) = FontRef::try_from_slice(&bytes) else {
+            continue;
+        };
+        let before = missing.len();
+        missing.retain(|&ch| font.glyph_id(ch).0 == 0);
+        if missing.len() < before {
+            let name = format!("cjk-{}", names.len());
+            defs.font_data
+                .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+            names.push(name);
+        }
+        if missing.is_empty() {
+            break;
+        }
+    }
+    names
+}
+
 fn fonts() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let mut add = |name: &str, bytes: &'static [u8]| {
@@ -151,30 +242,15 @@ fn fonts() -> FontDefinitions {
         "jbm",
         include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
     );
-    let cjk = [
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-    ]
-    .iter()
-    .find_map(|p| std::fs::read(p).ok());
-    if let Some(bytes) = cjk {
-        defs.font_data
-            .insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
-    }
-    let fallback: Vec<String> = defs
+    let mut fallback: Vec<String> = defs
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+    fallback.extend(add_cjk_fonts(&mut defs, cjk_paths()));
     let family = |first: &str| {
         let mut v = vec![first.to_owned()];
         v.extend(fallback.iter().cloned());
-        if defs.font_data.contains_key("cjk") {
-            v.push("cjk".into());
-        }
         v
     };
     let regular = family("inter");

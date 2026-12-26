@@ -4538,6 +4538,7 @@ dependencies = [
 name = "waypoint"
 version = "0.3.33"
 dependencies = [
+ "ab_glyph",
  "aes-gcm",
  "astra-kms-core",
  "astra-kms-streaming",

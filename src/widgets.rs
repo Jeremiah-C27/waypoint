@@ -3,6 +3,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Response, RichText,
     Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
@@ -327,6 +328,15 @@ pub struct Button<'a> {
     tooltip: Option<&'a str>,
 }
 
+struct ButtonLayout {
+    width: f32,
+    height: f32,
+    icon_w: f32,
+    kbd_w: f32,
+    galley: std::sync::Arc<egui::Galley>,
+    kbd: Option<std::sync::Arc<egui::Galley>>,
+}
+
 impl<'a> Button<'a> {
     pub fn new(label: &'a str) -> Self {
         Self {
@@ -383,7 +393,7 @@ impl<'a> Button<'a> {
         self
     }
 
-    pub fn show(self, ui: &mut Ui) -> Response {
+    fn layout(&self, ui: &Ui) -> ButtonLayout {
         let (h, pad, fs) = match self.size {
             Size::Small => (24., 8., 12.),
             Size::Medium => (28., 12., 13.),
@@ -413,6 +423,29 @@ impl<'a> Button<'a> {
         } else {
             (pad * 2. + icon_w + galley.size().x + kbd_w).max(self.min_width)
         };
+        ButtonLayout {
+            width,
+            height: h,
+            icon_w,
+            kbd_w,
+            galley,
+            kbd,
+        }
+    }
+
+    pub fn width(&self, ui: &Ui) -> f32 {
+        self.layout(ui).width
+    }
+
+    pub fn show(self, ui: &mut Ui) -> Response {
+        let ButtonLayout {
+            width,
+            height: h,
+            icon_w,
+            kbd_w,
+            galley,
+            kbd,
+        } = self.layout(ui);
         let enabled = self.enabled && !self.busy;
         let sense = if enabled {
             Sense::click()
@@ -427,11 +460,11 @@ impl<'a> Button<'a> {
             let (bg, border, fg) = match self.kind {
                 Kind::Primary => (
                     if down {
-                        ACCENT_PRESSED
+                        PRIMARY_PRESSED
                     } else if hot {
-                        ACCENT_HOVER
+                        PRIMARY_HOVER
                     } else {
-                        ACCENT
+                        PRIMARY
                     },
                     Color32::TRANSPARENT,
                     Color32::WHITE,
@@ -507,7 +540,7 @@ impl<'a> Button<'a> {
             }
             if let Some(k) = kbd {
                 let kc = if self.kind == Kind::Primary {
-                    Color32::from_white_alpha(170)
+                    fg
                 } else {
                     TEXT_3
                 };
@@ -600,9 +633,52 @@ pub fn mono_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s).font(mono(size)).color(color)
 }
 
+/// Keep names distinguishable even on systems without a font for their script.
+/// Escapes are for painting only. Keep the original for actions and accessibility.
+pub fn display_name<'a>(ui: &Ui, name: &'a str, font: &egui::FontId) -> Cow<'a, str> {
+    if name.is_ascii() {
+        return Cow::Borrowed(name);
+    }
+    ui.fonts(|fonts| {
+        let mut output = String::new();
+        let mut start = 0;
+        for (index, ch) in name.char_indices() {
+            if !ch.is_ascii() && !fonts.has_glyph(font, ch) {
+                output.push_str(&name[start..index]);
+                output.push_str(&format!("[U+{:04X}]", ch as u32));
+                start = index + ch.len_utf8();
+            }
+        }
+        if start == 0 {
+            Cow::Borrowed(name)
+        } else {
+            output.push_str(&name[start..]);
+            Cow::Owned(output)
+        }
+    })
+}
+
 pub fn label(ui: &mut Ui, rt: RichText) -> Response {
-    let label = egui::Label::new(rt.clone()).truncate().selectable(true);
+    let mut job = egui::WidgetText::from(rt.clone()).into_layout_job(
+        ui.style(),
+        egui::FontSelection::Default,
+        ui.text_valign(),
+    );
+    // RichText always produces one section, including for empty labels.
+    let section = &mut job.sections[0];
+    let escaped = if let Cow::Owned(name) = display_name(ui, rt.text(), &section.format.font_id) {
+        section.byte_range = 0..name.len();
+        job.text = name;
+        true
+    } else {
+        false
+    };
+    let label = egui::Label::new(job).truncate().selectable(true);
     let response = ui.add(label);
+    if escaped {
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_value(rt.text()));
+    }
     if response.secondary_clicked() || response.context_menu_opened() {
         response.context_menu(|ui| {
             if ui.button("Copy").clicked() {
@@ -747,14 +823,20 @@ pub fn nav_row(
                 .circle_filled(pos2(right - 3., rect.center().y), 3.5, c);
             right -= 14.;
         }
+        let title_font = font(13., Weight::Medium);
+        let display = display_name(ui, title, &title_font);
+        let escaped = matches!(display, Cow::Owned(_));
         let job = egui::text::LayoutJob {
             wrap: egui::text::TextWrapping::truncate_at_width((right - x).max(10.)),
             ..egui::text::LayoutJob::single_section(
-                title.to_owned(),
-                egui::TextFormat::simple(font(13., Weight::Medium), fg),
+                display.into_owned(),
+                egui::TextFormat::simple(title_font, fg),
             )
         };
         let g = ui.fonts(|f| f.layout_job(job));
+        if escaped && g.elided {
+            resp.clone().on_hover_text(g.text());
+        }
         ui.painter()
             .galley(pos2(x, rect.center().y - g.size().y / 2.), g, fg);
         if resp.has_focus() {
@@ -886,6 +968,20 @@ pub fn dropdown_icon(
         .add(Shape::line(pts, Stroke::new(1.35_f32, color)));
 }
 
+fn select_layout(ui: &Ui, current: &str) -> (std::sync::Arc<egui::Galley>, f32) {
+    let g = ui.painter().layout_no_wrap(
+        current.to_owned(),
+        font(12.5, Weight::Medium),
+        Color32::PLACEHOLDER,
+    );
+    let width = (g.size().x + 36.).max(88.);
+    (g, width)
+}
+
+pub fn select_width(ui: &Ui, current: &str) -> f32 {
+    select_layout(ui, current).1
+}
+
 pub fn select<T: PartialEq + Copy>(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
@@ -897,13 +993,9 @@ pub fn select<T: PartialEq + Copy>(
         .iter()
         .find(|(v, _)| v == value)
         .map_or("", |(_, label)| label.as_str());
-    let g = ui.painter().layout_no_wrap(
-        current.to_owned(),
-        font(12.5, Weight::Medium),
-        Color32::PLACEHOLDER,
-    );
-    let btn_w = (g.size().x + 36.).max(88.);
+    let (g, btn_w) = select_layout(ui, current);
     let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, 28.), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, ui.is_enabled(), current));
     let is_open = ui.memory(|m| m.is_popup_open(id));
     if resp.clicked() && ui.is_enabled() {
         ui.memory_mut(|m| m.toggle_popup(id));
@@ -915,6 +1007,9 @@ pub fn select<T: PartialEq + Copy>(
     let border = if is_open || hot { BORDER_HOVER } else { BORDER }.gamma_multiply(dim);
     p.rect_filled(rect, R_MD, bg);
     p.rect_stroke(rect, R_MD, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    if resp.has_focus() {
+        focus_ring(ui, rect, R_MD);
+    }
     p.galley(
         pos2(rect.left() + 10., rect.center().y - g.size().y * 0.5),
         g,
@@ -952,6 +1047,17 @@ pub fn select<T: PartialEq + Copy>(
                 );
                 let (row_r, row_resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
+                row_resp.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        selected,
+                        label_text,
+                    )
+                });
+                if row_resp.has_focus() {
+                    focus_ring(ui, row_r.shrink(3.), R_SM);
+                }
                 if row_resp.hovered() {
                     ui.painter().rect_filled(row_r, R_SM, HOVER);
                 } else if selected {
@@ -1003,6 +1109,78 @@ pub fn row_text(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         add(ui);
         ui.add_space(8.);
     });
+}
+
+/// Leave enough room to read the hint, or move the controls below it.
+pub fn setting_controls(
+    ui: &mut Ui,
+    controls_width: f32,
+    description: impl FnOnce(&mut Ui),
+    controls: impl FnOnce(&mut Ui),
+) {
+    let text_width = ui.available_width() - controls_width.ceil() - ui.spacing().item_spacing.x;
+    if controls_width == 0. {
+        row_text(ui, description);
+    } else if text_width < 220. {
+        row_text(ui, description);
+        ui.horizontal_wrapped(controls);
+        ui.add_space(6.);
+    } else {
+        ui.horizontal(|ui| {
+            row_text(ui, |ui| {
+                ui.set_width(text_width);
+                description(ui);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), controls);
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_setting_layout(mut draw: impl FnMut(&mut Ui), hint: &str, controls: &[&str]) {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut available = Rect::NOTHING;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 540.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::SidePanel::left("sidebar")
+                .exact_width(SIDEBAR_W)
+                .show(ctx, |_| {});
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(ui.available_width() - 28.);
+                card(ui, |ui| {
+                    available = ui.max_rect();
+                    draw(ui);
+                });
+            });
+        },
+    );
+    let bounds = |name: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text().starts_with(name) => {
+                    assert!(!t.galley.elided, "{name}");
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(
+                        available.expand(1.).contains_rect(rect),
+                        "{name} {rect:?} {available:?}"
+                    );
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {name}"))
+    };
+    let hint = bounds(hint);
+    for name in controls {
+        assert!(!hint.intersects(bounds(name)), "{name} covers the hint");
+    }
 }
 
 /// egui starts a new modal 400px tall and then keeps the size it had. Call this
@@ -1105,9 +1283,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    let mut changed = false;
-    // Wrap only when the control can't fit on a row of its own.
+pub fn segmented_width<T>(ui: &Ui, options: &[(T, &str)]) -> f32 {
     let natural: f32 = options
         .iter()
         .map(|(_, name)| {
@@ -1119,7 +1295,13 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             (g.size().x + 18.).max(52.) + 3.
         })
         .sum();
-    let wrap = natural + 6. > ui.max_rect().width();
+    natural + 6.
+}
+
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    // Wrap only when the control can't fit on a row of its own.
+    let wrap = segmented_width(ui, options) > ui.max_rect().width();
     Frame::new()
         .fill(INPUT)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1197,14 +1379,7 @@ pub fn search_field(
     p.rect_stroke(
         rect,
         R_MD,
-        Stroke::new(
-            1.0_f32,
-            if has_focus {
-                tint(ACCENT, 200)
-            } else {
-                BORDER_STRONG
-            },
-        ),
+        Stroke::new(1.0_f32, if has_focus { FOCUS } else { BORDER_STRONG }),
         StrokeKind::Inside,
     );
     icon(
@@ -1379,16 +1554,18 @@ fn editor(field: egui::TextEdit<'_>, private: bool) -> impl egui::Widget + '_ {
 pub fn password(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, width: f32) -> bool {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.;
-        label(ui, text(caption, 12., Weight::Medium, TEXT_2));
-        let field = ui.add_sized(
-            vec2(width, 30.),
-            private_edit(
-                egui::TextEdit::singleline(value)
-                    .hint_text(hint)
-                    .font(font(13., Weight::Regular))
-                    .margin(Margin::symmetric(8, 6)),
-            ),
-        );
+        let caption = label(ui, text(caption, 12., Weight::Medium, TEXT_2));
+        let field = ui
+            .add_sized(
+                vec2(width, 30.),
+                private_edit(
+                    egui::TextEdit::singleline(value)
+                        .hint_text(hint)
+                        .font(font(13., Weight::Regular))
+                        .margin(Margin::symmetric(8, 6)),
+                ),
+            )
+            .labelled_by(caption.id);
         // Don't leave old passphrases in the text editor's undo history.
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
             state.clear_undoer();
@@ -1402,7 +1579,7 @@ pub fn password(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, widt
 pub fn field(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, w: f32) -> Response {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.;
-        label(ui, text(caption, 12., Weight::Medium, TEXT_2));
+        let caption = label(ui, text(caption, 12., Weight::Medium, TEXT_2));
         ui.add_sized(
             vec2(w, 30.),
             crate::widgets::edit(
@@ -1412,6 +1589,7 @@ pub fn field(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, w: f32)
                     .margin(Margin::symmetric(8, 6)),
             ),
         )
+        .labelled_by(caption.id)
     })
     .inner
 }
@@ -1437,6 +1615,97 @@ pub fn move_selection<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_identify_inputs_with_shared_placeholders_after_validation() {
+        use egui::accesskit::Role;
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        for invalid in [false, true] {
+            let out = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut port = if invalid {
+                        "invalid".into()
+                    } else {
+                        String::new()
+                    };
+                    field(ui, "TCP port", &mut port, "Optional", 96.);
+                    if invalid {
+                        ui.label("Invalid port");
+                    }
+                    field(
+                        ui,
+                        "Required interface",
+                        &mut String::new(),
+                        "Optional",
+                        168.,
+                    );
+                    password(
+                        ui,
+                        "Password",
+                        &mut String::from("sample"),
+                        "Optional",
+                        168.,
+                    );
+                });
+            });
+            let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+            let mut names = Vec::new();
+            for (_, input) in &nodes {
+                if matches!(input.role(), Role::TextInput | Role::PasswordInput) {
+                    assert_eq!(input.labelled_by().len(), 1);
+                    let (_, caption) = nodes
+                        .iter()
+                        .find(|(id, _)| *id == input.labelled_by()[0])
+                        .unwrap();
+                    assert_eq!(caption.role(), Role::Label);
+                    names.push((input.role(), caption.value().unwrap()));
+                }
+            }
+            assert_eq!(names.len(), 3);
+            assert!(names.contains(&(Role::TextInput, "TCP port")));
+            assert!(names.contains(&(Role::TextInput, "Required interface")));
+            assert!(names.contains(&(Role::PasswordInput, "Password")));
+        }
+    }
+
+    #[test]
+    fn missing_glyphs_have_distinct_visible_codes_and_preserve_accessible_names() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        // Use only egui's bundled fonts so the test also covers machines with CJK fonts installed.
+        let mut fonts = egui::FontDefinitions::default();
+        let regular = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("medium".into()), regular);
+        ctx.set_fonts(fonts);
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                nav_row(ui, None, "東京", false, None, None);
+                nav_row(ui, None, "大阪", false, None, None);
+                label(ui, text("Wi-Fi 한글", 13., Weight::Regular, TEXT));
+                label(ui, text("Café", 13., Weight::Regular, TEXT));
+            });
+        });
+        let painted: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(painted.contains(&"[U+6771][U+4EAC]"));
+        assert!(painted.contains(&"[U+5927][U+962A]"));
+        assert!(painted.contains(&"Wi-Fi [U+D55C][U+AE00]"));
+        assert!(painted.contains(&"Café"));
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        assert!(nodes.iter().any(|(_, n)| n.label() == Some("東京")));
+        assert!(nodes.iter().any(|(_, n)| n.value() == Some("Wi-Fi 한글")));
+    }
 
     #[test]
     fn context_menu_paste_targets_the_clicked_field_and_respects_passwords() {
