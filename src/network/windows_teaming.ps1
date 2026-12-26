@@ -175,11 +175,12 @@ function Test-LiteralName([string]$name) {
     return ($name.Length -ge 1 -and $name.Length -le 128 -and $name.Trim() -ceq $name -and
             $name -notmatch '[\x00-\x1F\x7F*?\[\]`]')
 }
-function Test-SameMembers($a,$b) {
+function Test-SameMembers($a,$b,$checkLinks=$false) {
     if (!$a.Count -or $a.Count -ne $b.Count) { return $false }
     foreach ($member in $a) {
         $match = @($b | Where-Object { $_.name -ceq $member.name -and $_.id -eq $member.id })
         if ($match.Count -ne 1 -or ($member.role -and $member.role -cne $match[0].role)) { return $false }
+        if ($checkLinks -and ($member.status -cne $match[0].status -or [string]$member.up -cne [string]$match[0].up)) { return $false }
     }
     return $true
 }
@@ -309,13 +310,23 @@ function Set-ReviewedTeam($change, $before) {
         } elseif ($operation -cin @('detach','standby','activate')) {
             $selection=@($team.members | Where-Object { $_.id -and $_.id -eq $change.id })
             if ($selection.Count -ne 1 -or !(Test-LiteralName $selection[0].name)) { throw $stale }
-            $target=@(Get-NetLbfoTeamMember -TeamOfTheMember $current[0] -ErrorAction Stop | Where-Object {
+            $ports=@(Get-NetLbfoTeamMember -TeamOfTheMember $current[0] -ErrorAction Stop)
+            $target=@($ports | Where-Object {
                 $_.Name -ceq $selection[0].name -and [string]$_.AdministrativeMode -ceq $selection[0].role
             })
             if ($target.Count -ne 1) { throw $stale }
             $members=@($members | Where-Object { $_.id -ne $change.id })
-            if ($operation -cne 'activate' -and !@($members | Where-Object { $_.role -eq 'Active' }).Count) {
-                throw 'Keep at least one active member.'
+            if ($operation -cne 'activate') {
+                # Read both LBFO forwarding state and physical carrier again immediately before the write.
+                $adapters = @(Get-NetAdapter -ErrorAction Stop)
+                $live = @($ports | ForEach-Object { Get-Member $_.Name $_.OperationalStatus $_.AdministrativeMode })
+                if ($old.status -cne [string]$current[0].Status -or !(Test-SameMembers $old.members $live $true)) { throw $stale }
+                $remaining = @($live | Where-Object {
+                    $_.id -and $_.id -ne $change.id -and $_.role -ceq 'Active' -and $_.status -ceq 'Active' -and $_.up -eq $true
+                })
+                if ([string]$current[0].Status -cnotin @('Up','Degraded','OK') -or !$remaining.Count) {
+                    throw 'No other connected, operationally active adapter would remain. Restore another link first to avoid losing remote access.'
+                }
             }
             if ($operation -ceq 'detach') {
                 if (!$before.detach_member) { throw $stale }

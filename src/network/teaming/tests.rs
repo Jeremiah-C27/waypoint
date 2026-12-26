@@ -87,7 +87,7 @@ fn fields(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-fn raw() -> Raw {
+pub(super) fn raw() -> Raw {
     Raw {
         devices: parse_devices(
             "eth0:ethernet:connected:Wired connection 1\n\
@@ -312,6 +312,88 @@ fn lacp_member_outside_the_aggregate_degrades_the_team() {
 }
 
 #[test]
+fn removal_rechecks_degraded_failover_pairs_and_requires_acknowledgment() {
+    let mut input = raw();
+    input.kernel.insert("bond0".into(), parse_proc(AB_PROC));
+    let removing = |data: &Raw, device, port| {
+        Removal::from_snapshot(
+            &assemble(data),
+            BOND,
+            device,
+            port,
+            #[cfg(not(windows))]
+            &vlans::Inventory::default(),
+        )
+    };
+    let active = removing(&input, "eth2", PORT2).unwrap();
+    assert!(active.remaining().0.is_empty());
+    assert!(active.remaining().1.is_empty());
+    assert!(active.preflight(&active, false).is_err());
+    assert_eq!(active.preflight(&active, true), Ok(()));
+    let disconnected = removing(&input, "eth1", PORT1).unwrap();
+    assert_eq!(disconnected.remaining().0, ["eth2"]);
+    assert_eq!(disconnected.preflight(&disconnected, false), Ok(()));
+    assert!(removing(&input, "eth2", PORT1).is_err());
+
+    input.kernel.get_mut("bond0").unwrap().slaves[0].up = true;
+    let failover = removing(&input, "eth2", PORT2).unwrap();
+    assert_eq!(failover.remaining().1, ["eth1"]);
+    assert!(failover.remaining().0.is_empty());
+    assert!(failover.needs_acknowledgment());
+    assert!(failover.preflight(&active, true).is_err());
+    input.sys.entry("eth2".into()).or_default().carrier = Some(false);
+    let lost = removing(&input, "eth1", PORT1).unwrap();
+    assert!(lost.needs_acknowledgment());
+    assert!(disconnected.preflight(&lost, false).is_err());
+    input.kernel.clear();
+    assert!(
+        removing(&input, "eth1", PORT1)
+            .unwrap()
+            .needs_acknowledgment()
+    );
+}
+
+#[test]
+fn removal_needs_lacp_forwarding_on_both_ends_and_enough_remaining_links() {
+    let mut input = raw();
+    let review = |data: &Raw| {
+        Removal::from_snapshot(
+            &assemble(data),
+            BOND,
+            "eth1",
+            PORT1,
+            #[cfg(not(windows))]
+            &vlans::Inventory::default(),
+        )
+        .unwrap()
+    };
+    assert!(review(&input).needs_acknowledgment());
+    input.kernel.get_mut("bond0").unwrap().slaves[1].aggregator = Some(1);
+    let healthy = review(&input);
+    assert_eq!(healthy.remaining().0, ["eth2"]);
+    assert_eq!(healthy.preflight(&healthy, false), Ok(()));
+    for (actor, partner) in [(13, 61), (61, 13), (125, 61), (61, 189)] {
+        let mut degraded = raw();
+        let other = &mut degraded.kernel.get_mut("bond0").unwrap().slaves[1];
+        other.aggregator = Some(1);
+        other.actor_state = Some(actor);
+        other.partner_state = Some(partner);
+        let fresh = review(&degraded);
+        assert!(fresh.needs_acknowledgment());
+        assert!(healthy.preflight(&fresh, true).is_err());
+    }
+    input.connections[2].active = false;
+    assert!(review(&input).needs_acknowledgment());
+    input.connections[2].active = true;
+    input.kernel.get_mut("bond0").unwrap().min_links = Some(2);
+    let limited = review(&input);
+    assert_eq!(limited.remaining().0, ["eth2"]);
+    assert_eq!(limited.minimum(), 2);
+    assert!(limited.needs_acknowledgment());
+    assert!(healthy.preflight(&limited, true).is_err());
+}
+
+#[test]
 fn healthy_lacp_sums_member_speeds() {
     let mut r = raw();
     let mut k = parse_proc(LACP_PROC);
@@ -489,6 +571,37 @@ fn manual_addresses_are_validated() {
 }
 
 #[test]
+fn bond_creation_sets_both_address_families_and_edits_preserve_ipv6() {
+    let manual = Ipv4::Manual {
+        addresses: vec!["192.0.2.10/24".into()],
+        gateway: None,
+        dns: vec![],
+    };
+    for (ip, v4, v6) in [
+        (Ipv4::Auto, "auto", "auto"),
+        (manual, "manual", "auto"),
+        (Ipv4::Disabled, "disabled", "disabled"),
+    ] {
+        let mut bond = spec(&["eth3"]);
+        bond.ipv4 = ip;
+        let args = bond.arguments();
+        for (key, expected) in [("ipv4.method", v4), ("ipv6.method", v6)] {
+            let values = args
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|p| p[0] == key)
+                .map(|p| p[1].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(values, [expected], "{args:?}");
+        }
+        let edit = bond.ipv4.changes_from(&Ipv4::Other("shared".into()));
+        assert!(edit.windows(2).any(|w| w == ["ipv4.method", v4]));
+        assert!(!edit.iter().any(|a| a.starts_with("ipv6.")));
+    }
+}
+
+#[test]
 fn ipv4_settings_map_to_nmcli_arguments() {
     assert_eq!(
         Ipv4::Manual {
@@ -609,6 +722,20 @@ fn wait_until(what: &str, f: impl Fn(&Snapshot) -> bool) -> Snapshot {
 
 fn done(o: Outcome) {
     assert!(matches!(o, Outcome::Done(_)), "{o:?}");
+}
+
+fn remove_member(uuid: &str, device: &str) -> Outcome {
+    let snap = snapshot().unwrap();
+    let member = snap
+        .team(uuid)
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.device == device)
+        .unwrap();
+    Removal::review(uuid, device, member.port.as_deref().unwrap())
+        .unwrap()
+        .apply(true)
 }
 
 #[test]

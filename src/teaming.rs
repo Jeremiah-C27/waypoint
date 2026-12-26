@@ -6,8 +6,8 @@ use crate::{
         Job, NmError, Outcome,
         lldp::Map,
         teaming::{
-            self, Adapter, Hash, Health, Ipv4, LacpRate, Mode, Options, Snapshot, Spec, SwitchNeed,
-            Team,
+            self, Adapter, Hash, Health, Ipv4, LacpRate, Mode, Options, Removal, Snapshot, Spec,
+            SwitchNeed, Team,
         },
     },
     theme::*,
@@ -28,6 +28,22 @@ enum IpChoice {
     Manual,
     Disabled,
     Keep,
+}
+
+impl IpChoice {
+    fn summary(self, creating: bool) -> &'static str {
+        match (self, creating) {
+            (Self::Auto, true) => "IPv4 automatic (DHCP) · IPv6 automatic",
+            (Self::Manual, true) => "IPv4 manual · IPv6 automatic",
+            (Self::Disabled, true) => {
+                "Link only, IPv4 and IPv6 disabled. The team gets no IP address."
+            }
+            (Self::Auto, false) => "IPv4 automatic (DHCP) · IPv6 unchanged",
+            (Self::Manual, false) => "IPv4 manual · IPv6 unchanged",
+            (Self::Disabled, false) => "IPv4 disabled · IPv6 unchanged",
+            (Self::Keep, _) => "IPv4 and IPv6 unchanged",
+        }
+    }
 }
 
 struct Dialog {
@@ -119,10 +135,9 @@ enum Confirm {
         name: String,
     },
     Remove {
-        uuid: String,
-        team: String,
-        device: String,
-        last: bool,
+        loading: Job<Result<Removal, String>>,
+        review: Option<Result<Box<Removal>, String>>,
+        acknowledged: bool,
     },
     Add {
         uuid: String,
@@ -133,6 +148,56 @@ enum Confirm {
         uuid: String,
         name: String,
     },
+}
+
+fn removal_details(review: &Removal) -> String {
+    let (live, standby) = review.remaining();
+    let mut lines = vec![format!(
+        "Remaining forwarding links  ·  {}",
+        if live.is_empty() {
+            "none confirmed".into()
+        } else {
+            live.join(", ")
+        }
+    )];
+    if !standby.is_empty() {
+        lines.push(format!("Linked standby  ·  {}", standby.join(", ")));
+    }
+    if review.minimum() > 1 {
+        lines.push(format!(
+            "LACP requires at least {} links.",
+            review.minimum()
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        let vlans = review
+            .vlans
+            .iter()
+            .map(|p| {
+                let status = if p.route {
+                    "default route"
+                } else if p.active {
+                    "active"
+                } else {
+                    "saved"
+                };
+                format!("{} ({}, {status})", p.tag, p.name)
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "Dependent VLANs  ·  {}",
+            if vlans.is_empty() {
+                "none found".into()
+            } else {
+                vlans.join(", ")
+            }
+        ));
+    }
+    if review.default_route {
+        lines.push("This team carries a default route.".into());
+    }
+    lines.join("\n")
 }
 
 #[derive(Default)]
@@ -186,7 +251,7 @@ fn switch_text(m: Mode) -> &'static str {
 fn ipv4_text(ip: &Ipv4) -> String {
     match ip {
         Ipv4::Auto => "Automatic (DHCP)".into(),
-        Ipv4::Disabled => "None".into(),
+        Ipv4::Disabled => "Disabled".into(),
         Ipv4::Manual { addresses, .. } => addresses.join(", "),
         Ipv4::Other(m) if m == "external" => "Managed elsewhere".into(),
         Ipv4::Other(m) => format!("NetworkManager: {m}"),
@@ -643,7 +708,7 @@ impl TeamingPage {
                     ("Status", status.as_str(), color),
                     ("Capacity", capacity.as_str(), TEXT),
                     ("Needs", switch_text(t.mode()), TEXT),
-                    ("Address", address.as_str(), TEXT),
+                    ("IPv4", address.as_str(), TEXT),
                 ];
                 let columns = if narrow { 2 } else { 4 };
                 for row in stats.chunks(columns) {
@@ -848,7 +913,7 @@ impl TeamingPage {
                         )
                     });
                 }
-                if let (Some(uuid), Some(_)) = (&t.uuid, &mem.port) {
+                if let (Some(uuid), Some(port)) = (&t.uuid, &mem.port) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if Button::ghost("Remove")
                             .size(Size::Small)
@@ -856,11 +921,14 @@ impl TeamingPage {
                             .show(ui)
                             .clicked()
                         {
+                            let (uuid, device, port) =
+                                (uuid.clone(), mem.device.clone(), port.clone());
+                            let mut loading = Job::default();
+                            loading.start(move || Removal::review(&uuid, &device, &port));
                             self.confirm = Some(Confirm::Remove {
-                                uuid: uuid.clone(),
-                                team: t.name.clone(),
-                                device: mem.device.clone(),
-                                last: t.members.len() == 1,
+                                loading,
+                                review: None,
+                                acknowledged: false,
                             });
                         }
                     });
@@ -996,9 +1064,9 @@ impl TeamingPage {
     }
 
     fn dialogs(&mut self, ctx: &Context, m: &Arc<Monitor>, snap: &Snapshot) {
-        if let Some(c) = self.confirm.take() {
+        if let Some(mut c) = self.confirm.take() {
             let mut keep = true;
-            let (title, body, action) = match &c {
+            let (title, body, action) = match &mut c {
                 Confirm::Delete { uuid, name } => (
                     format!("Delete {name}?"),
                     if snap.team(uuid).is_some_and(|t| snap.carries_internet(t)) {
@@ -1009,16 +1077,31 @@ impl TeamingPage {
                     "Delete team",
                 ),
                 Confirm::Remove {
-                    team, device, last, ..
-                } => (
-                    format!("Remove {device} from {team}?"),
-                    if *last {
-                        format!("{device} is the last adapter, so {team} stops carrying traffic.")
-                    } else {
-                        "The team keeps running on its other adapters.".to_owned()
-                    },
-                    "Remove adapter",
-                ),
+                    loading, review, ..
+                } => {
+                    if let Some(result) = loading.poll() {
+                        *review = Some(result.map(Box::new));
+                    }
+                    let (title, body) = match review {
+                        Some(Ok(r)) => (
+                            format!("Remove {} from {}?", r.device, r.team.name),
+                            removal_details(r),
+                        ),
+                        Some(Err(e)) => ("Cannot review removal".into(), e.clone()),
+                        None if loading.busy() => {
+                            ctx.request_repaint_after(Duration::from_millis(100));
+                            (
+                                "Remove adapter".into(),
+                                "Checking links and dependent VLANs…".into(),
+                            )
+                        }
+                        None => (
+                            "Cannot review removal".into(),
+                            "Refresh and try again.".into(),
+                        ),
+                    };
+                    (title, body, "Remove adapter")
+                }
                 Confirm::Add { team, device, .. } => (
                     format!("Add {device} to {team}?"),
                     format!(
@@ -1039,22 +1122,43 @@ impl TeamingPage {
                     ui.set_width(400.);
                     label(ui, text(&title, 16., Weight::Semibold, TEXT));
                     ui.add_space(4.);
-                    ui.add(egui::Label::new(text(&body, 13., Weight::Regular, TEXT_2)).wrap());
+                    ScrollArea::vertical().max_height(180.).show(ui, |ui| {
+                        ui.add(egui::Label::new(text(&body, 13., Weight::Regular, TEXT_2)).wrap());
+                    });
+                    let mut enabled = true;
+                    if let Confirm::Remove { review, acknowledged, .. } = &mut c {
+                        enabled = match review {
+                            Some(Ok(r)) if r.needs_acknowledgment() => {
+                                let warning = if r.team.members.len() == 1 {
+                                    "This is the last adapter. Team traffic will stop and you may lose remote access."
+                                } else {
+                                    "Continuity is uncertain. The team and its VLANs may lose connectivity, including remote access."
+                                };
+                                warning_line(ui, warning, DANGER);
+                                widgets::checkbox(ui, acknowledged, "I can recover locally if this disconnects me.");
+                                *acknowledged
+                            }
+                            Some(Ok(_)) => {
+                                warning_line(ui, "Traffic may pause. Verify the remaining switch ports and VLANs.", WARNING);
+                                true
+                            }
+                            _ => false,
+                        };
+                    }
                     ui.add_space(16.);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let enter = ui.memory(|mem| mem.focused().is_none())
                             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-                        if Button::danger(action).shortcut("↵").show(ui).clicked() || enter {
+                        if Button::danger(action).enabled(enabled).shortcut("↵").show(ui).clicked() || (enter && enabled) {
                             let started = match &c {
                                 Confirm::Delete { uuid, .. } => {
                                     let u = uuid.clone();
                                     self.run(m, uuid.clone(), move || teaming::remove(&u))
                                 }
-                                Confirm::Remove { uuid, device, .. } => {
-                                    let (u, d) = (uuid.clone(), device.clone());
-                                    self.run(m, uuid.clone(), move || {
-                                        teaming::remove_member(&u, &d)
-                                    })
+                                Confirm::Remove { review, acknowledged, .. } => {
+                                    let Some(Ok(r)) = review else { return };
+                                    let (r, confirmed) = (r.clone(), *acknowledged);
+                                    self.run(m, r.team.key().into(), move || r.apply(confirmed))
                                 }
                                 Confirm::Add { uuid, device, .. } => {
                                     let (u, d) = (uuid.clone(), device.clone());
@@ -1199,7 +1303,7 @@ impl TeamingPage {
                         warning_line(
                             ui,
                             &format!(
-                                "{} carries your internet connection. Expect a short drop while the team takes over.",
+                                "{} carries your internet connection. Moving it to the team may disconnect you.",
                                 a.device
                             ),
                             WARNING,
@@ -1266,12 +1370,12 @@ impl TeamingPage {
                     field(ui, "Link check (ms)", &mut d.miimon, "100", 110.);
                 });
                 ui.add_space(14.);
-                label(ui, text("IPv4 addressing", 12., Weight::Medium, TEXT_2));
+                label(ui, text(if creating { "Addressing" } else { "IPv4 addressing" }, 12., Weight::Medium, TEXT_2));
                 ui.add_space(4.);
                 let mut choices = vec![
                     (IpChoice::Auto, "Automatic"),
                     (IpChoice::Manual, "Manual"),
-                    (IpChoice::Disabled, "None"),
+                    (IpChoice::Disabled, if creating { "Link only" } else { "Disabled" }),
                 ];
                 if let Ipv4::Other(_) = d.original {
                     choices.push((IpChoice::Keep, "Keep current"));
@@ -1299,6 +1403,13 @@ impl TeamingPage {
                     );
                 }
             });
+        ui.add_space(8.);
+        let summary = d.ip.summary(creating);
+        if creating && d.ip == IpChoice::Disabled {
+            warning_line(ui, summary, WARNING);
+        } else {
+            label(ui, text(summary, 13., Weight::Medium, TEXT_2));
+        }
         if let Some(e) = &d.error {
             ui.add_space(8.);
             warning_line(ui, e, DANGER);
@@ -1528,6 +1639,26 @@ fn adapter_row(ui: &mut Ui, i: usize, a: &Adapter, members: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_distinguishes_link_only_creation_from_disabling_ipv4_on_edit() {
+        for choice in [IpChoice::Auto, IpChoice::Manual] {
+            assert!(choice.summary(true).contains("IPv6 automatic"));
+        }
+        assert!(
+            IpChoice::Disabled
+                .summary(true)
+                .contains("Link only, IPv4 and IPv6 disabled")
+        );
+        for choice in [
+            IpChoice::Auto,
+            IpChoice::Manual,
+            IpChoice::Disabled,
+            IpChoice::Keep,
+        ] {
+            assert!(choice.summary(false).contains("IPv6 unchanged"));
+        }
+    }
 
     #[test]
     fn escape_closes_a_dialog_and_a_click_outside_does_not() {

@@ -122,6 +122,53 @@ fn ethernet_members_are_excluded_and_long_names_fit_the_kernel_limit() {
 }
 
 #[test]
+fn member_review_binds_active_and_saved_vlans_by_interface_and_profile() {
+    let snap = assemble(&super::super::tests::raw());
+    let team = snap.team("bond0").unwrap();
+    let member = &team.members[0];
+    let review = |inv: &Inventory| {
+        Removal::from_snapshot(
+            &snap,
+            team.key(),
+            &member.device,
+            member.port.as_deref().unwrap(),
+            inv,
+        )
+        .unwrap()
+    };
+    let mut inv = Inventory::new(&snap);
+    let original = review(&inv);
+    for (id, parent, tag, active) in [
+        ("aaaa0000-0000-0000-0000-000000000004", "lan40", 60, true),
+        (SAVED, team.key(), 30, false),
+        (OTHER, "bond0", 40, true),
+        (NIC, "eth3", 50, true),
+    ] {
+        let row = ConnRow {
+            uuid: id.into(),
+            device: Some(format!("lan{tag}")),
+            kind: "vlan".into(),
+            active,
+            name: format!("VLAN {tag}"),
+        };
+        let fields = Fields::from([
+            ("vlan.parent".into(), parent.into()),
+            ("vlan.id".into(), tag.to_string()),
+        ]);
+        inv.profiles
+            .push(Profile::read(&row, &fields, &HashSet::from(["lan40".into()])).unwrap());
+    }
+    let fresh = review(&inv);
+    assert_eq!(fresh.vlans.len(), 3);
+    assert_eq!(fresh.vlans[0].tag, 30);
+    assert!(!fresh.vlans[0].active);
+    assert_eq!(fresh.vlans[1].tag, 40);
+    assert!(fresh.vlans[1].route);
+    assert_eq!(fresh.vlans[2].tag, 60);
+    assert!(original.preflight(&fresh, true).is_err());
+}
+
+#[test]
 fn vlan_parents_are_protected_by_name_or_saved_profile() {
     let mut inv = local();
     let row = ConnRow {

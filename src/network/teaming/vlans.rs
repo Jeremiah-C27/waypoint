@@ -1,5 +1,5 @@
 //! Reviewed 802.1Q changes. Read the complete list only when the VLAN panel
-//! opens or a change is made. Never identify a profile by its display name.
+//! opens or a change is reviewed or made. Never identify a profile by its display name.
 use super::*;
 
 #[cfg(test)]
@@ -180,6 +180,29 @@ impl Inventory {
                     || other.parent == p.uuid
                     || other.parent == p.interface
             })
+    }
+
+    pub(super) fn dependents(&self, key: &str) -> Vec<Profile> {
+        let name = self.aliases.get(key).map_or(key, String::as_str);
+        let mut parents = HashSet::from([key, name]);
+        let mut found = Vec::new();
+        // Stacked VLANs can in turn refer to a parent VLAN by either UUID or interface.
+        loop {
+            let count = found.len();
+            for p in &self.profiles {
+                if !p.parent.is_empty()
+                    && (parents.contains(p.parent.as_str())
+                        || parents.contains(self.parent_name(p)))
+                    && parents.insert(p.uuid.as_str())
+                {
+                    parents.insert(p.interface.as_str());
+                    found.push(p.clone());
+                }
+            }
+            if count == found.len() {
+                return found;
+            }
+        }
     }
 
     pub(super) fn check_parent(&self, key: &str) -> Result<(), String> {
