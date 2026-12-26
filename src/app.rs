@@ -237,7 +237,7 @@ impl Desktop {
         let settings = Settings::load();
         let onboarding = settings.as_ref().ok().and_then(welcome_settings);
         let m = Monitor::spawn(cc.egui_ctx.clone(), settings);
-        let inventory_startup = Some(inventory::Startup::begin());
+        let inventory_startup = Some(inventory::Startup::begin(&cc.egui_ctx));
         #[cfg(not(windows))]
         {
             let ctx = cc.egui_ctx.clone();
@@ -1573,7 +1573,7 @@ impl Desktop {
     fn page(&mut self, ui: &mut Ui, v: &View) {
         if let Some(startup) = &mut self.inventory_startup {
             startup.show(ui);
-            if matches!(self.page, Page::History | Page::Wifi)
+            if matches!(self.page, Page::History | Page::Wifi | Page::Teleport)
                 || (self.page == Page::Tailscale && self.tailnets.parallel)
             {
                 return;
@@ -3418,9 +3418,7 @@ impl eframe::App for Desktop {
             matches!(self.page, Page::Switches | Page::Teaming),
         );
         self.switches.signed_in(self.teleport.directory());
-        if self.inventory_startup.is_none() {
-            self.record_history(ctx, &v);
-        }
+        self.record_history(ctx, &v);
         if self.app_lock.enabled()
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::L))
         {

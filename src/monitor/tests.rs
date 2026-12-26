@@ -605,7 +605,7 @@ fn failed_settings_reads_block_writes_until_the_original_loads() {
     fs::write(&path, invalid).unwrap();
     let m = Monitor::without_workers(Context::default());
     let read = || Settings::load_in(dir.path());
-    let save = |s: &Settings| s.save_in(dir.path());
+    let save = |s: &Settings, base: &Settings| s.save_in(dir.path(), base);
     m.apply_loaded_settings(read());
     m.update_settings_with(|s| s.public_ip = true, save);
     m.retry_settings_with(read, save);
@@ -622,7 +622,7 @@ fn failed_settings_reads_block_writes_until_the_original_loads() {
         close_to_tray: false,
         ..Settings::default()
     };
-    original.save_in(dir.path()).unwrap();
+    fs::write(&path, original.render()).unwrap();
     m.retry_settings_with(read, save);
     assert!(m.lock().settings_error.is_none());
     assert_eq!(m.lock().settings, original);
@@ -633,7 +633,7 @@ fn restoring_write_access_and_retrying_saves_the_current_preferences() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.conf");
     let read = || Settings::load_in(dir.path());
-    let save = |s: &Settings| s.save_in(dir.path());
+    let save = |s: &Settings, base: &Settings| s.save_in(dir.path(), base);
     let m = Monitor::without_workers(Context::default());
     m.apply_loaded_settings(read());
     fs::create_dir(&path).unwrap();
@@ -652,9 +652,54 @@ fn restoring_write_access_and_retrying_saves_the_current_preferences() {
 }
 
 #[test]
+fn retry_preserves_another_windows_opt_out_and_clears_cached_addresses() {
+    use crate::config::{History, SampleRate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let read = || Settings::load_in(dir.path());
+    let save = |s: &Settings, base: &Settings| s.save_in(dir.path(), base);
+    let original = Settings {
+        onboarded: true,
+        public_ip: true,
+        ..Settings::default()
+    };
+    save(&original, &Settings::default()).unwrap();
+    let first = Monitor::without_workers(Context::default());
+    let second = Monitor::without_workers(Context::default());
+    first.apply_loaded_settings(read());
+    second.apply_loaded_settings(read());
+    let mut checks = successful_checks();
+    checks.public_ip = Some(network::Probe::Ok("192.0.2.23".into()));
+    first.finish_checks(0, checks, Verdict::Online);
+
+    first.update_settings_with(
+        |s| s.sample_rate = SampleRate::Fast,
+        |_, _| Err("Disk full".into()),
+    );
+    second.update_settings_with(|s| s.public_ip = false, save);
+    first.retry_settings_with(read, save);
+    {
+        let state = first.lock();
+        assert!(state.settings_error.is_none());
+        assert!(!state.public_lookup());
+        assert!(state.checks.as_ref().unwrap().public_ip.is_none());
+        assert!(state.history[0].checks.public_ip.is_none());
+        assert_eq!(state.settings.sample_rate, SampleRate::Fast);
+        assert_eq!(read().unwrap(), state.settings);
+    }
+
+    second.update_settings_with(|s| s.sample_rate = SampleRate::Half, save);
+    first.update_settings_with(|s| s.graph_history = History::Long, save);
+    let saved = read().unwrap();
+    assert!(!saved.public_ip);
+    assert_eq!(saved.sample_rate, SampleRate::Half);
+    assert_eq!(saved.graph_history, History::Long);
+}
+
+#[test]
 fn public_lookup_requires_both_setup_and_opt_in() {
     let m = Monitor::without_workers(Context::default());
-    let save = |_: &Settings| Ok(());
+    let save = |s: &Settings, _: &Settings| Ok(s.clone());
     m.wake.lock().unwrap().checks = false;
     m.update_settings_with(|s| s.public_ip = true, save);
     assert!(!m.lock().public_lookup());

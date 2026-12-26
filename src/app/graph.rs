@@ -26,8 +26,6 @@ impl Desktop {
             });
             return;
         }
-        let mut rate = v.settings.sample_rate;
-        let mut history = v.settings.graph_history;
         ui.horizontal_wrapped(|ui| {
             label(
                 ui,
@@ -58,6 +56,29 @@ impl Desktop {
                 }
             });
         });
+        let (rate, history) = Self::graph_preferences(ui, v);
+        if rate != v.settings.sample_rate || history != v.settings.graph_history {
+            self.m.update_settings(|s| {
+                s.sample_rate = rate;
+                s.graph_history = history;
+            });
+        }
+        ui.horizontal(|ui| {
+            chart::legend(ui, v.latest.as_ref());
+        });
+        ui.add_space(3.);
+        chart::plot_window(ui, expanded.unwrap_or(185.), &v.samples, history.seconds());
+        if expanded.is_some() {
+            description(
+                ui,
+                "Hover for precise readings. Gaps mark missing samples or sampling changes. Your sample rate stays active in other windows and in the tray.",
+            );
+        }
+    }
+
+    fn graph_preferences(ui: &mut Ui, v: &View) -> (SampleRate, History) {
+        let mut rate = v.settings.sample_rate;
+        let mut history = v.settings.graph_history;
         let intervals = |ui: &mut Ui| {
             label(ui, text("Sample", 12., Weight::Medium, TEXT_2));
             widgets::segmented(
@@ -83,33 +104,20 @@ impl Desktop {
                 ],
             );
         };
-        if ui.available_width() < 615. {
-            ui.horizontal(intervals);
-            ui.horizontal(ranges);
-        } else {
-            ui.horizontal(|ui| {
-                ui.scope(intervals);
-                ui.add_space(8.);
-                ui.scope(ranges);
-            });
-        }
-        if rate != v.settings.sample_rate || history != v.settings.graph_history {
-            self.m.update_settings(|s| {
-                s.sample_rate = rate;
-                s.graph_history = history;
-            });
-        }
-        ui.horizontal(|ui| {
-            chart::legend(ui, v.latest.as_ref());
+        let readable = !matches!(v.settings_error, Some(SettingsError::Read(_)));
+        ui.add_enabled_ui(readable, |ui| {
+            if ui.available_width() < 615. {
+                ui.horizontal(intervals);
+                ui.horizontal(ranges);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.scope(intervals);
+                    ui.add_space(8.);
+                    ui.scope(ranges);
+                });
+            }
         });
-        ui.add_space(3.);
-        chart::plot_window(ui, expanded.unwrap_or(185.), &v.samples, history.seconds());
-        if expanded.is_some() {
-            description(
-                ui,
-                "Hover for precise readings. Gaps mark missing samples or sampling changes. Your sample rate stays active in other windows and in the tray.",
-            );
-        }
+        (rate, history)
     }
 
     pub(super) fn expanded_graph(&mut self, ctx: &Context, v: &View) {
@@ -131,6 +139,70 @@ impl Desktop {
             });
         if response.should_close() {
             self.graph_expanded = false;
+        }
+    }
+}
+
+#[test]
+fn graph_options_only_ignore_clicks_when_settings_cannot_be_read() {
+    let ctx = Context::default();
+    install(&ctx);
+    let monitor = Monitor::without_workers(ctx.clone());
+    let mut v = View::snapshot(&monitor.lock(), &Page::Home);
+    let original = (v.settings.sample_rate, v.settings.graph_history);
+    for (error, editable) in [
+        (Some(SettingsError::Read("read".into())), false),
+        (Some(SettingsError::Write("write".into())), true),
+        (None, true),
+    ] {
+        v.settings_error = error;
+        let draw = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut values = original;
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    values = Desktop::graph_preferences(ui, &v);
+                });
+            });
+            (values, output)
+        };
+        let (_, frame) = draw(vec![]);
+        for (name, selected) in [
+            ("100 ms", (SampleRate::Fast, original.1)),
+            ("5 min", (original.0, History::Long)),
+        ] {
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.pos + t.galley.size() / 2.)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                let (values, _) = draw(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+                assert_eq!(
+                    values,
+                    if editable && !pressed {
+                        selected
+                    } else {
+                        original
+                    }
+                );
+            }
         }
     }
 }

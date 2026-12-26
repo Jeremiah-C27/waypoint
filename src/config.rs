@@ -199,14 +199,43 @@ impl Settings {
         Self::parse(&text).ok_or_else(|| "Check the format of settings.conf.".into())
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&self, baseline: &Self) -> Result<Self, String> {
         let dir = config_dir().ok_or("No configuration directory")?;
-        self.save_in(&dir)
+        self.save_in(&dir, baseline)
     }
 
-    pub(crate) fn save_in(&self, dir: &std::path::Path) -> Result<(), String> {
-        create_private_dir(dir).map_err(|e| e.to_string())?;
-        privacy::write(dir, "settings.conf", self.render().as_bytes())
+    pub(crate) fn save_in(&self, dir: &std::path::Path, baseline: &Self) -> Result<Self, String> {
+        // A retry can come long after another window changed its preferences.
+        // Carry forward only this window's edits since the last successful save.
+        let _guard = privacy::lock(dir, ".settings.lock")?;
+        let mut current = Self::load_in(dir)?;
+        if self.sample_rate != baseline.sample_rate {
+            current.sample_rate = self.sample_rate;
+        }
+        if self.graph_history != baseline.graph_history {
+            current.graph_history = self.graph_history;
+        }
+        if self.close_to_tray != baseline.close_to_tray {
+            current.close_to_tray = self.close_to_tray;
+        }
+        if self.notifications != baseline.notifications {
+            current.notifications = self.notifications;
+        }
+        if self.review_day != baseline.review_day {
+            current.review_day = self.review_day;
+        }
+        if self.interval != baseline.interval {
+            current.interval = self.interval;
+        }
+        if self.public_ip != baseline.public_ip || self.onboarded != baseline.onboarded {
+            current.public_ip = self.public_ip;
+        } else if self.onboarded && !current.onboarded {
+            // A reset or replacement file has no confirmed public IP choice.
+            current.public_ip = false;
+        }
+        current.onboarded |= self.onboarded;
+        privacy::write(dir, "settings.conf", current.render().as_bytes())?;
+        Ok(current)
     }
 }
 
@@ -415,16 +444,39 @@ mod tests {
     }
 
     #[test]
+    fn saving_a_graph_edit_rechecks_a_replaced_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let baseline = Settings {
+            onboarded: true,
+            public_ip: true,
+            ..Settings::default()
+        };
+        let edited = Settings {
+            graph_history: History::Long,
+            ..baseline.clone()
+        };
+        fs::write(&path, "public_ip=invalid").unwrap();
+        assert!(edited.save_in(dir.path(), &baseline).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "public_ip=invalid");
+        fs::write(&path, "onboarded=false\npublic_ip=true").unwrap();
+        let actual = edited.save_in(dir.path(), &baseline).unwrap();
+        assert!(actual.onboarded && !actual.public_ip);
+        assert_eq!(actual.graph_history, History::Long);
+        assert_eq!(Settings::load_in(dir.path()).unwrap(), actual);
+    }
+
+    #[test]
     fn settings_replace_privately_without_reusing_another_writers_temp_file() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("Waypoint");
         let mut settings = Settings::default();
-        settings.save_in(&dir).unwrap();
+        let saved = settings.save_in(&dir, &settings).unwrap();
         let path = dir.join("settings.conf");
         let other = dir.join("settings.conf.tmp");
         fs::write(&other, b"in progress").unwrap();
         settings.public_ip = true;
-        settings.save_in(&dir).unwrap();
+        settings.save_in(&dir, &saved).unwrap();
         assert_eq!(fs::read(other).unwrap(), b"in progress");
         assert_eq!(
             Settings::parse(&fs::read_to_string(&path).unwrap()),

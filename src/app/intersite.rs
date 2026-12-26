@@ -20,6 +20,12 @@ pub(super) struct Panel {
     iperf_available: Option<(Instant, bool)>,
     results: VecDeque<String>,
     notice: Option<String>,
+    deferred: VecDeque<Measurement>,
+}
+
+enum Measurement {
+    Sample(Instant, SystemTime, Option<Duration>, bool),
+    Benchmark(SystemTime, f32),
 }
 
 struct Run {
@@ -245,25 +251,31 @@ impl Panel {
         Ok(())
     }
 
-    pub(super) fn tick(&mut self, ctx: &Context, history: &mut history::Panel) {
+    pub(super) fn tick(&mut self, ctx: &Context, history: Option<&mut history::Panel>) {
         if self.running.is_some() {
             ctx.request_repaint_after(Duration::from_millis(350));
         }
         self.drain_history(history);
     }
 
-    pub(super) fn drain_history(&mut self, history: &mut history::Panel) {
+    pub(super) fn drain_history(&mut self, history: Option<&mut history::Panel>) {
         let previous_count = self.samples.len();
         if let Some(run) = &self.running {
             loop {
                 match run.updates.try_recv() {
                     Ok(Event::Sample(start, r)) => {
-                        history.inter_site(start, r.at, r.result.ok(), self.samples.is_empty());
+                        self.deferred.push_back(Measurement::Sample(
+                            start,
+                            r.at,
+                            r.result.ok(),
+                            self.samples.is_empty(),
+                        ));
                         self.samples.push(r);
                     }
                     Ok(Event::Test(msg, rate)) => {
                         if let Some(rate) = rate {
-                            history.benchmark(rate);
+                            self.deferred
+                                .push_back(Measurement::Benchmark(SystemTime::now(), rate));
                         }
                         self.results.push_front(msg);
                         self.results.truncate(10);
@@ -286,6 +298,20 @@ impl Panel {
         }
         if self.samples.len() != previous_count {
             self.summary = stats(&self.samples);
+        }
+        if let Some(history) = history {
+            for measurement in self.deferred.drain(..) {
+                match measurement {
+                    Measurement::Sample(start, at, result, first) => {
+                        history.inter_site(start, at, result, first)
+                    }
+                    Measurement::Benchmark(at, rate) => history.benchmark(at, rate),
+                }
+            }
+        } else {
+            // Keep at most one full hour of five-second readings during a keyring prompt.
+            let discard = self.deferred.len().saturating_sub(3600 / 5);
+            self.deferred.drain(..discard);
         }
     }
 
@@ -430,6 +456,44 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watches_and_benchmarks_finish_before_history_unlocks() {
+        let mut panel = Panel::default();
+        let ctx = Context::default();
+        for watching in [true, false] {
+            let (tx, updates) = mpsc::channel();
+            panel.running = Some(Run {
+                stop: mpsc::channel().0,
+                watching,
+                updates,
+                caption: String::new(),
+            });
+            if watching {
+                tx.send(Event::Sample(
+                    Instant::now(),
+                    Reading {
+                        at: SystemTime::now(),
+                        result: Ok(Duration::from_millis(12)),
+                        route: None,
+                        path: None,
+                    },
+                ))
+                .unwrap();
+                tx.send(Event::Done("Finished")).unwrap();
+            } else {
+                tx.send(Event::Test("20 Mb/s".into(), Some(20.))).unwrap();
+            }
+            panel.tick(&ctx, None);
+            assert!(panel.running.is_none());
+        }
+        assert_eq!(panel.notice.as_deref(), Some("Finished"));
+        assert!(panel.summary.contains("12.0 ms"));
+        assert_eq!(panel.results[0], "20 Mb/s");
+        assert_eq!(panel.deferred.len(), 2);
+        panel.tick(&ctx, Some(&mut history::Panel::default()));
+        assert!(panel.deferred.is_empty());
+    }
 
     #[test]
     fn stopped_watch_does_not_promise_more_checks() {

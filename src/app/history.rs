@@ -1,7 +1,7 @@
 //! Bounded summaries of existing measurements. Never retain identities, raw
 //! probe errors, destinations or network configuration in the history file.
 use super::*;
-use config::privacy::HistoryWriter;
+use config::privacy::{HistoryLoad, HistoryWriter};
 use serde::{Deserialize, Serialize};
 
 const DAY: u64 = 1440;
@@ -180,7 +180,8 @@ impl Latency {
 #[derive(Default)]
 pub(super) struct Panel {
     log: Log,
-    loading: Job<Result<(Log, HistoryWriter), String>>,
+    loading: Job<HistoryLoad<Log>>,
+    retry_load: Option<Instant>,
     writer: Option<HistoryWriter>,
     saving: Option<std::thread::JoinHandle<(HistoryWriter, bool)>>,
     removal_pending: bool,
@@ -211,10 +212,11 @@ impl Desktop {
     pub(super) fn record_history(&mut self, ctx: &Context, v: &View) {
         let panel = &mut self.history;
         let now = seconds(SystemTime::now());
-        if !panel.storage(ctx, now) {
+        let ready = self.inventory_startup.is_none() && panel.storage(ctx, now);
+        self.intersite.tick(ctx, ready.then_some(panel));
+        if !ready {
             return;
         }
-        self.intersite.tick(ctx, panel);
         self.collect_history(ctx, v, now);
         for event in std::mem::take(&mut self.history.alerts)
             .into_iter()
@@ -283,7 +285,7 @@ impl Drop for Desktop {
         }
         panel.finish_write();
         if panel.log.keep {
-            self.intersite.drain_history(panel);
+            self.intersite.drain_history(Some(panel));
             let now = seconds(SystemTime::now());
             panel.capture(&self.m, Instant::now(), now);
             panel.log.trim(now);
@@ -460,15 +462,21 @@ impl Panel {
             }
         }
     }
-    pub(super) fn benchmark(&mut self, rate: f32) {
-        self.event(seconds(SystemTime::now()), Event::Benchmark(rate));
+    pub(super) fn benchmark(&mut self, at: SystemTime, rate: f32) {
+        self.event(seconds(at), Event::Benchmark(rate));
     }
     fn storage(&mut self, ctx: &Context, now: u64) -> bool {
         if !self.ready {
             if let Some(result) = self.loading.poll() {
-                self.ready = true;
                 match result {
-                    Ok((mut data, writer)) => {
+                    Ok(None) => {
+                        let delay = Duration::from_secs(1);
+                        self.retry_load = Some(Instant::now() + delay);
+                        ctx.request_repaint_after(delay);
+                        return false;
+                    }
+                    Ok(Some((mut data, writer))) => {
+                        self.ready = true;
                         self.writer = Some(writer);
                         if !data.keep {
                             return true;
@@ -485,10 +493,20 @@ impl Panel {
                         self.log = data;
                         self.saved = Some(Instant::now());
                     }
-                    Err(_) => self.storage_error = true,
+                    Err(_) => {
+                        self.ready = true;
+                        self.storage_error = true;
+                    }
                 }
             } else {
+                if let Some(retry) = self.retry_load
+                    && let Some(delay) = retry.checked_duration_since(Instant::now())
+                {
+                    ctx.request_repaint_after(delay);
+                    return false;
+                }
                 if !self.loading.busy() {
+                    self.retry_load = None;
                     self.loading.start(HistoryWriter::open);
                 }
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -1036,24 +1054,48 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn deletion_invalidates_other_windows_and_survives_restart() {
-        // Isolate the real inventory path without changing other tests' environment.
-        let Some(root) = std::env::var_os("WAYPOINT_HISTORY_TEST_DIR") else {
-            let dir = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env("XDG_CONFIG_HOME", dir.path())
-                .env("WAYPOINT_HISTORY_TEST_DIR", dir.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-            assert!(dir.path().join("waypoint/.history-generation").is_file());
+    fn history_load_retries_a_busy_inventory_and_restores_saved_events() {
+        let Some(dir) = config::privacy::history_test_dir() else {
             return;
         };
-        assert_eq!(std::env::var_os("XDG_CONFIG_HOME"), Some(root.clone()));
-        let path = std::path::PathBuf::from(root).join("waypoint/history-v1.json");
+        let (_, mut writer) = HistoryWriter::open::<Log>().unwrap().unwrap();
+        let mut log = Log {
+            keep: true,
+            ..Default::default()
+        };
+        log.push(100, Event::Online);
+        writer.persist(Some(&log)).unwrap();
+        let guard = std::fs::File::open(dir.join(".inventory.lock")).unwrap();
+        guard.try_lock().unwrap();
+        let result = HistoryWriter::open::<Log>();
+        assert!(matches!(result, Ok(None)));
+        drop(guard);
+
+        let ctx = Context::default();
+        let mut panel = Panel::default();
+        panel.loading.start(move || result);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !panel.storage(&ctx, 110) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panel.log.keep && !panel.storage_error);
+        assert_eq!(panel.log.events[0], (100, Event::Online));
+        panel.log.keep = false;
+        panel.flush = true;
+        panel.persist_final().unwrap();
+        assert!(!dir.join("history-v1.json").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_invalidates_other_windows_and_survives_restart() {
+        let Some(dir) = config::privacy::history_test_dir() else {
+            return;
+        };
+        let path = dir.join("history-v1.json");
         let open = || {
-            let (log, writer) = HistoryWriter::open().unwrap();
+            let (log, writer) = HistoryWriter::open().unwrap().unwrap();
             Panel {
                 log,
                 writer: Some(writer),

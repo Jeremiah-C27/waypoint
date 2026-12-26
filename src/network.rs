@@ -710,13 +710,23 @@ impl<T: Send + 'static> Job<T> {
     }
 
     pub fn start(&mut self, f: impl FnOnce() -> T + Send + 'static) -> bool {
+        self.start_with_wake(f, || {})
+    }
+
+    pub fn start_with_wake(
+        &mut self,
+        f: impl FnOnce() -> T + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> bool {
         if self.busy() {
             return false;
         }
         let (tx, rx) = mpsc::channel();
         self.0 = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(f());
+            if tx.send(f()).is_ok() {
+                wake();
+            }
         });
         true
     }

@@ -94,6 +94,7 @@ pub struct State {
     pub speeds: VecDeque<(SystemTime, Speed)>,
     pub history: VecDeque<CheckRecord>,
     pub settings: Settings,
+    saved_settings: Settings,
     pub settings_error: Option<SettingsError>,
     pub tray: bool,
     pub tailscale: TailscaleState,
@@ -400,6 +401,7 @@ impl Monitor {
                 speed: SpeedState::Idle,
                 speeds: VecDeque::new(),
                 history: VecDeque::new(),
+                saved_settings: settings.clone(),
                 settings,
                 settings_error: None,
                 tray: false,
@@ -514,6 +516,7 @@ impl Monitor {
         let mut s = self.lock();
         match loaded {
             Ok(settings) => {
+                s.saved_settings = settings.clone();
                 s.settings = settings;
                 s.settings_error = None;
                 if s.public_lookup() {
@@ -540,7 +543,7 @@ impl Monitor {
     fn retry_settings_with(
         &self,
         load: impl FnOnce() -> Result<Settings, String>,
-        save: impl FnOnce(&Settings) -> Result<(), String>,
+        save: impl FnOnce(&Settings, &Settings) -> Result<Settings, String>,
     ) {
         let issue = self.lock().settings_error.clone();
         match issue {
@@ -557,35 +560,48 @@ impl Monitor {
     fn update_settings_with(
         &self,
         f: impl FnOnce(&mut Settings),
-        save: impl FnOnce(&Settings) -> Result<(), String>,
+        save: impl FnOnce(&Settings, &Settings) -> Result<Settings, String>,
     ) {
-        let snapshot = {
+        let (snapshot, baseline) = {
             let mut s = self.lock();
             // A failed read must never let UI changes overwrite the original file.
             if matches!(s.settings_error, Some(SettingsError::Read(_))) {
                 return;
             }
-            let was_public = s.public_lookup();
-            f(&mut s.settings);
-            if !s.settings.notifications {
-                s.loss_notified = false;
-            }
-            if s.public_lookup() != was_public {
-                if let Some(checks) = &mut s.checks {
-                    checks.public_ip = None;
-                }
-                for record in &mut s.history {
-                    record.checks.public_ip = None;
-                }
-                if s.public_lookup() {
-                    self.poke(false, true);
-                }
-            }
-            s.settings.clone()
+            self.edit_settings(&mut s, f);
+            (s.settings.clone(), s.saved_settings.clone())
         };
-        let result = save(&snapshot);
-        self.lock().settings_error = result.err().map(SettingsError::Write);
+        let result = save(&snapshot, &baseline);
+        let mut s = self.lock();
+        match result {
+            Ok(saved) => {
+                s.saved_settings = saved.clone();
+                s.settings_error = None;
+                self.edit_settings(&mut s, |settings| *settings = saved);
+            }
+            Err(error) => s.settings_error = Some(SettingsError::Write(error)),
+        }
+        drop(s);
         self.changed();
+    }
+
+    fn edit_settings(&self, s: &mut State, f: impl FnOnce(&mut Settings)) {
+        let was_public = s.public_lookup();
+        f(&mut s.settings);
+        if !s.settings.notifications {
+            s.loss_notified = false;
+        }
+        if s.public_lookup() != was_public {
+            if let Some(checks) = &mut s.checks {
+                checks.public_ip = None;
+            }
+            for record in &mut s.history {
+                record.checks.public_ip = None;
+            }
+            if s.public_lookup() {
+                self.poke(false, true);
+            }
+        }
     }
 
     pub fn set_tray(&self, ok: bool) {

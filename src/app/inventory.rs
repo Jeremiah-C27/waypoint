@@ -10,8 +10,7 @@ struct Saved {
 
 impl Saved {
     fn load() -> Result<Self, String> {
-        config::privacy::prepare()?;
-        Ok(Self {
+        config::privacy::load_profiles(|| Self {
             targets: destination::DestinationPage::load(),
             servers: ipmi::Panel::load(),
             accounts: tailnets::Panel::load(),
@@ -26,14 +25,23 @@ pub(super) struct Startup {
 }
 
 impl Startup {
-    pub(super) fn begin() -> Self {
+    pub(super) fn begin(ctx: &Context) -> Self {
         let mut startup = Self::default();
-        startup.start(Saved::load);
+        startup.start(ctx, Saved::load);
         startup
     }
 
-    fn start(&mut self, load: impl FnOnce() -> Result<Saved, String> + Send + 'static) {
-        if self.job.start(load) {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        load: impl FnOnce() -> Result<Saved, String> + Send + 'static,
+    ) {
+        // The desktop may already be hidden in the tray when the keyring unlocks.
+        let ctx = ctx.clone();
+        if self
+            .job
+            .start_with_wake(load, move || ctx.request_repaint())
+        {
             self.error = None;
         }
     }
@@ -55,7 +63,7 @@ impl Startup {
             if let Some(error) = &self.error {
                 ui.colored_label(WARNING, error);
                 if Button::new("Retry").size(Size::Small).show(ui).clicked() {
-                    self.start(Saved::load);
+                    self.start(ui.ctx(), Saved::load);
                     ui.ctx().request_repaint();
                 }
             } else {
@@ -93,8 +101,10 @@ mod tests {
         let ctx = Context::default();
         let mut startup = Startup::default();
         let (tx, rx) = mpsc::channel();
-        startup.start(move || rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        startup.start(|| panic!("duplicate profile read"));
+        startup.start(&ctx, move || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        });
+        startup.start(&ctx, || panic!("duplicate profile read"));
         let _ = ctx.run(Default::default(), |ctx| {
             assert!(startup.poll(ctx).is_none());
             egui::CentralPanel::default().show(ctx, |ui| startup.show(ui));
@@ -114,7 +124,7 @@ mod tests {
         };
         assert!(wait(&mut startup).is_none());
         assert_eq!(startup.error.as_deref(), Some("Keyring locked"));
-        startup.start(|| {
+        startup.start(&ctx, || {
             Ok(Saved {
                 targets: Ok(vec![]),
                 servers: Ok(vec![]),
@@ -123,5 +133,19 @@ mod tests {
         });
         assert!(wait(&mut startup).is_some());
         assert!(startup.error.is_none());
+    }
+
+    #[test]
+    fn hidden_startup_wakes_only_after_the_result_is_available() {
+        let ctx = Context::default();
+        let (wake, repaint) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = wake.send(());
+        });
+        let mut startup = Startup::default();
+        startup.start(&ctx, || Err("Keyring locked".into()));
+        repaint.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(startup.poll(&ctx).is_none());
+        assert_eq!(startup.error.as_deref(), Some("Keyring locked"));
     }
 }
