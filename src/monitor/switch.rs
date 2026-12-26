@@ -230,6 +230,17 @@ pub struct Watch {
 }
 
 impl Watch {
+    #[cfg(test)]
+    pub(crate) fn without_worker(address: SocketAddr, revision: u64) -> Self {
+        Self {
+            profile: Profile::UniFi,
+            address,
+            revision,
+            status: Arc::new(Mutex::new(Arc::new(Status::new(&[])))),
+            requests: mpsc::sync_channel(1).0,
+        }
+    }
+
     pub fn can_refresh(&self) -> bool {
         let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         !s.stopped

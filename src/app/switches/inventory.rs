@@ -92,7 +92,34 @@ pub(super) struct Target {
     via_tunnel: bool,
 }
 
+pub(super) enum TargetState {
+    Current,
+    Unconfirmed,
+    Changed(String),
+}
+
+fn device_label(d: &Switch, sites: &[Console]) -> String {
+    let location = sites
+        .iter()
+        .find(|site| Some(&site.id) == d.site.as_ref())
+        .map_or(&d.console, |site| &site.name);
+    format!("{location} · {} · {}", d.name, formatted_mac(d))
+}
+
 impl Target {
+    pub(super) fn new(d: &Switch, dir: &teleport::Directory<'_>, shared: bool) -> Option<Self> {
+        Some(Self {
+            label: device_label(d, dir.sites),
+            ip: d.address?,
+            shared,
+            subject: dir.data.subject.clone(),
+            host: d.host.clone(),
+            device: d.id.clone(),
+            site: d.site.clone(),
+            via_tunnel: dir.active.is_some(),
+        })
+    }
+
     pub(super) fn login_slot(
         &self,
         profile: crate::network::snmp::Profile,
@@ -139,16 +166,45 @@ impl Target {
         self.has_site() && (!self.shared || self.via_tunnel)
     }
 
-    pub fn current(&self, dir: &teleport::Directory<'_>, extra: &[Switch]) -> bool {
-        self.subject == dir.data.subject
-            && self.via_tunnel == dir.active.is_some()
-            && dir.data.switches.iter().chain(extra).any(|d| {
-                self.device == d.id
-                    && self.host == d.host
-                    && self.site == d.site
-                    && Some(self.ip) == d.address
-                    && can_target(dir.active, dir.routes, d)
-            })
+    pub(super) fn check(&self, dir: &teleport::Directory<'_>, extra: &[Switch]) -> TargetState {
+        if self.subject != dir.data.subject {
+            return TargetState::Changed("The UniFi account changed.".into());
+        }
+        if self.via_tunnel != dir.active.is_some()
+            || (self.via_tunnel && dir.active != self.site.as_deref())
+        {
+            return TargetState::Changed("The Teleport connection changed.".into());
+        }
+        let mut rows = dir.data.switches.iter().chain(extra);
+        let device = rows
+            .clone()
+            .find(|d| self.host == d.host && self.device == d.id && d.address.is_some());
+        if let Some(d) = device
+            && self.site == d.site
+            && Some(self.ip) == d.address
+        {
+            return if can_target(dir.active, dir.routes, d) {
+                TargetState::Current
+            } else {
+                TargetState::Changed("The switch is outside the current Teleport routes.".into())
+            };
+        }
+        // A partial sync may omit the address. A move or another device at
+        // this address in the same site is positive evidence of a change.
+        let current = device.or_else(|| {
+            rows.find(|d| self.host == d.host && self.site == d.site && Some(self.ip) == d.address)
+        });
+        if let Some(d) = current
+            && let Some(ip) = d.address
+        {
+            return TargetState::Changed(format!(
+                "Previously {} at {}. UniFi now reports {} at {ip}.",
+                self.label,
+                self.ip,
+                device_label(d, dir.sites)
+            ));
+        }
+        TargetState::Unconfirmed
     }
 }
 
@@ -422,14 +478,9 @@ impl Picker {
                             .tooltip(tip)
                             .show(ui)
                             .clicked()
-                            && let Some(ip) = d.address
+                            && let Some(target) = Target::new(d, &dir, shared)
                         {
-                            action = Some(Action::Prepare(Target {
-                                label: format!("{} · {} · {}", location(d, &sites), d.name, formatted_mac(d)),
-                                ip, shared, subject: dir.data.subject.clone(),
-                                host: d.host.clone(), device: d.id.clone(), site: d.site.clone(),
-                                via_tunnel: dir.active.is_some(),
-                            }));
+                            action = Some(Action::Prepare(target));
                         }
                         pill(ui,d.kind.label(),ACCENT_TEXT,false);
                         match d.status {
@@ -568,11 +619,11 @@ mod tests {
             busy: false,
             problem: None,
         };
-        assert!(target.current(&dir, &[]));
+        assert!(matches!(target.check(&dir, &[]), TargetState::Current));
         dir.active = Some("west");
-        assert!(!target.current(&dir, &[]));
+        assert!(matches!(target.check(&dir, &[]), TargetState::Changed(_)));
         target.via_tunnel = true;
-        assert!(target.current(&dir, &[]));
+        assert!(matches!(target.check(&dir, &[]), TargetState::Current));
         use crate::network::snmp::Profile;
         let mut shared = target.clone();
         assert!(!shared.can_restore());
@@ -608,7 +659,10 @@ mod tests {
                 _ => other.host = "another".into(),
             }
             assert!(slot != other.login_slot(Profile::UniFi), "{change}");
-            assert!(!other.current(&dir, &[]), "{change}");
+            assert!(
+                !matches!(other.check(&dir, &[]), TargetState::Current),
+                "{change}"
+            );
         }
     }
 

@@ -2,6 +2,13 @@
 use super::*;
 use crate::{monitor::switch::Lookup, network::snmp::Port};
 
+pub(super) const EXPIRED: &str =
+    "The last match has expired. Look up the cable again to confirm its current port.";
+
+pub(super) fn remaining(port: &Port, now: Instant) -> Duration {
+    (INTERVAL * 2).saturating_sub(now.saturating_duration_since(port.at))
+}
+
 #[derive(Default)]
 pub(super) struct Finder {
     loading: Job<Result<Vec<Cable>, String>>,
@@ -167,11 +174,8 @@ impl Finder {
                         "The adapter, network or switch entry changed. Check the cable and try again.",
                     ),
                     Err(problem) => banner(ui, WARNING, problem.message_for(watch.profile)),
-                    Ok(port) if port.at.elapsed() >= INTERVAL * 2 || state.failures > 0 => {
-                        description(
-                            ui,
-                            "The last match has expired. Look up the cable again to confirm its current port.",
-                        )
+                    Ok(port) if remaining(port, Instant::now()).is_zero() || state.failures > 0 => {
+                        description(ui, EXPIRED)
                     }
                     Ok(port) => {
                         learned(ui, port);

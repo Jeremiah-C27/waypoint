@@ -32,6 +32,26 @@ struct Rows {
 }
 
 impl Rows {
+    fn directory(
+        &self,
+        device: &mut Device,
+        names: impl FnOnce() -> Result<BTreeMap<u32, String>, Problem>,
+    ) -> Result<(), Problem> {
+        // A timeout on the optional name walk still publishes this poll.
+        for (&id, _) in self.egress.range(1..=4094) {
+            device.vlans.insert(id as u16, String::new());
+        }
+        if !device.vlans.is_empty() {
+            let mut names = names()?;
+            for (&id, label) in &mut device.vlans {
+                if let Some(name) = names.remove(&u32::from(id)) {
+                    *label = name;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn decode(&self, bridge: u32) -> Membership {
         let mut vlans = Membership {
             reported: self.egress.len(),
@@ -146,20 +166,9 @@ impl Session {
             }
             port.details.vlans = membership;
         }
-        if !rows.egress.is_empty() {
-            let (mut names, _) = optional(self.walk(VLAN_NAME, window, name))?;
-            for id in rows
-                .egress
-                .keys()
-                .copied()
-                .filter(|v| (1..=4094).contains(v))
-            {
-                poll.device
-                    .vlans
-                    .insert(id as u16, names.remove(&id).unwrap_or_default());
-            }
-        }
-        Ok(())
+        rows.directory(&mut poll.device, || {
+            optional(self.walk(VLAN_NAME, window, name)).map(|(names, _)| names)
+        })
     }
 }
 
@@ -201,5 +210,29 @@ mod tests {
         assert!(!rows.decode(9).complete);
         rows.egress.insert(4095, vec![0x80]);
         assert!(!rows.decode(1).all_reported());
+    }
+
+    #[test]
+    fn name_timeout_preserves_tagged_only_membership_and_numeric_directory() {
+        let rows = Rows {
+            egress: BTreeMap::from([(42, vec![0x80])]),
+            untagged: BTreeMap::from([(42, vec![0])]),
+            complete: true,
+            configured: false,
+        };
+        let mut port = crate::network::snmp::tests::baseline();
+        port.details.vlans = rows.decode(1);
+        let mut poll = Poll {
+            device: Device::default(),
+            ports: vec![(port.index, Ok(port))],
+            capped: false,
+        };
+        let metadata = rows.directory(&mut poll.device, || Err(Problem::Timeout));
+        let partial = finish_poll(poll, metadata, true).unwrap();
+        assert!(partial.device.incomplete);
+        assert_eq!(partial.device.vlans, BTreeMap::from([(42, String::new())]));
+        let details = &partial.ports[0].1.as_ref().unwrap().details;
+        assert_eq!(details.vlans.tagged, [42]);
+        assert!(details.pvid.is_none() && details.vlans.untagged.is_empty());
     }
 }

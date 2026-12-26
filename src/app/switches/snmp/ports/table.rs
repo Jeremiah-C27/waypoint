@@ -41,6 +41,31 @@ fn vlan(r: &Reading) -> Option<u16> {
     live(r)?.details.pvid
 }
 
+fn vlan_options(state: &Status) -> (std::collections::BTreeSet<u16>, Option<&'static str>) {
+    let mut ids = std::collections::BTreeSet::from_iter(state.device.vlans.keys().copied());
+    let mut membership = !ids.is_empty();
+    for port in state.ports.iter().filter_map(live) {
+        let vlans = &port.details.vlans;
+        ids.extend(port.details.pvid);
+        if state.device.vlans.is_empty() && (!vlans.tagged.is_empty() || !vlans.untagged.is_empty())
+        {
+            membership = true;
+            ids.extend(&vlans.tagged);
+            ids.extend(&vlans.untagged);
+        }
+    }
+    let hint = if membership {
+        None
+    } else if state.device.incomplete {
+        Some("VLAN membership is unavailable in this partial reading.")
+    } else {
+        Some(
+            "The switch did not return VLAN membership. Check read access to Q-BRIDGE-MIB and BRIDGE-MIB.",
+        )
+    };
+    (ids, hint)
+}
+
 fn totals(r: &Reading, sort: Sort) -> Option<u64> {
     let p = live(r)?;
     let values = if sort == Errors { p.errors } else { p.discards };
@@ -346,9 +371,7 @@ impl View {
     }
 
     fn vlan_picker(&mut self, ui: &mut Ui, state: &Status) {
-        let mut vlans = std::collections::BTreeSet::new();
-        vlans.extend(state.device.vlans.keys().copied());
-        vlans.extend(state.ports.iter().filter_map(vlan));
+        let (vlans, hint) = vlan_options(state);
         let caption = |id: u16| {
             let name = state.device.vlans.get(&id).filter(|s| !s.is_empty());
             name.map_or_else(
@@ -432,11 +455,8 @@ impl View {
                 description(ui, &format!("{} VLANs reported", vlans.len()));
             }
         });
-        if state.device.vlans.is_empty() {
-            description(
-                ui,
-                "The switch did not return VLAN membership. Check read access to Q-BRIDGE-MIB and BRIDGE-MIB.",
-            );
+        if let Some(hint) = hint {
+            description(ui, hint);
         }
     }
 
@@ -607,6 +627,27 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_picker_includes_tagged_only_ids_without_a_missing_membership_warning() {
+        let mut port = crate::network::snmp::tests::baseline();
+        port.details.vlans.tagged.push(42);
+        let mut state = Status::snapshot(crate::network::snmp::Poll {
+            device: crate::network::snmp::Device {
+                incomplete: true,
+                ..Default::default()
+            },
+            ports: vec![(port.index, Ok(port))],
+            capped: false,
+        })
+        .unwrap();
+        for directory in [None, Some((42, String::new()))] {
+            state.device.vlans.extend(directory);
+            let (ids, hint) = vlan_options(&state);
+            assert_eq!(ids.into_iter().collect::<Vec<_>>(), [42]);
+            assert!(hint.is_none());
+        }
+    }
 
     #[test]
     fn every_measurement_fits_in_the_header_and_all_compact_rows() {

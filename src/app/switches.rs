@@ -70,7 +70,9 @@ impl Switches {
     }
 
     pub(super) fn summary(&self) -> Option<(&'static str, Color32)> {
-        self.panel.summary()
+        self.panel
+            .summary()
+            .or_else(|| self.panel.paused().map(|_| ("Paused", WARNING)))
     }
 
     pub(super) fn cables(&self) -> Option<&Map> {
@@ -213,6 +215,9 @@ impl Switches {
             }
             ui.add_space(10.);
             if self.picker.open {
+                if let Some(reason) = self.panel.paused() {
+                    banner(ui, WARNING, reason);
+                }
                 match self.picker.show(ui, dir, allowed, self.panel.can_prepare()) {
                     Some(inventory::Action::Prepare(target))
                         if self.panel.prepare(target.ip, target.shared) =>
