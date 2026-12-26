@@ -28,7 +28,7 @@ The portable archive includes `dependencies.json` with compiler versions, input 
 
 The 0.3.x client checks the configured HTTPS site at startup and every six hours while running. Settings offers a manual check, a badge, full plain-text release notes, a six-hour reminder delay and a link to the configured download page. A local build without a site skips the check. The feed cannot select an executable or download URL. The legacy 0.1.0 Linux release reads the system package cache hourly and shows the candidate version, notes and a copyable upgrade command. Cache refresh depends on the OS.
 
-Waypoint never silently installs software. Interactive Windows Setup presents notes before installation. On Linux, users who enrolled with install.sh can review the notes and use their normal updater. A direct DEB or RPM does not enroll a machine. Existing OS policies, unattended upgrades and silent WinGet commands can bypass in-app review. Nothing in the installer enables unattended upgrades.
+Waypoint never silently installs software. Interactive Windows Setup presents notes before installation. On Linux, users who enrolled with install.sh can review the notes and use their normal updater. A direct DEB or RPM does not enroll a machine. For a standalone installation, select **Open downloads** and install the newer package or extract the archive matching your installation. Existing OS policies, unattended upgrades and silent WinGet commands can bypass in-app review. Nothing in the installer enables unattended upgrades.
 
 ## Stage a future release
 

@@ -42,6 +42,10 @@ trap 'kill "$pid" "$session" 2>/dev/null || true; wait "$pid" || true' EXIT
 window=$(timeout 25 xdotool search --sync --onlyvisible --name '^Waypoint$' | head -1)
 sleep 3
 shot welcome
+# Welcome must not dispatch the first network action through the palette.
+key ctrl+k
+key Return
+test ! -f "$on"
 key Escape
 grep -q '^onboarded=true' "$XDG_CONFIG_HOME/waypoint/settings.conf"
 wait_for 'test -s "$XDG_RUNTIME_DIR/tray-items"'
@@ -120,6 +124,9 @@ key Return
 wait_for 'test -f "$on"'
 sleep 1.5
 shot connected
+key ctrl+shift+z
+key ctrl+alt+z
+test -f "$on"
 key ctrl+z
 wait_for 'test ! -f "$on"'
 key ctrl+2
@@ -215,7 +222,10 @@ tray_click "127.0.0.1 · TCP $port"
 wait_for 'test -e "$XDG_RUNTIME_DIR/attempt-2"'
 wait "$listener"
 sleep 1
+# Saving twice keeps the destination. Only Remove saved deletes it.
 key ctrl+s
+grep -q "$port" "$targets"
+xdotool mousemove --window "$window" 490 333 click 1
 wait_for '! grep -q "$port" "$targets"'
 key ctrl+5
 sleep 1
@@ -335,6 +345,8 @@ key ctrl+r
 sleep 3
 shot stale
 rm "$XDG_RUNTIME_DIR/nm/fail"
+key ctrl+r
+sleep 1
 palette "connect amst"
 wait_for 'test -f "$on"'
 sleep 2
