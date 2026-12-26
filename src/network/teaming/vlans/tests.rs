@@ -209,3 +209,57 @@ fn vlan_parents_are_protected_by_name_or_saved_profile() {
     inv.profiles[0].parent = SAVED.into();
     assert!(inv.check_parent("bond1").is_err());
 }
+
+#[test]
+fn bonds_sharing_an_interface_keep_distinct_vlan_and_route_ownership() {
+    let mut raw = super::super::tests::raw();
+    raw.default_devices.insert("bond0".into());
+    let mut snap = assemble(&raw);
+    let active = snap.teams[0].clone();
+    let mut inactive = active.clone();
+    inactive.uuid = Some(NIC.into());
+    inactive.active = false;
+    inactive.kernel = None;
+    inactive.members[0].port_active = false;
+    inactive.members[0].port = Some(OTHER.into());
+    snap.teams.push(inactive.clone());
+    let mut inv = Inventory::new(&snap);
+    let review = |team: &Team, inventory: &Inventory| {
+        let m = &team.members[0];
+        Removal::from_snapshot(
+            &snap,
+            team.key(),
+            &m.device,
+            m.port.as_deref().unwrap(),
+            inventory,
+        )
+        .unwrap()
+    };
+    for (parent, running) in [
+        (active.key(), true),
+        ("bond0", true),
+        (active.key(), false),
+        (inactive.key(), false),
+    ] {
+        let row = ConnRow {
+            uuid: SAVED.into(),
+            kind: "vlan".into(),
+            device: Some("lan30".into()),
+            active: running,
+            name: "Guest".into(),
+        };
+        let fields = Fields::from([
+            ("vlan.id".into(), "30".into()),
+            ("vlan.parent".into(), parent.into()),
+        ]);
+        inv.profiles =
+            vec![Profile::read(&row, &fields, &HashSet::from(["lan30".into()])).unwrap()];
+        for team in [&active, &inactive] {
+            let result = review(team, &inv);
+            let owns_vlan = parent == team.key() || (parent == "bond0" && team.active);
+            assert_eq!(result.default_route, team.active);
+            assert_eq!(!result.vlans.is_empty(), owns_vlan);
+            assert_eq!(inv.check_parent(team.key()).is_err(), owns_vlan);
+        }
+    }
+}

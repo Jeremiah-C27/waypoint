@@ -315,16 +315,6 @@ fn lacp_member_outside_the_aggregate_degrades_the_team() {
 fn removal_rechecks_degraded_failover_pairs_and_requires_acknowledgment() {
     let mut input = raw();
     input.kernel.insert("bond0".into(), parse_proc(AB_PROC));
-    let removing = |data: &Raw, device, port| {
-        Removal::from_snapshot(
-            &assemble(data),
-            BOND,
-            device,
-            port,
-            #[cfg(not(windows))]
-            &vlans::Inventory::default(),
-        )
-    };
     let active = removing(&input, "eth2", PORT2).unwrap();
     assert!(active.remaining().0.is_empty());
     assert!(active.remaining().1.is_empty());
@@ -351,6 +341,83 @@ fn removal_rechecks_degraded_failover_pairs_and_requires_acknowledgment() {
             .unwrap()
             .needs_acknowledgment()
     );
+}
+
+fn removing(data: &Raw, device: &str, port: &str) -> Result<Removal, String> {
+    Removal::from_snapshot(
+        &assemble(data),
+        BOND,
+        device,
+        port,
+        #[cfg(not(windows))]
+        &vlans::Inventory::default(),
+    )
+}
+
+#[test]
+fn removal_rejects_saved_bindings_that_disagree_with_the_active_device() {
+    let mut input = raw();
+    input.kernel.insert("bond0".into(), parse_proc(AB_PROC));
+    input
+        .details
+        .get_mut(PORT2)
+        .unwrap()
+        .insert("connection.interface-name".into(), "eth3".into());
+    // eth2 is still the live port. It must not reappear as a surviving kernel-only link.
+    assert!(removing(&input, "eth3", PORT2).is_err());
+    assert!(removing(&input, "eth2", PORT2).is_err());
+    assert!(removing(&input, "eth1", PORT1).is_err());
+    assert_eq!(assemble(&input).team(BOND).unwrap().capacity(), None);
+}
+
+#[test]
+fn removal_rechecks_the_kernel_master_of_both_selected_and_surviving_ports() {
+    let mut input = raw();
+    input.kernel.insert("bond0".into(), parse_proc(AB_PROC));
+    for device in ["eth1", "eth2"] {
+        input.sys.entry(device.into()).or_default().master = Some("bond0".into());
+    }
+    let reviewed = removing(&input, "eth1", PORT1).unwrap();
+    assert_eq!(reviewed.remaining().0, ["eth2"]);
+    for device in ["eth1", "eth2"] {
+        input.sys.get_mut(device).unwrap().master = Some("bond1".into());
+        assert!(removing(&input, "eth1", PORT1).is_err());
+        input.sys.get_mut(device).unwrap().master = None;
+        let changed = removing(&input, "eth1", PORT1).unwrap();
+        assert!(reviewed.preflight(&changed, true).is_err());
+        input.sys.get_mut(device).unwrap().master = Some("bond0".into());
+    }
+}
+
+#[test]
+fn duplicate_port_profiles_are_reviewed_by_uuid_and_count_a_device_once() {
+    const OTHER: &str = "aaaaaaaa-0000-0000-0000-000000000005";
+    let mut input = raw();
+    let mut duplicate = input.connections[1].clone();
+    duplicate.uuid = OTHER.into();
+    duplicate.active = false;
+    duplicate.device = None;
+    input.connections.insert(1, duplicate);
+    input
+        .details
+        .insert(OTHER.into(), input.details[PORT1].clone());
+    let active = removing(&input, "eth1", PORT1).unwrap();
+    let saved = removing(&input, "eth1", OTHER).unwrap();
+    assert!(active.port_active);
+    assert!(!saved.port_active);
+    assert!(active.remaining().0.is_empty());
+    assert_eq!(saved.remaining().0, ["eth1"]);
+    assert!(active.preflight(&saved, true).is_err());
+    assert!(removing(&input, "eth2", OTHER).is_err());
+    assert_eq!(saved.team.capacity(), Some(1000));
+    input.connections[1].active = true;
+    input.connections[1].device = Some("eth1".into());
+    input.kernel.get_mut("bond0").unwrap().min_links = Some(2);
+    let remaining = removing(&input, "eth2", PORT2).unwrap();
+    assert_eq!(remaining.remaining().0, ["eth1"]);
+    assert_eq!(remaining.team.adapter_count(), 2);
+    assert_eq!(remaining.team.capacity(), Some(1000));
+    assert!(remaining.needs_acknowledgment());
 }
 
 #[test]

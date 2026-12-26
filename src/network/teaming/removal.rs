@@ -4,7 +4,8 @@ use super::*;
 pub struct Removal {
     pub team: Team,
     pub device: String,
-    port: String,
+    pub port: String,
+    pub port_active: bool,
     pub default_route: bool,
     #[cfg(not(windows))]
     pub vlans: Vec<vlans::Profile>,
@@ -42,19 +43,30 @@ impl Removal {
             .iter()
             .find(|t| t.uuid.as_deref() == Some(uuid))
             .ok_or(stale)?;
-        let mut selected = team.members.iter().filter(|m| m.device == device);
-        if selected.next().and_then(|m| m.port.as_deref()) != Some(port)
-            || selected.next().is_some()
-        {
+        let mut ports = team
+            .members
+            .iter()
+            .filter(|m| m.port.as_deref() == Some(port));
+        let selected = ports.next().filter(|m| m.device == device).ok_or(stale)?;
+        if ports.next().is_some() {
             return Err(stale.into());
+        }
+        if team.device_conflict
+            || team
+                .members
+                .iter()
+                .any(|m| m.port_active && team.master_mismatch(m))
+        {
+            return Err("The saved team and current adapter assignments disagree. Refresh and review the team before removing a port.".into());
         }
         Ok(Self {
             team: team.clone(),
             device: device.into(),
             port: port.into(),
+            port_active: selected.port_active,
             default_route: snap.carries_internet(team),
             #[cfg(not(windows))]
-            vlans: inventory.dependents(uuid),
+            vlans: inventory.dependents(team),
         })
     }
 
@@ -89,8 +101,8 @@ impl Removal {
                 .as_ref()
                 .is_some_and(|k| k.up == Some(true) && k.mode.is_some())
         {
-            for m in &self.team.members {
-                if m.device == self.device || !m.port_active || !self.team.carrying(m) {
+            for m in self.team.carrying_members() {
+                if self.port_active && m.device == self.device {
                     continue;
                 }
                 if self.team.mode() == Mode::ActiveBackup && !m.current {
@@ -130,6 +142,12 @@ impl Removal {
         }
         if let Err(e) = delete(&self.port) {
             return Outcome::Failed(format!("Could not remove {device}: {e}"));
+        }
+        if !self.port_active {
+            return Outcome::Done(format!(
+                "Removed the saved port for {device} from {}",
+                self.team.name
+            ));
         }
         let removed = format!("Removed {device} from {}", self.team.name);
         match restore(&snap, device, None) {

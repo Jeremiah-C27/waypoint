@@ -150,16 +150,22 @@ enum Confirm {
     },
 }
 
+fn port_description(port: &str, active: bool) -> String {
+    let state = if active { "Active" } else { "Inactive" };
+    format!("{state} port profile  ·  {port}")
+}
+
 fn removal_details(review: &Removal) -> String {
     let (live, standby) = review.remaining();
-    let mut lines = vec![format!(
+    let mut lines = vec![port_description(&review.port, review.port_active)];
+    lines.push(format!(
         "Remaining forwarding links  ·  {}",
         if live.is_empty() {
             "none confirmed".into()
         } else {
             live.join(", ")
         }
-    )];
+    ));
     if !standby.is_empty() {
         lines.push(format!("Linked standby  ·  {}", standby.join(", ")));
     }
@@ -736,11 +742,11 @@ impl TeamingPage {
                                 label(ui, mono_text(format!("Partner  {mac}"), 12., TEXT_2));
                             }
                         }
-                        let links = t.members.iter().filter(|m| t.carrying(m)).count();
+                        let links = t.carrying_members().count();
                         label(
                             ui,
                             text(
-                                format!("{links} of {} links forwarding", t.members.len()),
+                                format!("{links} of {} links forwarding", t.adapter_count()),
                                 13.,
                                 Weight::Medium,
                                 TEXT_2,
@@ -886,6 +892,7 @@ impl TeamingPage {
                 });
                 cell(ui, cols[3], |ui| {
                     let role = match (t.mode(), mem.link, &t.kernel) {
+                        _ if !mem.port_active => "Saved only",
                         (_, _, None) => "—",
                         (_, Some(false), _) => "Waiting for link",
                         (Mode::ActiveBackup, _, _) if mem.current => "Active",
@@ -934,6 +941,23 @@ impl TeamingPage {
                     });
                 }
             });
+            if let Some(port) = &mem.port
+                && t.members
+                    .iter()
+                    .any(|other| other.device == mem.device && other.port != mem.port)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(12.);
+                    ui.add(
+                        egui::Label::new(mono_text(
+                            port_description(port, mem.port_active),
+                            12.,
+                            TEXT_2,
+                        ))
+                        .wrap(),
+                    );
+                });
+            }
             cable_hint(ui, cables, &mem.device);
         }
     }
@@ -1083,10 +1107,14 @@ impl TeamingPage {
                         *review = Some(result.map(Box::new));
                     }
                     let (title, body) = match review {
-                        Some(Ok(r)) => (
-                            format!("Remove {} from {}?", r.device, r.team.name),
-                            removal_details(r),
-                        ),
+                        Some(Ok(r)) => {
+                            let title = if r.port_active {
+                                format!("Remove {} from {}?", r.device, r.team.name)
+                            } else {
+                                format!("Remove saved port for {} from {}?", r.device, r.team.name)
+                            };
+                            (title, removal_details(r))
+                        }
                         Some(Err(e)) => ("Cannot review removal".into(), e.clone()),
                         None if loading.busy() => {
                             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1100,7 +1128,12 @@ impl TeamingPage {
                             "Refresh and try again.".into(),
                         ),
                     };
-                    (title, body, "Remove adapter")
+                    let action = if matches!(review, Some(Ok(r)) if !r.port_active) {
+                        "Remove profile"
+                    } else {
+                        "Remove adapter"
+                    };
+                    (title, body, action)
                 }
                 Confirm::Add { team, device, .. } => (
                     format!("Add {device} to {team}?"),
@@ -1129,7 +1162,7 @@ impl TeamingPage {
                     if let Confirm::Remove { review, acknowledged, .. } = &mut c {
                         enabled = match review {
                             Some(Ok(r)) if r.needs_acknowledgment() => {
-                                let warning = if r.team.members.len() == 1 {
+                                let warning = if r.port_active && r.team.adapter_count() == 1 {
                                     "This is the last adapter. Team traffic will stop and you may lose remote access."
                                 } else {
                                     "Continuity is uncertain. The team and its VLANs may lose connectivity, including remote access."

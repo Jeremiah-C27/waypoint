@@ -83,7 +83,7 @@ impl Team {
             online
                 && !m.id.is_empty()
                 && m.up == Some(true)
-                && m.role == "Active"
+                && matches!(m.role.as_str(), "Active" | "Standby")
                 && m.status == "Active"
         })
     }
@@ -356,10 +356,11 @@ impl Inventory {
                 if selected.next().is_some() || !literal(&member.name) {
                     return Err(stale);
                 }
+                // A promoted standby carries traffic now but may revert after a change.
                 if !matches!(change.action, Action::Activate { .. })
                     && !team
                         .active_members()
-                        .any(|m| !m.id.eq_ignore_ascii_case(id))
+                        .any(|m| m.role == "Active" && !m.id.eq_ignore_ascii_case(id))
                 {
                     return Err(
                         "No other connected, operationally active adapter would remain. Restore another link first to avoid losing remote access.",
@@ -613,6 +614,32 @@ mod tests {
         assert_eq!(team.active_speed(), Some(10_000));
         team.members[0].up = None;
         assert_eq!(team.active_speed(), None);
+    }
+
+    #[test]
+    fn promoted_standby_reports_traffic_but_cannot_authorize_a_detach_or_role_change() {
+        let mut inv = pc();
+        inv.detach_member = true;
+        inv.set_role = true;
+        let team: Team = serde_json::from_str(r#"{
+            "name":"Lab","kind":"lbfo","mode":"LACP","balance":"Dynamic","status":"Degraded",
+            "primary":true,"members":[
+                {"name":"Ethernet 1","id":"a","up":false,"speed":1000,"role":"Active","status":"Failed"},
+                {"name":"Backup","id":"b","up":true,"speed":2500,"role":"Standby","status":"Active"}
+            ]}"#).unwrap();
+        assert_eq!(team.active_speed(), Some(2500));
+        assert_eq!(team.active_members().next().unwrap().name, "Backup");
+        inv.teams = vec![team.clone()];
+        for action in [
+            Action::Detach { id: "a".into() },
+            Action::Standby { id: "a".into() },
+        ] {
+            assert!(
+                inv.validate(&Change::on(&team, action))
+                    .unwrap_err()
+                    .contains("remote access")
+            );
+        }
     }
 
     #[test]

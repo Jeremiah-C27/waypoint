@@ -182,17 +182,17 @@ impl Inventory {
             })
     }
 
-    pub(super) fn dependents(&self, key: &str) -> Vec<Profile> {
-        let name = self.aliases.get(key).map_or(key, String::as_str);
-        let mut parents = HashSet::from([key, name]);
+    pub(super) fn dependents(&self, team: &Team) -> Vec<Profile> {
+        let mut parents = HashSet::from([team.key(), team.interface.as_str()]);
         let mut found = Vec::new();
         // Stacked VLANs can in turn refer to a parent VLAN by either UUID or interface.
+        // Keep UUIDs exact, since multiple saved bonds can share one interface name.
         loop {
             let count = found.len();
             for p in &self.profiles {
                 if !p.parent.is_empty()
-                    && (parents.contains(p.parent.as_str())
-                        || parents.contains(self.parent_name(p)))
+                    && (team.active || !p.active)
+                    && parents.contains(p.parent.as_str())
                     && parents.insert(p.uuid.as_str())
                 {
                     parents.insert(p.interface.as_str());
@@ -207,11 +207,18 @@ impl Inventory {
 
     pub(super) fn check_parent(&self, key: &str) -> Result<(), String> {
         let name = self.aliases.get(key).map_or(key, String::as_str);
-        if let Some(p) = self
-            .profiles
-            .iter()
-            .find(|p| p.parent == key || self.parent_name(p) == name)
-        {
+        if let Some(p) = self.profiles.iter().find(|p| {
+            if !valid_uuid(key) {
+                return self.parent_name(p) == name;
+            }
+            p.parent == key
+                || (p.parent == name
+                    && (!p.active
+                        || self
+                            .parents
+                            .iter()
+                            .any(|n| n.profile.as_deref() == Some(key))))
+        }) {
             return Err(format!(
                 "{name} has a saved VLAN {} profile. Move or remove that VLAN before reassigning its parent.",
                 p.tag
