@@ -157,11 +157,44 @@ impl View {
     fn vpn_ready(&self) -> bool {
         self.inventory == Inventory::Ready && !self.changing
     }
+
+    fn can_import_vpn(&self) -> bool {
+        !cfg!(windows) && !self.changing
+    }
+
+    fn check_status(&self, ui: &mut Ui) {
+        let mut parts = Vec::new();
+        if self.settings.interval == Interval::Manual {
+            parts.push("Manual".to_owned());
+        }
+        if self.checking {
+            parts.push("Checking…".to_owned());
+        }
+        if let Some(c) = &self.checks {
+            parts.push(format!("Checked {}", format_ago(c.at.elapsed())));
+        }
+        if !parts.is_empty() {
+            label(ui, text("·", 12., Weight::Regular, TEXT_3));
+            label(ui, text(parts.join(" · "), 12., Weight::Regular, TEXT_3));
+        }
+    }
+
+    fn settings_warning(&self, ui: &mut Ui, error: &SettingsError) -> bool {
+        let (message, detail) = match error {
+            SettingsError::Read(e) => ("Can't read settings.conf.", e),
+            SettingsError::Write(e) => ("Can't save settings. Session only.", e),
+        };
+        let retry = Button::new("Retry").size(Size::Small).show(ui).clicked();
+        self.check_status(ui);
+        label(ui, text(message, 12., Weight::Medium, WARNING)).on_hover_text(detail);
+        retry
+    }
 }
 
 struct PaletteState {
     query: String,
     selected: Option<Cmd>,
+    selected_index: Option<usize>,
     focus: bool,
 }
 
@@ -630,7 +663,7 @@ impl Desktop {
             None,
             Cmd::AddVpn,
         );
-        if !cfg!(windows) {
+        if v.can_import_vpn() {
             action(
                 Icon::Import,
                 "Import WireGuard configuration",
@@ -758,17 +791,21 @@ impl Desktop {
     }
 
     fn dialog_open(&self, v: &View) -> bool {
-        self.graph_expanded
+        let global = self.graph_expanded
             || self.sheet
             || self.import.is_some()
             || self.onboarding.is_some()
             || self.ipmi.overlay()
-            || self.teaming.overlay()
-            || v.tailscale.pending.is_some()
+            || v.tailscale.pending.is_some();
+        Self::dialog_visible(&self.page, global, self.teaming.overlay())
+    }
+
+    fn dialog_visible(page: &Page, global: bool, teaming: bool) -> bool {
+        global || (*page == Page::Teaming && teaming)
     }
 
     fn keys(&mut self, ctx: &Context, v: &View) {
-        let blocked = self.dialog_open(v) || ctx.memory(|m| m.any_popup_open());
+        let blocked = input::popup_open(ctx) || self.dialog_open(v);
         if input::palette_shortcut(ctx, &mut self.palette, blocked) {
             self.g_prefix = None;
             return;
@@ -788,24 +825,11 @@ impl Desktop {
         if consume(shortcut(cmd, Key::Comma)) {
             return self.go(Page::Settings);
         }
-        for (k, p) in [
-            (Key::Num1, Page::Home),
-            (Key::Num2, Page::Vpns),
-            (Key::Num3, Page::Teaming),
-            (Key::Num4, Page::Diagnostics),
-            (Key::Num5, Page::Settings),
-            (Key::Num6, Page::Tailscale),
-            (Key::Num7, Page::Switches),
-            (Key::Num8, Page::Destination),
-            (Key::Num9, Page::Ipmi),
-            (Key::Num0, Page::Teleport),
-        ] {
-            if consume(shortcut(cmd, k)) {
-                if p == Page::Destination {
-                    self.destination.focus = true;
-                }
-                return self.go(p);
+        if let Some(page) = input::section_shortcut(ctx) {
+            if page == Page::Destination {
+                self.destination.focus = true;
             }
+            return self.go(page);
         }
         #[cfg(windows)]
         if self.page == Page::Teaming && consume(shortcut(cmd, Key::N)) {
@@ -973,11 +997,7 @@ impl Desktop {
                     .tooltip("Search and commands (Ctrl K)")
                     .show(ui);
                 if resp.clicked() {
-                    self.palette = Some(PaletteState {
-                        query: String::new(),
-                        selected: None,
-                        focus: true,
-                    });
+                    self.palette = Some(PaletteState::new());
                 }
             });
         });
@@ -1018,11 +1038,7 @@ impl Desktop {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Search or run a command")
         });
         if resp.clicked() {
-            self.palette = Some(PaletteState {
-                query: String::new(),
-                selected: None,
-                focus: true,
-            });
+            self.palette = Some(PaletteState::new());
         }
         ui.add_space(12.);
         let active_count = v.active().count();
@@ -1438,11 +1454,10 @@ impl Desktop {
                         }
                     }
                     Page::Vpns if !cfg!(windows) => {
-                        let ready = v.vpn_ready();
                         if Button::new("Import")
                             .icon(Icon::Import)
                             .size(Size::Small)
-                            .enabled(ready)
+                            .enabled(v.can_import_vpn())
                             .show(ui)
                             .clicked()
                         {
@@ -1451,7 +1466,7 @@ impl Desktop {
                         if Button::new("Add VPN")
                             .icon(Icon::Plus)
                             .size(Size::Small)
-                            .enabled(ready)
+                            .enabled(v.vpn_ready())
                             .show(ui)
                             .clicked()
                         {
@@ -1470,21 +1485,13 @@ impl Desktop {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.add_space(16.);
             if let Some(error) = &v.settings_error {
-                let (message, detail) = match error {
-                    SettingsError::Read(e) => ("Can't read settings.conf. Saving is paused.", e),
-                    SettingsError::Write(e) => (
-                        "Can't save settings. Changes apply only to this session.",
-                        e,
-                    ),
-                };
-                if Button::new("Retry").size(Size::Small).show(ui).clicked() {
+                if v.settings_warning(ui, error) {
                     self.m.retry_settings();
                     let state = self.m.lock();
                     if state.settings_error.is_none() {
                         self.onboarding = welcome_settings(&state.settings);
                     }
                 }
-                label(ui, text(message, 12., Weight::Medium, WARNING)).on_hover_text(detail);
                 return;
             }
             let c = verdict_color(v.verdict.as_ref());
@@ -1502,6 +1509,7 @@ impl Desktop {
                     TEXT_2,
                 ),
             );
+            v.check_status(ui);
             if self.page == Page::Tailscale && self.tailnets.parallel {
                 let count = self.tailnets.connected();
                 label(ui, text("·", 12., Weight::Regular, TEXT_3));
@@ -1518,27 +1526,9 @@ impl Desktop {
                     ),
                 );
             }
-            if !v.link.device.is_empty() && ui.available_width() > 350. {
+            if !v.link.device.is_empty() && ui.available_width() > 250. {
                 label(ui, text("·", 12., Weight::Regular, TEXT_3));
                 label(ui, mono_text(&v.link.device, 11.5, TEXT_3)).on_hover_text(&v.link.device);
-            }
-            if ui.available_width() > 270.
-                && let Some(c) = &v.checks
-            {
-                label(ui, text("·", 12., Weight::Regular, TEXT_3));
-                label(
-                    ui,
-                    text(
-                        if v.checking {
-                            "Checking…".to_owned()
-                        } else {
-                            format!("Checked {}", format_ago(c.at.elapsed()))
-                        },
-                        12.,
-                        Weight::Regular,
-                        TEXT_3,
-                    ),
-                );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.);
@@ -1963,6 +1953,7 @@ impl Desktop {
                             }
                             if Button::new("Import WireGuard file")
                                 .icon(Icon::Import)
+                                .enabled(v.can_import_vpn())
                                 .show(ui)
                                 .clicked()
                             {
@@ -2058,12 +2049,8 @@ impl Desktop {
         row.allocate_ui_with_layout(vec2(width, 34.), Layout::top_down(Align::Min), |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 1.;
-            ui.add(
-                egui::Label::new(text(&s.name, 13., Weight::Medium, TEXT))
-                    .truncate()
-                    .selectable(false),
-            )
-            .on_hover_text(&s.name);
+            widgets::row_label(ui, text(&s.name, 13., Weight::Medium, TEXT), &resp)
+                .on_hover_text(&s.name);
             let mut detail = kind_name(s.kind).to_owned();
             if s.kind == VpnKind::WireGuard && s.autoconnect {
                 detail.push_str(" · Auto");
@@ -2175,6 +2162,7 @@ impl Desktop {
                             }
                             if Button::new("Import .conf")
                                 .icon(Icon::Import)
+                                .enabled(v.can_import_vpn())
                                 .show(ui)
                                 .clicked()
                             {
@@ -3597,9 +3585,11 @@ fn vpn_header(ui: &mut Ui, v: &View, s: &Site) -> Option<Op> {
     });
     let gap = ui.spacing().item_spacing.x;
     let action_width = toggle.width(ui) + switch.as_ref().map_or(0., |b| b.width(ui) + gap);
+    let name_font = font(20., Weight::Semibold);
+    let name = widgets::display_name(ui, &s.name, &name_font);
     let name_width = ui
         .painter()
-        .layout_no_wrap(s.name.clone(), font(20., Weight::Semibold), TEXT)
+        .layout_no_wrap(name.into_owned(), name_font, TEXT)
         .size()
         .x;
     let inline = ui.available_width() >= action_width + gap * 3. + 44. + name_width.max(275.);
@@ -3641,7 +3631,7 @@ fn vpn_header(ui: &mut Ui, v: &View, s: &Site) -> Option<Op> {
         ui.add_space(4.);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.;
-            ui.add(egui::Label::new(text(&s.name, 20., Weight::Semibold, TEXT)).wrap())
+            widgets::wrapped_label(ui, text(&s.name, 20., Weight::Semibold, TEXT))
                 .on_hover_text(&s.name);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
@@ -3960,6 +3950,84 @@ fn setting_row(ui: &mut Ui, title: &str, detail: &str, on: &mut bool, enabled: b
 #[cfg(test)]
 mod vpn_view_tests {
     use super::*;
+
+    #[test]
+    fn importing_does_not_depend_on_a_current_profile_list() {
+        let monitor = Monitor::without_workers(Context::default());
+        let mut v = View::snapshot(&monitor.lock(), &Page::Vpns);
+        for inventory in [
+            Inventory::Loading,
+            Inventory::Ready,
+            Inventory::Stale(crate::network::NmError::NotInstalled),
+            Inventory::Failed(crate::network::NmError::NotInstalled),
+        ] {
+            v.inventory = inventory;
+            v.changing = false;
+            assert_eq!(v.can_import_vpn(), !cfg!(windows));
+            v.changing = true;
+            assert!(!v.can_import_vpn());
+        }
+    }
+
+    #[test]
+    fn settings_errors_leave_manual_check_age_visible_during_refresh() {
+        let ctx = Context::default();
+        install(&ctx);
+        let monitor = Monitor::without_workers(ctx.clone());
+        let mut v = View::snapshot(&monitor.lock(), &Page::Home);
+        v.settings.interval = Interval::Manual;
+        v.checking = true;
+        v.checks = Some(Checks {
+            gateway: Probe::Failed("Unavailable".into()),
+            dns_ms: Probe::Ok(5.),
+            internet_ms: Probe::Ok(20.),
+            internet_target: None,
+            public_ip: None,
+            at: Instant::now(),
+        });
+        for error in [
+            SettingsError::Read("read".into()),
+            SettingsError::Write("write".into()),
+        ] {
+            let width = 760. - SIDEBAR_W - 8.;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Default::default(),
+                    vec2(width, STATUSBAR_H),
+                )),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            ui.add_space(16.);
+                            assert!(!v.settings_warning(ui, &error));
+                        });
+                    });
+            });
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => {
+                        assert!(!t.galley.elided && t.pos.x + t.galley.size().x <= width + 1.);
+                        Some(t.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.contains(&"Retry"));
+            assert!(labels.iter().any(|s| s.starts_with("Can't ")));
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s.starts_with("Manual · Checking… · Checked "))
+            );
+        }
+    }
 
     fn header(ready: bool, width: f32) -> HashMap<String, Rect> {
         let ctx = Context::default();

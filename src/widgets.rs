@@ -636,14 +636,18 @@ pub fn mono_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
 /// Keep names distinguishable even on systems without a font for their script.
 /// Escapes are for painting only. Keep the original for actions and accessibility.
 pub fn display_name<'a>(ui: &Ui, name: &'a str, font: &egui::FontId) -> Cow<'a, str> {
-    if name.is_ascii() {
+    if name.is_ascii() && !name.contains("[U+") {
         return Cow::Borrowed(name);
     }
     ui.fonts(|fonts| {
         let mut output = String::new();
         let mut start = 0;
         for (index, ch) in name.char_indices() {
-            if !ch.is_ascii() && !fonts.has_glyph(font, ch) {
+            // Encode the opening bracket of a literal escape as well. A name
+            // such as "[U+6771]" must remain distinct from the glyph 東.
+            if (ch == '[' && name[index..].starts_with("[U+"))
+                || (!ch.is_ascii() && !fonts.has_glyph(font, ch))
+            {
                 output.push_str(&name[start..index]);
                 output.push_str(&format!("[U+{:04X}]", ch as u32));
                 start = index + ch.len_utf8();
@@ -659,6 +663,23 @@ pub fn display_name<'a>(ui: &Ui, name: &'a str, font: &egui::FontId) -> Cow<'a, 
 }
 
 pub fn label(ui: &mut Ui, rt: RichText) -> Response {
+    copyable_label(ui, rt, egui::TextWrapMode::Truncate, None)
+}
+
+pub fn wrapped_label(ui: &mut Ui, rt: RichText) -> Response {
+    copyable_label(ui, rt, egui::TextWrapMode::Wrap, None)
+}
+
+pub fn row_label(ui: &mut Ui, rt: RichText, row: &Response) -> Response {
+    copyable_label(ui, rt, egui::TextWrapMode::Truncate, Some(row))
+}
+
+fn copyable_label(
+    ui: &mut Ui,
+    rt: RichText,
+    wrap: egui::TextWrapMode,
+    row: Option<&Response>,
+) -> Response {
     let mut job = egui::WidgetText::from(rt.clone()).into_layout_job(
         ui.style(),
         egui::FontSelection::Default,
@@ -673,14 +694,27 @@ pub fn label(ui: &mut Ui, rt: RichText) -> Response {
     } else {
         false
     };
-    let label = egui::Label::new(job).truncate().selectable(true);
+    // Native text selection copies the painted bytes. Treat a fallback name
+    // as one selectable value, and leave clickable rows in charge of input.
+    let selectable = !escaped && row.is_none();
+    let mut label = egui::Label::new(job).wrap_mode(wrap).selectable(selectable);
+    if escaped && row.is_none() {
+        label = label.sense(Sense::click_and_drag());
+    }
     let response = ui.add(label);
     if escaped {
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_value(rt.text()));
+        if row.is_none() && response.is_pointer_button_down_on() {
+            response.request_focus();
+        }
     }
-    if response.secondary_clicked() || response.context_menu_opened() {
-        response.context_menu(|ui| {
+    let target = row.unwrap_or(&response);
+    if !selectable && target.has_focus() && ui.input(|i| i.events.contains(&egui::Event::Copy)) {
+        ui.ctx().copy_text(rt.text().to_owned());
+    }
+    if target.secondary_clicked() || target.context_menu_opened() {
+        target.context_menu(|ui| {
             if ui.button("Copy").clicked() {
                 ui.ctx().copy_text(rt.text().to_owned());
                 ui.close_menu();
@@ -1577,13 +1611,40 @@ pub fn password(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, widt
 }
 
 pub fn field(ui: &mut Ui, caption: &str, value: &mut String, hint: &str, w: f32) -> Response {
+    labelled_field(ui, caption, egui::TextEdit::singleline(value), hint, w)
+}
+
+pub fn field_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    caption: &str,
+    value: &mut String,
+    hint: &str,
+    w: f32,
+) -> Response {
+    labelled_field(
+        ui,
+        caption,
+        egui::TextEdit::singleline(value).id(id),
+        hint,
+        w,
+    )
+}
+
+fn labelled_field(
+    ui: &mut Ui,
+    caption: &str,
+    field: egui::TextEdit<'_>,
+    hint: &str,
+    w: f32,
+) -> Response {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.;
         let caption = label(ui, text(caption, 12., Weight::Medium, TEXT_2));
         ui.add_sized(
             vec2(w, 30.),
-            crate::widgets::edit(
-                egui::TextEdit::singleline(value)
+            edit(
+                field
                     .hint_text(RichText::new(hint).color(TEXT_3))
                     .font(font(13., Weight::Regular))
                     .margin(Margin::symmetric(8, 6)),
@@ -1635,13 +1696,16 @@ mod tests {
                     if invalid {
                         ui.label("Invalid port");
                     }
-                    field(
+                    let id = egui::Id::new("required-interface");
+                    let response = field_with_id(
                         ui,
+                        id,
                         "Required interface",
                         &mut String::new(),
                         "Optional",
                         168.,
                     );
+                    assert_eq!(response.id, id);
                     password(
                         ui,
                         "Password",
@@ -1686,6 +1750,8 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 nav_row(ui, None, "東京", false, None, None);
                 nav_row(ui, None, "大阪", false, None, None);
+                label(ui, text("[U+6771]京", 13., Weight::Regular, TEXT));
+                label(ui, text("[U+6771]", 13., Weight::Regular, TEXT));
                 label(ui, text("Wi-Fi 한글", 13., Weight::Regular, TEXT));
                 label(ui, text("Café", 13., Weight::Regular, TEXT));
             });
@@ -1700,11 +1766,83 @@ mod tests {
             .collect();
         assert!(painted.contains(&"[U+6771][U+4EAC]"));
         assert!(painted.contains(&"[U+5927][U+962A]"));
+        assert!(painted.contains(&"[U+005B]U+6771][U+4EAC]"));
+        assert!(painted.contains(&"[U+005B]U+6771]"));
         assert!(painted.contains(&"Wi-Fi [U+D55C][U+AE00]"));
         assert!(painted.contains(&"Café"));
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
         assert!(nodes.iter().any(|(_, n)| n.label() == Some("東京")));
         assert!(nodes.iter().any(|(_, n)| n.value() == Some("Wi-Fi 한글")));
+    }
+
+    #[test]
+    fn fallback_labels_copy_original_names_and_rows_keep_their_primary_action() {
+        use egui::{Event, OutputCommand, PointerButton, RawInput};
+        let press = |pos, button, pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let center = |out: &egui::FullOutput, name: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() / 2.),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for row in [false, true] {
+            let ctx = egui::Context::default();
+            let draw = |events| {
+                let mut clicked = false;
+                let out = ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let name = text("東京", 13., Weight::Regular, TEXT);
+                            if row {
+                                let (rect, response) =
+                                    ui.allocate_exact_size(vec2(260., 44.), Sense::click());
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                                row_label(&mut child, name, &response);
+                                clicked |= response.clicked();
+                            } else {
+                                wrapped_label(ui, name);
+                            }
+                        });
+                    },
+                );
+                (out, clicked)
+            };
+            let pos = center(&draw(vec![]).0, "[U+6771][U+4EAC]");
+            draw(press(pos, PointerButton::Primary, true));
+            assert_eq!(draw(press(pos, PointerButton::Primary, false)).1, row);
+            let copied = OutputCommand::CopyText("東京".into());
+            if !row {
+                assert_eq!(
+                    draw(vec![Event::Copy]).0.platform_output.commands,
+                    std::slice::from_ref(&copied)
+                );
+            }
+            draw(press(pos, PointerButton::Secondary, true));
+            assert!(!draw(press(pos, PointerButton::Secondary, false)).1);
+            draw(vec![]);
+            let copy = center(&draw(vec![]).0, "Copy");
+            draw(press(copy, PointerButton::Primary, true));
+            let (out, clicked) = draw(press(copy, PointerButton::Primary, false));
+            assert!(!clicked);
+            assert_eq!(out.platform_output.commands, [copied]);
+        }
     }
 
     #[test]

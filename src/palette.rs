@@ -6,7 +6,7 @@ use crate::{
 use eframe::egui::{self, Id, Sense, Ui, accesskit, pos2, vec2};
 use std::fmt::Write;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Cmd {
     Home,
     Vpns,
@@ -70,7 +70,7 @@ impl Item {
         }
     }
 
-    fn row(&self, ui: &mut Ui, selected: bool) -> egui::Response {
+    fn row(&self, ui: &mut Ui, id: Id, selected: bool) -> egui::Response {
         let width = ui.available_width();
         let hint = self.hint.filter(|_| width >= 280.).map(|hint| {
             ui.painter()
@@ -100,8 +100,8 @@ impl Item {
         }
         let galley = ui.fonts(|fonts| fonts.layout_job(job));
         // The search field owns keyboard focus. Arrow keys move its active descendant.
-        let (rect, resp) =
-            ui.allocate_exact_size(vec2(width, (galley.size().y + 12.).max(36.)), Sense::CLICK);
+        let (_, rect) = ui.allocate_space(vec2(width, (galley.size().y + 12.).max(36.)));
+        let resp = ui.interact(rect, id, Sense::CLICK);
         resp.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::SelectableLabel,
@@ -149,6 +149,11 @@ impl Item {
     }
 }
 
+pub struct Results {
+    pub selection_visible: bool,
+    pub pick: Option<(usize, bool)>,
+}
+
 pub fn results(
     ui: &mut Ui,
     input: Id,
@@ -156,7 +161,7 @@ pub fn results(
     selected: Option<usize>,
     show_groups: bool,
     reveal: bool,
-) -> Option<(usize, bool)> {
+) -> Results {
     let ctx = ui.ctx().clone();
     let list = input.with("results");
     ctx.accesskit_node_builder(list, |node| {
@@ -164,6 +169,7 @@ pub fn results(
         node.set_label("Commands");
     });
     let mut active = None;
+    let mut selection_visible = false;
     let mut pick = None;
     ctx.with_accessibility_parent(list, || {
         if items.is_empty() {
@@ -185,7 +191,9 @@ pub fn results(
                 ui.add_space(4.);
             }
             let sel = selected == Some(i);
-            let resp = item.row(ui, sel);
+            // A queued click belongs to the original command, even if refresh
+            // replaces a Connect row with Disconnect at the same position.
+            let resp = item.row(ui, list.with(&item.cmd), sel);
             ctx.accesskit_node_builder(resp.id, |node| {
                 node.set_role(accesskit::Role::ListBoxOption);
                 node.clear_toggled();
@@ -195,11 +203,16 @@ pub fn results(
             });
             if sel {
                 active = Some(resp.id);
+                selection_visible = ui.clip_rect().contains(resp.rect.center());
                 if reveal {
                     resp.scroll_to_me(None);
                 }
             }
-            if resp.clicked() || (resp.hovered() && ui.input(|i| i.pointer.delta().length() > 0.)) {
+            if resp.clicked()
+                || (pick.is_none()
+                    && resp.hovered()
+                    && ui.input(|i| i.pointer.delta().length() > 0.))
+            {
                 pick = Some((i, resp.clicked()));
             }
         }
@@ -222,7 +235,10 @@ pub fn results(
             None => "That action changed. Select a command to continue.".into(),
         });
     });
-    pick
+    Results {
+        selection_visible,
+        pick,
+    }
 }
 
 // Pin the action (including its UUID and direction) while results refresh.
@@ -324,10 +340,12 @@ impl<'a> Candidate<'a> {
         match self {
             Self::Command(item) => return &item.subtitle,
             Self::Site(site) => {
-                for (i, route) in site.routes.iter().enumerate() {
-                    if i != 0 {
-                        scratch.push_str(" · ");
-                    }
+                scratch.push_str(&site.host);
+                if !site.reference.is_empty() {
+                    let _ = write!(scratch, "/{}", site.reference);
+                }
+                for route in &site.routes {
+                    scratch.push_str(" · ");
                     scratch.push_str(route);
                 }
             }
@@ -449,6 +467,17 @@ mod tests {
                 .map(|r| &r.1)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn same_name_and_network_sites_show_the_console_and_reference() {
+        let sites: Vec<Console> = serde_json::from_str(r#"[
+            {"id":"one","host":"gateway","reference":"north","name":"Office","online":true,"routes":["10.0.0.0/24"]},
+            {"id":"two","host":"gateway","reference":"south","name":"Office","online":true,"routes":["10.0.0.0/24"]}
+        ]"#).unwrap();
+        let hits = rank_with_inventory("office", vec![], &sites, &[]);
+        assert!(hits[0].label().contains("gateway/north"));
+        assert!(hits[1].label().contains("gateway/south"));
     }
 
     #[test]
