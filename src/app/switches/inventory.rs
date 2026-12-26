@@ -88,6 +88,7 @@ pub(super) struct Target {
     subject: String,
     host: String,
     device: String,
+    mac: Option<String>,
     site: Option<String>,
     via_tunnel: bool,
 }
@@ -115,6 +116,7 @@ impl Target {
             subject: dir.data.subject.clone(),
             host: d.host.clone(),
             device: d.id.clone(),
+            mac: d.mac.clone(),
             site: d.site.clone(),
             via_tunnel: dir.active.is_some(),
         })
@@ -175,13 +177,27 @@ impl Target {
         {
             return TargetState::Changed("The Teleport connection changed.".into());
         }
+        let same_mac = |d: &Switch| {
+            self.mac
+                .as_deref()
+                .zip(d.mac.as_deref())
+                .map(|(old, new)| old.eq_ignore_ascii_case(new))
+        };
         let mut rows = dir.data.switches.iter().chain(extra);
-        let device = rows
-            .clone()
-            .find(|d| self.host == d.host && self.device == d.id && d.address.is_some());
+        // An imported table ID only identifies an address. A directory refresh
+        // can supply the real ID for that same switch, or a new MAC at its IP.
+        let device = rows.clone().find(|d| {
+            self.host == d.host
+                && d.address.is_some()
+                && (self.device == d.id
+                    || (self.site == d.site
+                        && (self.device.starts_with("table-") || d.id.starts_with("table-"))
+                        && same_mac(d) == Some(true)))
+        });
         if let Some(d) = device
             && self.site == d.site
             && Some(self.ip) == d.address
+            && same_mac(d) != Some(false)
         {
             return if can_target(dir.active, dir.routes, d) {
                 TargetState::Current
@@ -607,6 +623,7 @@ mod tests {
             subject: String::new(),
             host: "h".into(),
             device: "core".into(),
+            mac: None,
             site: Some("west".into()),
             via_tunnel: false,
         };

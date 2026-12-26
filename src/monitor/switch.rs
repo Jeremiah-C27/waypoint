@@ -300,8 +300,8 @@ impl Watch {
 impl Monitor {
     pub fn watch_switch(
         self: &Arc<Self>,
-        form: Login,
-        remember: Option<credentials::Slot>,
+        mut form: Login,
+        remember: Option<credentials::Save>,
     ) -> Result<Watch, Problem> {
         let address = form.endpoint()?;
         let indices = form.selection()?;
@@ -363,9 +363,9 @@ impl Monitor {
                 }
                 if verified
                     && current()
-                    && let Some(slot) = save.take()
+                    && let Some(request) = save.take()
                 {
-                    let saved = slot.save(&form);
+                    let saved = request.run(&mut form);
                     let Some(shared) = status.upgrade() else {
                         return;
                     };

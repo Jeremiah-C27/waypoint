@@ -232,6 +232,13 @@ impl Panel {
         })
     }
 
+    fn save_request(&self) -> credentials::Save {
+        credentials::Save {
+            slot: self.slot(),
+            cable: self.cable.is_some(),
+        }
+    }
+
     pub(super) fn set_target(&mut self, target: inventory::Target, m: &Monitor) {
         let restore = target.can_restore();
         self.target = Some(target);
@@ -256,10 +263,10 @@ impl Panel {
             return;
         }
         let revision = m.lock().revision;
-        let slot = self.slot();
-        let form = std::mem::take(&mut self.form);
+        let save = self.save_request();
+        let mut form = std::mem::take(&mut self.form);
         self.work.start(move || {
-            let result = slot.save(&form);
+            let result = save.run(&mut form);
             Action::Save(form, result, revision)
         });
     }
@@ -528,10 +535,10 @@ impl Panel {
         } else {
             None
         };
-        let save = self.remember.then(|| self.slot());
+        let save = self.remember.then(|| self.save_request());
         let cable = self.cable.clone();
         let revision = m.lock().revision;
-        let form = std::mem::take(&mut self.form);
+        let mut form = std::mem::take(&mut self.form);
         let m = m.clone();
         self.work.start(move || {
             let current = || m.current_network(revision);
@@ -547,7 +554,7 @@ impl Panel {
             };
             let saved = save
                 .filter(|_| result.is_ok() && current())
-                .map(|slot| slot.save(&form));
+                .map(|request| request.run(&mut form));
             Action::List(form, result, revision, saved)
         });
     }
@@ -608,7 +615,7 @@ impl Panel {
         };
         self.discovered = None;
         self.message = None;
-        match m.watch_switch(login, self.remember.then(|| self.slot())) {
+        match m.watch_switch(login, self.remember.then(|| self.save_request())) {
             Ok(watch) => {
                 self.ports.new_session();
                 self.watch = Some(watch);
@@ -1385,6 +1392,31 @@ mod tests {
     }
 
     #[test]
+    fn imported_watch_follows_the_same_mac_and_pauses_on_replacement() {
+        let mut data = Inventory::default();
+        let mut imported: crate::network::teleport::direct::inventory::Switch =
+            serde_json::from_str(r#"{"host":"h","site":"west","id":"table-10.8.1.2","mac":"001122AABBCC","console":"West","name":"Core","model":"USW","status":"online","address":"10.8.1.2"}"#).unwrap();
+        let mut panel = Panel {
+            target: inventory::Target::new(&imported, &directory(&data), false),
+            watch: Some(Watch::without_worker("10.8.1.2:161".parse().unwrap(), 1)),
+            ..Default::default()
+        };
+        let mut synced = imported.clone();
+        synced.id = "controller-id".into();
+        synced.mac = Some("001122aabbcc".into());
+        data.switches.push(synced);
+        panel.check_target(Some(&directory(&data)), &[]);
+        assert!(panel.watch.is_some() && panel.paused().is_none());
+
+        data.switches.clear();
+        imported.mac = Some("001122AABBDD".into());
+        panel.check_target(Some(&directory(&data)), &[imported]);
+        assert!(panel.watch.is_none());
+        let reason = panel.paused().unwrap();
+        assert!(reason.contains("00:11:22:AA:BB:CC") && reason.contains("00:11:22:AA:BB:DD"));
+    }
+
+    #[test]
     fn watch_pauses_on_confirmed_move_or_reassignment_without_a_route_change() {
         let ctx = Context::default();
         let monitor = Monitor::without_workers(ctx.clone());
@@ -1556,6 +1588,24 @@ mod tests {
         assert!(!panel.cable_selected());
         panel.form.indices = "18".into();
         assert!(panel.cable_selected());
+        for outcome in [Ok(()), Err("Keyring unavailable")] {
+            let request = panel.save_request();
+            let result = request.save_with(&mut panel.form, |slot, saved| {
+                assert!(matches!(slot, credentials::Slot::Manual));
+                assert!(saved.indices.is_empty());
+                outcome
+            });
+            assert_eq!(result, outcome);
+            assert!(panel.cable_selected());
+        }
+        panel.cable = None;
+        panel
+            .save_request()
+            .save_with(&mut panel.form, |_, saved| {
+                assert_eq!(saved.indices, "18");
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
