@@ -13,6 +13,13 @@ pub(super) struct Directory<'a> {
     pub problem: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairingExit {
+    Clear,
+    Saving,
+    Unsaved,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     direct: direct::Direct,
@@ -39,8 +46,8 @@ impl Panel {
         self.direct.active_routes()
     }
 
-    pub(super) fn unsaved_pairing(&self) -> bool {
-        self.direct.unsaved_pairing()
+    pub(super) fn pairing_exit(&self) -> PairingExit {
+        self.direct.pairing_exit()
     }
 
     pub(super) fn show_pairing(&mut self) {

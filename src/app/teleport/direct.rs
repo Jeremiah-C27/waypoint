@@ -84,6 +84,7 @@ pub(super) struct Direct {
     filter: String,
     site_page: usize,
     selected: Option<String>,
+    awaiting_lans: bool,
     reveal_site: bool,
     pub(super) routes: Vec<String>,
     problem: Option<&'static str>,
@@ -115,7 +116,11 @@ impl Direct {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some() || self.keys.busy() || self.invite.store.busy()
+        self.tunnel_busy() || self.invite.store.busy()
+    }
+
+    fn tunnel_busy(&self) -> bool {
+        self.pending.is_some() || self.keys.busy()
     }
 
     pub(super) fn connected(&self) -> bool {
@@ -128,19 +133,21 @@ impl Direct {
             .is_some_and(|p| p.action == Action::Disconnect)
     }
 
-    pub(super) fn unsaved_pairing(&self) -> bool {
+    pub(super) fn pairing_exit(&self) -> PairingExit {
         if !self.invite.open {
-            return false;
+            return PairingExit::Clear;
         }
         match self.pending.as_ref().map(|p| p.action) {
-            Some(Action::Pair) => true,
-            Some(Action::Logout) => false,
-            _ => !self.invite.saved && !self.invite.credential.is_empty(),
+            Some(Action::Pair) => PairingExit::Unsaved,
+            Some(Action::Logout) => PairingExit::Clear,
+            _ if self.invite.saved || self.invite.credential.is_empty() => PairingExit::Clear,
+            _ if self.invite.store.busy() => PairingExit::Saving,
+            _ => PairingExit::Unsaved,
         }
     }
 
     pub(super) fn show_pairing(&mut self) {
-        if self.unsaved_pairing() {
+        if self.pairing_exit() == PairingExit::Unsaved {
             self.invite.show_pairing();
         }
     }
@@ -212,6 +219,7 @@ impl Direct {
         self.private_lans.clear();
         self.lan_import = Default::default();
         self.selected = Some(id.to_owned());
+        self.awaiting_lans = self.selected_site().is_some_and(|s| s.routes.is_empty());
         self.network_server = self.selected_site().is_some_and(|s| s.network_server);
         self.failed_step = None;
         self.handshake = None;
@@ -228,6 +236,16 @@ impl Direct {
                     .collect()
             })
             .unwrap_or_default();
+        self.problem = None;
+    }
+
+    fn leave_review(&mut self) {
+        self.selected = None;
+        self.awaiting_lans = false;
+        self.routes.clear();
+        self.private_lans.clear();
+        self.lan_import = Default::default();
+        self.console_lans = None;
         self.problem = None;
     }
 
@@ -280,18 +298,24 @@ impl Direct {
                     "Wait for the current Teleport request to finish, then select the site again.",
                 );
             }
-            let site = self
-                .sites
-                .iter()
-                .find(|s| s.id == id)
-                .filter(|_| matches!(self.screen, Screen::Sites))
-                .ok_or("This site is no longer available. Refresh the Teleport directory.")?;
-            if !site.reviewable() && !site.can_match {
-                return Err(if site.source == Source::Unresolved {
-                    "Add the site’s Network link in Teleport before opening it."
-                } else {
-                    "This site is offline. Refresh the directory once it is online."
-                });
+            let missing = "This site is no longer available. Refresh the Teleport directory.";
+            if !matches!(self.screen, Screen::Sites) {
+                return Err(missing);
+            }
+            let site = self.sites.iter().find(|s| s.id == id);
+            if !site.is_some_and(|s| s.reviewable() || s.can_match) {
+                let problem = match site {
+                    None => missing,
+                    Some(s) if s.source == Source::Unresolved => {
+                        "Add the site’s Network link in Teleport before opening it."
+                    }
+                    Some(_) => "This site is offline. Refresh the directory once it is online.",
+                };
+                self.filter = site.map(|s| s.host.clone()).unwrap_or_default();
+                self.site_page = 0;
+                self.leave_review();
+                self.reveal_site = true;
+                return Err(problem);
             }
             if self.selected.as_deref() != Some(id)
                 && let Some(action) = self.review_site(id)
@@ -577,7 +601,7 @@ impl Direct {
         };
         let op = pending.action;
         if op != Action::Logout
-            && self.unsaved_pairing()
+            && self.pairing_exit() != PairingExit::Clear
             && !matches!(event, Event::Connected { .. } | Event::Paired { .. })
         {
             self.interrupted(Some(
@@ -767,17 +791,28 @@ impl Direct {
                         .find(|s| Some(&s.id) == self.selected.as_ref())
                     && site.reviewable()
                 {
-                    if op == Action::Networks && error.is_none() {
+                    // A temporary empty inventory must not reset a reviewed selection.
+                    if op == Action::Networks
+                        && error.is_none()
+                        && self.awaiting_lans
+                        && self.routes.is_empty()
+                        && self.private_lans.trim().is_empty()
+                    {
                         let id = site.id.clone();
                         self.select(&id);
                     } else {
+                        if !site.routes.is_empty() {
+                            self.awaiting_lans = false;
+                        }
                         self.routes.retain(|r| Self::eligible_route(site, r));
+                        if op == Action::Networks && error.is_none() {
+                            self.failed_step = None;
+                            self.handshake = None;
+                            self.details_copied = None;
+                        }
                     }
                 } else {
-                    self.selected = None;
-                    self.routes.clear();
-                    self.private_lans.clear();
-                    self.lan_import = Default::default();
+                    self.leave_review();
                 }
                 if op == Action::Reload && error.is_none() {
                     self.more = false;
@@ -1165,7 +1200,7 @@ impl Direct {
                     ui.horizontal_wrapped(|ui| {
                         if Button::new("Disconnect")
                             .icon(Icon::Power)
-                            .enabled(allowed && !self.busy())
+                            .enabled(allowed && !self.tunnel_busy())
                             .show(ui)
                             .clicked()
                         {
@@ -1260,10 +1295,97 @@ mod tests {
         d.open_site("second").unwrap();
         assert_eq!(d.routes, ["10.2.0.0/16"]);
         assert!(d.open_site("missing").is_err());
+        assert!(d.selected_site().is_none() && d.routes.is_empty());
+        d.open_site("second").unwrap();
+        d.sites[0].online = false;
+        assert!(d.open_site("first").is_err());
+        assert!(d.selected_site().is_none() && d.routes.is_empty());
+        assert_eq!(d.filter, "one");
+        d.open_site("second").unwrap();
         d.screen = tunnel();
         assert!(d.open_site("first").unwrap_err().contains("Disconnect"));
         assert_eq!(d.active_site(), Some("second"));
         assert!(d.open_site("second").is_ok());
+    }
+
+    #[test]
+    fn lan_refresh_never_adds_networks_to_a_reviewed_selection() {
+        let m = Monitor::without_workers(Context::default());
+        for selected in 0..=2 {
+            let mut d = directory();
+            d.open_site("second").unwrap();
+            d.routes.truncate(selected);
+            let mut sites = d.sites.clone();
+            sites[1].routes.push("10.3.0.0/16".into());
+            sites[1].conflicts.push("192.168.1.0/24".into());
+            d.pending = Some(pending(Action::Networks));
+            d.finish(
+                Event::Sites {
+                    sites,
+                    inventory: Box::default(),
+                    wireguard: None,
+                    error: None,
+                },
+                &m,
+            );
+            assert_eq!(d.routes, &["10.2.0.0/16"][..selected.min(1)]);
+        }
+        let mut d = directory();
+        let sites = d.sites.clone();
+        d.sites[1].routes.clear();
+        d.select("second");
+        d.pending = Some(pending(Action::Networks));
+        d.finish(
+            Event::Sites {
+                sites,
+                inventory: Box::default(),
+                wireguard: None,
+                error: None,
+            },
+            &m,
+        );
+        assert_eq!(d.routes.len(), 2);
+        let original = d.sites.clone();
+        let mut empty = original.clone();
+        empty[1].routes.clear();
+        for sites in [empty, original] {
+            d.pending = Some(pending(Action::Networks));
+            d.finish(
+                Event::Sites {
+                    sites,
+                    inventory: Box::default(),
+                    wireguard: None,
+                    error: None,
+                },
+                &m,
+            );
+            assert!(d.routes.is_empty());
+        }
+    }
+
+    #[test]
+    fn saving_a_pairing_does_not_block_disconnect_or_drop_the_save() {
+        let mut d = Direct {
+            screen: tunnel(),
+            ..Default::default()
+        };
+        d.invite.open = true;
+        d.invite.credential = Zeroizing::new("paired".into());
+        d.invite.store.start(|| Ok(None));
+        assert!(d.busy());
+        assert!(!d.tunnel_busy());
+        d.pending = Some(pending(Action::Disconnect));
+        let m = Monitor::without_workers(Context::default());
+        d.finish(
+            Event::Paired {
+                pairing: None,
+                error: None,
+                wireguard: None,
+            },
+            &m,
+        );
+        assert!(!d.connected());
+        assert_eq!(d.pairing_exit(), PairingExit::Saving);
     }
 
     #[test]
@@ -1316,7 +1438,7 @@ mod tests {
             assert!(!m.current_network(revision));
             assert!(m.lock().verdict.is_none());
             assert!(panel.active_routes().is_none());
-            assert_eq!(panel.unsaved_pairing(), invitation);
+            assert_eq!(panel.pairing_exit() == PairingExit::Unsaved, invitation);
         }
     }
 
@@ -1326,7 +1448,7 @@ mod tests {
         let mut panel = Panel::default();
         panel.direct.invite.open = true;
         panel.direct.pending = Some(pending(Action::Pair));
-        assert!(panel.unsaved_pairing());
+        assert_eq!(panel.pairing_exit(), PairingExit::Unsaved);
         panel.direct.finish(
             Event::Paired {
                 pairing: Some("fixture".into()),
@@ -1349,9 +1471,10 @@ mod tests {
             )
         });
         assert!(!m.current_network(revision));
-        assert!(panel.unsaved_pairing() && panel.active_routes().is_none());
+        assert_eq!(panel.pairing_exit(), PairingExit::Unsaved);
+        assert!(panel.active_routes().is_none());
         panel.direct.invite.saved = true;
-        assert!(!panel.unsaved_pairing());
+        assert_eq!(panel.pairing_exit(), PairingExit::Clear);
     }
 
     #[test]
@@ -1372,6 +1495,6 @@ mod tests {
         assert!(ctx.memory(|m| m.focused().is_some()));
         assert!(panel.direct.connected());
         assert!(panel.direct.invite.store.start(|| Ok(None)));
-        assert!(panel.unsaved_pairing());
+        assert_eq!(panel.pairing_exit(), PairingExit::Saving);
     }
 }

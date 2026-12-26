@@ -1456,12 +1456,7 @@ impl Direct {
             });
         });
         if back {
-            self.console_lans = None;
-            self.selected = None;
-            self.routes.clear();
-            self.private_lans.clear();
-            self.lan_import = Default::default();
-            self.problem = None;
+            self.leave_review();
         }
         action
     }

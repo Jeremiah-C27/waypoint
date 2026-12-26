@@ -3,47 +3,100 @@ use crate::config;
 use std::fs::File;
 use winsafe::{self as w, co, prelude::*};
 
-fn event(pid: u32) -> String {
-    // Older copies cannot withdraw a pending quit. Use manual quit for them.
-    format!(r"Local\Astra.Waypoint.QuitIfReady.{pid}")
+fn event(pid: u32, kind: &str) -> String {
+    // Older copies do not support atomic withdrawal. Use manual quit for them.
+    format!(r"Local\Astra.Waypoint.QuitV2.{pid}.{kind}")
 }
 
 fn notice(message: &str) {
     let _ = w::HWND::NULL.MessageBox(message, "Waypoint update", co::MB::ICONWARNING);
 }
 
-pub struct UpdateRequest(w::guard::CloseHandleGuard<w::HEVENT>);
+pub struct UpdateRequest {
+    pending: w::guard::CloseHandleGuard<w::HEVENT>,
+    permission: w::guard::CloseHandleGuard<w::HEVENT>,
+}
 
 impl UpdateRequest {
     pub fn new() -> Option<Self> {
-        w::HEVENT::CreateEvent(None, false, false, Some(&event(std::process::id())))
-            .ok()
-            .map(Self)
+        let create = |kind| {
+            w::HEVENT::CreateEvent(None, false, false, Some(&event(std::process::id(), kind))).ok()
+        };
+        Some(Self {
+            pending: create("pending")?,
+            permission: create("permission")?,
+        })
     }
 
-    // The UI claims an auto-reset event once, while holding the network change
-    // lock. A busy copy declines immediately and never queues a delayed exit.
-    pub fn take(&self) -> bool {
-        self.0.WaitForSingleObject(Some(0)) == Ok(co::WAIT::OBJECT_0)
+    fn send(pid: u32) -> Option<Self> {
+        let open = |kind| {
+            w::HEVENT::NULL
+                .OpenEvent(
+                    co::EVENT_RIGHTS::MODIFY_STATE | co::EVENT_RIGHTS::SYNCHRONIZE,
+                    false,
+                    &event(pid, kind),
+                )
+                .ok()
+        };
+        let request = Self {
+            pending: open("pending")?,
+            permission: open("permission")?,
+        };
+        request.permission.SetEvent().ok()?;
+        if request.pending.SetEvent().is_err() {
+            request.withdraw();
+            return None;
+        }
+        Some(request)
+    }
+
+    // The launch lock serializes senders. Only one side can consume this
+    // auto-reset event, even if the timeout races the UI's decision.
+    fn claim(&self) -> bool {
+        self.permission.WaitForSingleObject(Some(0)) == Ok(co::WAIT::OBJECT_0)
+    }
+
+    // Called under the network change lock. A busy UI consumes only the
+    // notification, so becoming ready later cannot trigger an unwanted quit.
+    pub fn take(&self, ready: bool) -> bool {
+        self.pending.WaitForSingleObject(Some(0)) == Ok(co::WAIT::OBJECT_0)
+            && (!ready || self.claim())
+    }
+
+    fn withdraw(&self) -> bool {
+        if !self.claim() {
+            return false;
+        }
+        let _ = self.pending.WaitForSingleObject(Some(0));
+        true
     }
 }
 
 #[test]
-fn withdrawing_a_request_before_retry_leaves_no_delayed_quit() {
+fn only_an_unclaimed_quit_can_be_withdrawn() {
     let request = UpdateRequest::new().unwrap();
-    let sender = w::HEVENT::NULL
-        .OpenEvent(
-            co::EVENT_RIGHTS::MODIFY_STATE,
-            false,
-            &event(std::process::id()),
-        )
-        .unwrap();
-    sender.SetEvent().unwrap();
-    sender.ResetEvent().unwrap();
-    assert!(!request.take());
-    sender.SetEvent().unwrap();
-    assert!(request.take());
-    assert!(!request.take());
+    let send = || UpdateRequest::send(std::process::id()).unwrap();
+    let sender = send();
+    assert!(sender.withdraw());
+    assert!(!request.take(true));
+
+    let sender = send();
+    assert!(request.take(false));
+    assert!(!request.take(true));
+    assert!(sender.withdraw());
+
+    let sender = send();
+    assert_eq!(
+        request.pending.WaitForSingleObject(Some(0)),
+        Ok(co::WAIT::OBJECT_0)
+    );
+    assert!(sender.withdraw());
+    assert!(!request.claim());
+
+    let sender = send();
+    assert!(request.take(true));
+    assert!(!sender.withdraw());
+    assert!(!request.take(true));
 }
 
 struct Running {
@@ -121,20 +174,18 @@ impl Running {
             if self.exited(0) {
                 return true;
             }
-            let request = w::HEVENT::NULL
-                .OpenEvent(co::EVENT_RIGHTS::MODIFY_STATE, false, &event(self.pid))
-                .ok()
-                .filter(|event| event.SetEvent().is_ok());
+            let request = UpdateRequest::send(self.pid);
             self.reveal();
             if let Some(request) = request {
                 if self.exited(15000) {
                     return true;
                 }
-                // Withdraw any unclaimed request before offering Cancel, even
-                // when the running copy has stopped processing window events.
-                if request.ResetEvent().is_err() {
+                if !request.withdraw() {
+                    if self.exited(15000) {
+                        return true;
+                    }
                     notice(
-                        "Could not withdraw the close request. Check the running Waypoint window.",
+                        "Waypoint is still closing. Wait for it to finish, then run the update again.",
                     );
                     return false;
                 }

@@ -51,7 +51,14 @@ impl Invite {
     }
     fn name(&mut self, ui: &mut Ui) {
         let w = ui.available_width().min(360.);
-        let field = widgets::field(ui, "Pairing name", &mut self.name, "Office", w);
+        let field = widgets::field_with_id(
+            ui,
+            egui::Id::new("teleport-pairing-name"),
+            "Pairing name",
+            &mut self.name,
+            "Office",
+            w,
+        );
         if field.enabled() && self.reveal_save && !self.credential.is_empty() {
             field.request_focus();
             field.scroll_to_me(Some(Align::Center));
@@ -282,6 +289,35 @@ impl Invite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_a_rejected_pairing_name_keeps_focus_after_the_warning_disappears() {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        let mut invite = Invite {
+            credential: Zeroizing::new("fixture".into()),
+            save_error: Some("That name is taken."),
+            reveal_save: true,
+            ..Default::default()
+        };
+        for input in ["", "O", "ffice"] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: if input.is_empty() {
+                        vec![]
+                    } else {
+                        vec![egui::Event::Text(input.into())]
+                    },
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| invite.save_form(ui));
+                },
+            );
+        }
+        assert_eq!(invite.name, "Office");
+        assert!(invite.save_error.is_none());
+    }
+
     #[test]
     fn interrupted_connection_keeps_unsaved_pairing_until_explicit_close() {
         let mut client = Direct {
