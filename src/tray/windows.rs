@@ -17,6 +17,7 @@ enum Command {
 pub struct NativeTray {
     icon: TrayIcon<Command>,
     snap: Snapshot,
+    window: win::HWND,
 }
 
 fn status_icon(color: [u8; 3]) -> Option<Icon> {
@@ -92,20 +93,29 @@ fn menu(s: &Snapshot) -> MenuBuilder<Command> {
         .item("Quit Waypoint", Command::Quit)
 }
 
-// A hidden Win32 window may receive no paint messages. Wake the exact
-// eframe window on its owning thread before scheduling an egui frame.
-fn wake_window(id: isize) {
+fn app_window(id: isize) -> Option<win::HWND> {
+    let mut found = None;
     let _ = win::EnumThreadWindows(win::GetCurrentThreadId(), |window| {
         if window.ptr() as isize == id {
-            if window.IsIconic() {
-                window.ShowWindow(win::co::SW::RESTORE);
-            } else if !window.IsWindowVisible() {
-                window.ShowWindow(win::co::SW::SHOW);
-            }
-            window.SetForegroundWindow();
+            found = Some(window);
+            return false;
         }
         true
     });
+    found
+}
+
+// A hidden Win32 window may receive no paint messages. Wake the exact
+// eframe window on its owning thread before scheduling an egui frame.
+fn wake_window(id: isize) {
+    if let Some(window) = app_window(id) {
+        if window.IsIconic() {
+            window.ShowWindow(win::co::SW::RESTORE);
+        } else if !window.IsWindowVisible() {
+            window.ShowWindow(win::co::SW::SHOW);
+        }
+        window.SetForegroundWindow();
+    }
 }
 
 impl NativeTray {
@@ -114,6 +124,7 @@ impl NativeTray {
             return None;
         };
         let id = handle.hwnd.get();
+        let window = app_window(id)?;
         let ctx = cc.egui_ctx.clone();
         let snap = Snapshot::of(&m.lock());
         let weak = Arc::downgrade(m);
@@ -159,7 +170,11 @@ impl NativeTray {
         // Require a successful shell update before allowing close-to-tray.
         icon.set_tooltip(&tooltip(&snap)).ok()?;
         m.set_tray(true);
-        Some(Self { icon, snap })
+        Some(Self { icon, snap, window })
+    }
+
+    pub fn window_visible(&self) -> bool {
+        self.window.IsWindowVisible()
     }
 
     pub fn update(&mut self, m: &Monitor) {

@@ -3343,6 +3343,18 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
+        // A second launch can restore the HWND outside winit. Reconcile the
+        // previous frame's hide before processing any new close requests.
+        #[cfg(windows)]
+        if self.hidden
+            && self
+                .native_tray
+                .as_ref()
+                .is_some_and(tray::NativeTray::window_visible)
+        {
+            self.hidden = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        }
         self.form_input.wheel(input);
         if self.form_input.order(input) {
             ctx.request_repaint();
@@ -3352,6 +3364,7 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.form_input.apply_wheel(ctx);
         self.poll_inventory(ctx);
+        #[cfg(not(windows))]
         if ctx.input(|i| i.focused) {
             self.hidden = false;
         }
