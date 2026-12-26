@@ -16,7 +16,7 @@ See [release notes](distribution/notes/0.3.33.txt) and [troubleshooting](docs/tr
 ## Get started
 
 1. **Install or extract.**
-   - **Windows Setup:** Run `Waypoint-0.3.33-x64-setup.exe`, click **Install**, and approve closing any running copy. If prompted to quit manually, use **Ctrl+Q** or **Quit** in the tray, then choose **Retry** in Setup.
+   - **Windows Setup:** Run `Waypoint-0.3.33-x64-setup.exe`, click **Install**, and approve closing any running copy. If prompted to quit manually, use **Ctrl+Q** or **Quit** in the tray, then choose **Retry** in Setup. If files are still in use, click **OK**, close the remaining Waypoint helpers and rerun Setup.
    - **Windows portable:** Extract the entire ZIP to a new folder and run `Waypoint-0.3.33.exe`. Keep all 5 helper executables and `wintun.dll` alongside it.
    - **Linux:** Extract the tarball and run `./waypoint` (or install the DEB/RPM package).
 2. **Baseline your connection.** On **Home**, click **Run checks** to separate Internet, Gateway, and Resolver health.
@@ -32,7 +32,7 @@ See [release notes](distribution/notes/0.3.33.txt) and [troubleshooting](docs/tr
 
 - **Linux:** Activate, switch, disconnect, add, or import NetworkManager WireGuard/VPN profiles directly.
 - **Windows:** Opens native Windows VPN settings for OS-managed profiles.
-- **Undo:** Press **Ctrl+Z** outside a text field to revert the last Linux profile change. Undo survives the notification. It expires if a required profile disappears, the active VPNs change, or you start another NetworkManager connection change.
+- **Undo:** Press **Ctrl+Z** outside a text field to restore the previous set of active Linux VPN connections. Imports and autoconnect settings stay unchanged. Undo survives the notification. It expires if a required profile disappears, the active VPNs change, or you start another NetworkManager connection change.
 
 ## UniFi Teleport
 
@@ -40,7 +40,7 @@ Press **Ctrl+0** to connect to UniFi gateways without installing WiFiman.
 
 ### Direct connection
 
-Sign in with your **UI Account** (supports MFA). Review advertised LAN subnets and verify there is no local subnet overlap before connecting.
+After saved profiles load, sign in with your **UI Account** (supports MFA). Review the LAN subnets and check for local overlap. **Refresh LANs** keeps eligible selections and leaves newly discovered networks unchecked.
 
 ### Finding all your sites and switches
 
@@ -75,7 +75,7 @@ Use the header toggle to switch between **System client** (your OS-installed `ta
 
 ### Windows host routes
 
-Use **Route in Windows** only if a program needs the original private IP. Approve the administrator prompt to route that one address (`/32`) through the selected account for **every program on this PC**. An overlapping private route can prevent setup.
+Use **Route in Windows** only if a program needs the original private IP. Restart Waypoint as administrator, select **Route in Windows**, then confirm **Add host route** to route that one address (`/32`) through the selected account for **every program on this PC**. An overlapping private route can prevent setup.
 
 Only **TCP and ping** work through this route. Choose **Remove route** when finished or before using UDP at that address. For SNMP or IPMI, use the account’s isolated service shortcut instead.
 
@@ -134,6 +134,7 @@ Press **Ctrl+8**, enter a hostname or IP (and optional TCP port), and press **En
 ## Tray and notifications
 
 - Closing the window keeps Waypoint monitoring in the tray when **Close to tray** is enabled.
+- On Windows, Waypoint checks the connected Wi-Fi name in the background after setup. If Windows denies location access or the name is unavailable, use **Run checks** after changing networks.
 - Desktop notifications alert on unexpected Internet or VPN drops (suppressed when App Lock is enabled).
 
 ## Keyboard

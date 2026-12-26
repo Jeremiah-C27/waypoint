@@ -216,7 +216,19 @@ wait_for 'test -e "$XDG_RUNTIME_DIR/attempt-1"'
 sleep 1
 key ctrl+s
 targets="$XDG_CONFIG_HOME/waypoint/destinations.json"
-wait_for 'test -s "$targets" && grep -q "$port" "$targets"'
+check_targets() {
+    python3 - "$targets" "$port" "$1" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as saved:
+        targets = json.load(saved)
+except (OSError, ValueError):
+    sys.exit(1)
+target = {"host": "127.0.0.1", "port": int(sys.argv[2]), "device": None, "profile": None}
+sys.exit(targets != [target] * int(sys.argv[3]))
+PY
+}
+wait_for 'check_targets 1'
 shot destination
 tray_click "127.0.0.1 · TCP $port"
 wait_for 'test -e "$XDG_RUNTIME_DIR/attempt-2"'
@@ -224,9 +236,9 @@ wait "$listener"
 sleep 1
 # Saving twice keeps the destination. Only Remove saved deletes it.
 key ctrl+s
-grep -q "$port" "$targets"
+check_targets 1
 xdotool mousemove --window "$window" 490 333 click 1
-wait_for '! grep -q "$port" "$targets"'
+wait_for 'check_targets 0'
 key ctrl+5
 sleep 1
 shot settings

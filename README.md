@@ -13,7 +13,7 @@
 
 ## Quick start
 
-1. **On Windows, run Setup** to install or update your Start menu copy. Approve closing Waypoint when prompted. If Setup asks you to quit manually, use **Ctrl+Q** or **Quit** in the tray, then choose **Retry**. For portable builds, extract the complete package to a new folder and keep the helpers beside the app. Quit the old copy first on Linux.
+1. **On Windows, run Setup** to install or update your Start menu copy. Approve closing Waypoint when prompted. If Setup asks you to quit manually, use **Ctrl+Q** or **Quit** in the tray, then choose **Retry**. If Setup reports files still in use, click **OK**, close the helpers and run Setup again. For portable builds, extract the complete package to a new folder and keep the helpers beside the app. Quit the old copy first on Linux.
 2. **Launch Waypoint.** On Windows, open `Waypoint.exe` from the Start menu (or `Waypoint-0.3.33.exe` for portable builds). On Linux, run `./waypoint` from the extracted folder in a graphical session. Check the [runtime requirements](GUIDE.md#runtime-dependencies) if it fails to open.
 3. **Establish a baseline.** On **Home**, choose **Run checks**. Look at Internet, Gateway and Resolver separately. No VPN account or switch login is required.
 4. **Check a server.** Press **Ctrl+8**, enter a hostname or IP you manage and leave the port blank to inspect the route. Add the service port to test whether it accepts TCP connections.
