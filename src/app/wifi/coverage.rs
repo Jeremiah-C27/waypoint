@@ -45,6 +45,30 @@ fn signal(m: &Measurement) -> String {
         .or_else(|| m.quality.map(|v| format!("{v}%")))
         .unwrap_or_else(|| "Unavailable".into())
 }
+
+fn pdf_caption(x: f32, y: f32, width: f32, occupied: &mut Vec<Rect>) -> Option<(f32, f32)> {
+    let map = Rect::from_min_max(pos2(48., 315.), pos2(564., 675.));
+    let right = x.min(map.right() - width);
+    let left = x - width;
+    // Keep the reading adjacent to its marker. Allow room for the 9 pt
+    // Helvetica text on both sides of its baseline.
+    for (start, baseline) in [
+        (right, y - 11.),
+        (right, y + 6.),
+        (x + 5., y - 5.),
+        (left - 5., y - 5.),
+        (left, y - 11.),
+        (left, y + 6.),
+    ] {
+        let bounds = Rect::from_min_size(pos2(start, baseline - 2.), vec2(width, 10.));
+        if map.contains_rect(bounds) && !occupied.iter().any(|r| r.intersects(bounds)) {
+            occupied.push(bounds);
+            return Some((start, baseline));
+        }
+    }
+    None
+}
+
 impl Coverage {
     const MAX_WALLS: usize = 256;
     const MAX_LABELS: usize = 128;
@@ -72,14 +96,29 @@ impl Coverage {
                 x.clamp(48., (564. - 6. * name.len() as f32).max(48.))
             ));
         }
+        let mut occupied: Vec<_> = self
+            .measurements
+            .iter()
+            .map(|m| {
+                let (x, y) = point(m.x, m.y);
+                Rect::from_center_size(pos2(x, y), vec2(5., 5.))
+            })
+            .collect();
+        let mut crowded = false;
         for m in &self.measurements {
             let (x, y) = point(m.x, m.y);
             let val = signal(m);
-            let caption_x = x.min(564. - val.len() as f32 * 5.5);
-            let caption_y = if y < 329. { y + 6. } else { y - 11. };
             out.push(format!(
-                "0.22 0.23 0.63 rg q 48 315 516 360 re W n 1 0 0 1 {x:.1} {y:.1} cm -2.5 -2.5 5 5 re f Q BT /F1 9 Tf {caption_x:.1} {caption_y:.1} Td ({val}) Tj ET"
+                "0.22 0.23 0.63 rg q 48 315 516 360 re W n 1 0 0 1 {x:.1} {y:.1} cm -2.5 -2.5 5 5 re f Q"
             ));
+            if let Some((cx, cy)) = pdf_caption(x, y, val.len() as f32 * 5.5, &mut occupied) {
+                out.push(format!("BT /F1 9 Tf {cx:.1} {cy:.1} Td ({val}) Tj ET"));
+            } else {
+                crowded = true;
+            }
+        }
+        if crowded {
+            out.push("0.25 g BT /F1 10 Tf 48 294 Td (Some points are too close to label. See Coverage for all readings.) Tj ET".into());
         }
         out
     }
@@ -167,10 +206,15 @@ impl Coverage {
                 self.tool = Tool::Measure;
             }
             Tool::Measure => {
-                if let Some(i) = self
+                // Reverse paint order breaks distance ties in favor of the visible point.
+                if let Some((i, _)) = self
                     .measurements
                     .iter()
-                    .position(|m| (vec2(m.x - p[0], m.y - p[1]) * rect.size()).length() < 18.)
+                    .enumerate()
+                    .rev()
+                    .map(|(i, m)| (i, (vec2(m.x - p[0], m.y - p[1]) * rect.size()).length_sq()))
+                    .filter(|(_, distance)| *distance < 18. * 18.)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
                 {
                     self.selected = Some(i);
                 } else if let Some(r) = radio
@@ -462,6 +506,90 @@ mod tests {
         assert!(page.contains("538.2 675.0 m 538.2 315.0 l S"));
         assert!(page.contains("553.7 495.0 cm -2.5 -2.5 5 5 re f"));
         assert!(page.contains("525.5 484.0 Td (-67 dBm)"));
+    }
+
+    #[test]
+    fn selecting_overlapping_measurements_prefers_distance_then_paint_order() {
+        let mut map = Coverage::default();
+        let rect = Rect::from_min_size(pos2(10., 20.), vec2(400., 200.));
+        let radio = Radio {
+            dbm: Some(-67),
+            ..Default::default()
+        };
+        map.activate(Some(rect.center()), rect, Some(&radio));
+        map.activate(Some(rect.center() + vec2(40., 0.)), rect, Some(&radio));
+        map.measurements[1].x = 0.53;
+        map.activate(Some(rect.center()), rect, None);
+        assert_eq!(map.selected, Some(0));
+        map.activate(Some(rect.center() + vec2(10., 0.)), rect, None);
+        assert_eq!(map.selected, Some(1));
+        map.measurements[1].x = 0.5;
+        map.selected = None;
+        map.activate(Some(rect.center()), rect, Some(&radio));
+        assert_eq!(map.selected, Some(1));
+        assert_eq!(map.measurements.len(), 2);
+    }
+
+    #[test]
+    fn pdf_separates_captions_near_the_lower_edge_without_moving_points() {
+        for x in [0., 0.5, 1.] {
+            let mut coverage = Coverage::default();
+            for (y, dbm) in [(0.918, -67), (0.965, -52)] {
+                coverage.measurements.push(Measurement {
+                    x,
+                    y,
+                    dbm: Some(dbm),
+                    quality: None,
+                });
+            }
+            for _ in 0..2 {
+                let page = coverage.pdf_page();
+                let px = 48. + x * 516.;
+                for y in [344.5, 327.6] {
+                    assert!(
+                        page.iter()
+                            .any(|s| s.contains(&format!("{px:.1} {y:.1} cm")))
+                    );
+                }
+                let captions: Vec<_> = page
+                    .iter()
+                    .filter_map(|s| s.strip_prefix("BT /F1 9 Tf "))
+                    .map(|s| {
+                        let mut values = s.split_whitespace();
+                        let x = values.next().unwrap().parse::<f32>().unwrap();
+                        let y = values.next().unwrap().parse::<f32>().unwrap();
+                        Rect::from_min_size(pos2(x, y - 2.), vec2(38.5, 10.))
+                    })
+                    .collect();
+                assert_eq!(captions.len(), 2);
+                assert!(!captions[0].intersects(captions[1]));
+                coverage.measurements.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_pdf_keeps_every_marker_and_refers_to_the_full_readings() {
+        let mut coverage = Coverage::default();
+        for dbm in -68..=-60 {
+            coverage.measurements.push(Measurement {
+                x: 0.5,
+                y: 0.5,
+                dbm: Some(dbm),
+                quality: None,
+            });
+        }
+        let page = coverage.pdf_page().join(" ");
+        assert_eq!(page.matches("306.0 495.0 cm").count(), 9);
+        assert!(page.contains("See Coverage for all readings"));
+        assert_eq!(
+            coverage
+                .summary()
+                .iter()
+                .filter(|s| s.contains("dBm"))
+                .count(),
+            9
+        );
     }
 
     #[test]

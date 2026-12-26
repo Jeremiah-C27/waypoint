@@ -68,6 +68,7 @@ impl Window<'_> {
 pub(super) struct Reports {
     range: Range,
     history: History,
+    cleared: Option<Instant>,
     available: bool,
     writing: Job<std::io::Result<PathBuf>>,
     saved: Option<std::io::Result<PathBuf>>,
@@ -100,7 +101,21 @@ impl Reports {
         self.available = false;
     }
 
-    fn prune(&mut self, now: Instant) {
+    fn clear(&mut self, at: Instant) {
+        self.cleared = Some(at);
+        self.history = History::default();
+        self.saved = None;
+    }
+
+    pub(super) fn reset_device(&mut self) {
+        // A queued reading can be the first one with a new identity.
+        *self = Self {
+            cleared: self.cleared,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn prune(&mut self, now: Instant) {
         let span = Range::Day.span();
         while self
             .history
@@ -121,6 +136,9 @@ impl Reports {
     }
 
     pub(super) fn record(&mut self, now: Instant, r: Option<&Reading>, cpu: Option<f32>) {
+        if self.cleared.is_some_and(|cutoff| now <= cutoff) {
+            return;
+        }
         self.prune(now);
         let Some(r) = r else {
             if self.available {
@@ -154,6 +172,9 @@ impl Reports {
     }
 
     pub(super) fn event_at(&mut self, at: Instant, message: &'static str) {
+        if self.cleared.is_some_and(|cutoff| at <= cutoff) {
+            return;
+        }
         let message = match message {
             "Monitoring stopped"
             | "Newer Mark VII firmware available"
@@ -303,8 +324,8 @@ impl Reports {
                     });
             }
             if clear {
-                self.history = History::default();
-                self.saved = None;
+                self.clear(Instant::now());
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -454,16 +475,61 @@ impl History {
 mod tests {
     use super::*;
 
-    #[test]
-    fn narrowing_report_range_preserves_older_samples_and_events() {
-        let mut reports = Reports::default();
-        let at = Instant::now();
-        let r = Reading {
+    fn reading() -> Reading {
+        Reading {
             identity: None,
             uptime: 10,
             health: Default::default(),
             links: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn clear_rejects_delayed_readings_and_events_including_a_device_change() {
+        let mut reports = Reports::default();
+        let at = Instant::now();
+        let cutoff = at + CADENCE;
+        reports.record(at, Some(&reading()), None);
+        reports.clear(cutoff);
+        reports.record(at, None, None);
+        assert!(reports.available);
+        reports.event_at(at, "USB disconnected");
+        reports.record(cutoff, Some(&reading()), None);
+        assert!(reports.history.samples.is_empty());
+        assert!(reports.history.events.is_empty());
+
+        reports.reset_device();
+        reports.record(at, Some(&reading()), None);
+        reports.event_at(cutoff, "High temperature");
+        let fresh = cutoff + Duration::from_millis(1);
+        reports.record(fresh, Some(&reading()), None);
+        reports.event_at(fresh, "High temperature");
+        let data = reports.history.window(fresh, Range::Day).snapshot();
+        assert_eq!(data.samples.len(), 1);
+        assert_eq!(data.samples[0].at, fresh);
+        assert_eq!(data.events.len(), 2);
+        assert!(data.events.iter().all(|event| event.at == fresh));
+    }
+
+    #[test]
+    fn disconnected_hidden_tick_expires_reports_without_opening_the_tab() {
+        let mut sensor = Sensor::default();
+        sensor.record(Instant::now(), Ok(reading()));
+        sensor.reset_connection(false);
+        assert_eq!(sensor.reports.history.samples.len(), 1);
+        let stopped = sensor.reports.history.events.back().unwrap();
+        assert_eq!(stopped.message, "Monitoring stopped");
+        let deadline = stopped.at + Range::Day.span();
+        sensor.tick_at(&Context::default(), false, deadline);
+        assert!(sensor.reports.history.samples.is_empty());
+        assert!(sensor.reports.history.events.is_empty());
+    }
+
+    #[test]
+    fn narrowing_report_range_preserves_older_samples_and_events() {
+        let mut reports = Reports::default();
+        let at = Instant::now();
+        let r = reading();
         for seconds in 0..1801 {
             reports.record(at + Duration::from_secs(seconds), Some(&r), Some(5.));
         }
@@ -490,12 +556,7 @@ mod tests {
     fn retention_and_event_capacity_are_bounded() {
         let mut reports = Reports::default();
         let at = Instant::now();
-        let r = Reading {
-            identity: None,
-            uptime: 10,
-            health: Default::default(),
-            links: vec![],
-        };
+        let r = reading();
         for i in 0..=8640 {
             reports.record(at + CADENCE * i, Some(&r), None);
         }
